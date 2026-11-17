@@ -751,6 +751,15 @@
 **Module Docstring:** T-151 demonstration — safe-f / CAR25 on a real book, per account.
 - **Function `main()`**: No docstring
 
+### `derive_live_book_closes.py`
+**Module Docstring:** Recover the prices a live_book/v1 file was marked at, from the file's OWN record.
+- **Class `DeriveRefused`**: The prices cannot be PROVEN from the record, so nothing is written.
+- **Class `_Path`**: No docstring
+- **Function `solve_symbol()`**: Solve ``sym``'s price on every clean day (see the module doc, steps 1-3).
+- **Function `replay_check()`**: Replay a book copy from inception at ``prices``; every recorded nav and the
+- **Function `derive()`**: Pure: (book state, spec, [(other state, other spec)]) → (closes, provenance).
+- **Function `main()`**: No docstring
+
 ### `diff_live_paper_infra.py`
 **Module Docstring:** Diff the CHECKED-IN paper-fleet templates against the LIVE AWS resources.
 - **Function `aws()`**: No docstring

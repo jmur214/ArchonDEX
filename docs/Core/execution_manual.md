@@ -1795,6 +1795,32 @@ REFUSED. Exit 2 = REFUSED (the reason is printed; nothing was written). It refus
 under a `data/` of this checkout, the main repo, or any worktree, and any spelling of `s3:`.
 Publishing a restated file to the live S3 prefix is a separate, manual, propose-first step.
 
+#### Recovering the `--closes` a live book was marked at (added 2026-11-17, T-401)
+The live run never persisted the prices it marked the books at (`last_px` holds only the
+latest, since 2026-11-16), and they are not daily closes — the books are marked at the vendor's
+latest bar when the account-1 run reaches them (~09:47 ET). `scripts.derive_live_book_closes`
+rebuilds them from the book file's OWN record: it replays the book and its twin from inception
+with the real `LiveBook._step`, solves one 4-dp price per day so every recorded nav reproduces
+exactly, and accepts only the start that lands EXACTLY on the file's recorded end state (side
+shares and cash, and `last_px`). For a static-weight, whole-share book whose twin holds one
+symbol (momentum_satellite, quality_satellite). `--cross-check NAME=PATH` (repeatable) replays
+another book copy (e.g. spy_null, fractional SPY) at the derived prices and refuses on any
+mismatch or on a span it does not cover. Same path guards as the repair script (local copies
+only; never `s3:`, never under a repo `data/`, never in place, never over an existing file).
+Writes the closes and `<out>.provenance.json`. Exit 2 = REFUSED, nothing written. ~15-30 s per
+book (tens of thousands of day-1 starts are replayed).
+
+```bash
+python -m scripts.derive_live_book_closes \
+  --state /path/to/copy/book_quality_satellite.json --book quality_satellite \
+  --out /path/to/closes_quality.json \
+  --cross-check spy_null=/path/to/copy/book_spy_null.json
+python -m pytest tests/test_derive_live_book_closes_t401.py -q -m ""   # incl. the slow tier
+```
+
+It proves the prices are the ones the RECORD implies, not that the record is right: check them
+against a second source (each should sit inside that day's traded range) before restating.
+
 #### Acknowledging a corporate-action freeze (added 2026-11-10)
 The gate persists every freeze in `data/state/price_basis_marks.json` (per account) and never
 releases one because the price drifted. A freeze releases by (a) a feed-confirmed split whose
