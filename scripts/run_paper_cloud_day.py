@@ -1561,7 +1561,8 @@ def main(argv=None, *, now=None, client=None, cloud=None, root=None,
     # the push so the slice persists this run (it is in DURABLE_PATHS). Fully
     # fail-open — a display surface must never touch the trading exit code. ---- #
     try:
-        from paper_trader.fleet_mirror import build_slice, MirrorSlice
+        import datetime as _dt    # bound HERE, not borrowed from an earlier block
+        from paper_trader.fleet_mirror import build_slice, MirrorSlice, read_prev_slice
         # Basis = what this account ACTUALLY paid, from its own filled orders —
         # the same thing A's digest means by `lots`, so the two surfaces cannot
         # report different money.
@@ -1572,13 +1573,19 @@ def main(argv=None, *, now=None, client=None, cloud=None, root=None,
             if _fq > 0 and _fp:
                 _sign = 1 if str(_o.side).lower() in ("buy", "long", "cover") else -1
                 _basis += _sign * _fq * float(_fp)
-        _prev = None
-        try:      # yesterday's slice, for day_change — absent on day 1, which is fine
-            _prev = json.loads(
-                (root / "data/state/fleet_mirror_slice.json").read_text()
-            ).get("tier_equity")
-        except Exception:
-            _prev = None
+        # Yesterday's slice, for day_change. T-401: this read used `json` without
+        # importing it inside `except Exception`, so the NameError was swallowed
+        # and day_change was null on every slice ever written. The reader now
+        # catches only a missing/damaged FILE and says why; a code error reaches
+        # the WARN below instead of becoming a plausible null.
+        _prev = read_prev_slice(str(root), str(today))
+        # T-401 (runbook F9 / R8): measure against the cap SIZING used. The
+        # deploy candidate sizes off the contribution-grown cap (`deploy_cap`,
+        # passed as `cap=` to _run_family_strategy above); reading the base cap
+        # here made total_change read every contribution as performance. Every
+        # other account has deploy_cap None, so its tier_cap is unchanged.
+        _mirror_cap = (deploy_cap if deploy_cap is not None
+                       else args.sleeve_notional_cap)
         _slice = build_slice(
             account_id=args.strategy, strategy=args.strategy,
             run_date=str(today), as_of=_dt.datetime.now(_dt.timezone.utc).isoformat(),
@@ -1589,13 +1596,18 @@ def main(argv=None, *, now=None, client=None, cloud=None, root=None,
             # inside a fail-open block that would have swallowed it in production
             # and written no mirror at all, silently, forever.
             closes=_last_closes(sleeve_closes),
-            tier_cap=float(args.sleeve_notional_cap or 0) or None,
+            tier_cap=float(_mirror_cap or 0) or None,
             basis_dollars=(_basis if _basis > 0 else None),
-            prev_tier_equity=_prev)
+            prev_tier_equity=_prev.tier_equity,
+            prev_tier_cap=_prev.tier_cap,
+            prev_unavailable_reason=_prev.reason)
         MirrorSlice(_slice).write(str(root))
         print(f"11. MIRROR   tier_equity={_slice['tier_equity']} "
               f"cap={_slice['tier_cap']} cash={_slice['cash']} "
-              f"canonical={_slice['canonical']}")
+              f"day_change={_slice['day_change']}"
+              + (f" ({_slice['day_change_unknown_reason']})"
+                 if _slice.get('day_change_unknown_reason') else "")
+              + f" canonical={_slice['canonical']}")
     except Exception as exc:
         print(f"11. MIRROR   WARN {type(exc).__name__}: {exc} "
               f"(non-fatal, display-only)", file=sys.stderr)
