@@ -26,6 +26,16 @@ capture (`filled_at_capture`) and add only fills since. The `json` NameError liv
 `except Exception` for the mirror's whole life — a `symtable` walk (implicit globals not on the imported
 module or builtins) found exactly that one name in the 1,800-line driver: zero false positives, cheap lock.
 
+**Review round 1 (2026-11-17) — what I missed, so I don't again:** (a) a new formula needs a
+REVISION MARKER on what it writes: the first post-deploy day compared my slice with an old-arithmetic
+one (−1,656.02, no reason) → `mirror_rev`; (b) "positions = capture + journal fills since" double
+counts a fill that lands INSIDE the capture (between the poll and `list_positions()`) → re-read the
+broker after trading and withhold on disagreement; (c) 5 of 16 reviewer mutations survived because I
+locked happy paths only — every sign, every copy-vs-alias, every refusal branch needs its own lock
+(drive a SELL, a partial, a mutated live record; monkeypatch `_starts` to the true start so a
+refusal test is fast). The scheduler's `sleep_fn` is injectable — wrap `drv.PaperScheduler` in tests
+or a resting-order world costs 16 s.
+
 **Why:** T-401 (2026-11-17). **How to apply:** before reusing a "close" from any paper artifact, check
 which bar it is; before restating a book, re-derive from a FRESH copy if its md5 changed (a run appended a day).
 Related: [[feedback_reversion_harness_and_worktree_bash_2026_11_12]].
