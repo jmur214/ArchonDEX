@@ -757,7 +757,8 @@
 - **Class `_Path`**: No docstring
 - **Function `solve_symbol()`**: Solve ``sym``'s price on every clean day (see the module doc, steps 1-3).
 - **Function `replay_check()`**: Replay a book copy from inception at ``prices``; every recorded nav and the
-- **Function `derive()`**: Pure: (book state, spec, [(other state, other spec)]) → (closes, provenance).
+- **Function `derive()`**: Pure: (book state, spec, [(other state, other spec)], [(label, other closes)])
+- **Function `agree()`**: Every (day, symbol) this derivation and ``other`` both price must be EQUAL —
 - **Function `main()`**: No docstring
 
 ### `diff_live_paper_infra.py`

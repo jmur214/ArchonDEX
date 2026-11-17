@@ -25,7 +25,11 @@ quality_satellite):
      copy whose symbols this derivation now prices (spy_null holds fractional
      SPY, so every tick of the derived SPY moves its nav) from its inception;
      every recorded nav and its end state must reproduce. A cross-check whose
-     span the derivation does not cover is REFUSED, not skipped.
+     span the derivation does not cover is REFUSED, not skipped; with none, the
+     provenance says so. ``--agree-with PATH`` (repeatable) requires another
+     derivation's closes to EQUAL these on every (day, symbol) both price — e.g.
+     momentum's SPY against quality's, the only check momentum's SPY can get
+     (spy_null starts before momentum does).
 
 Anything that cannot be proven REFUSES (exit 2) and nothing is written.
 
@@ -50,6 +54,7 @@ Writes the closes ``{"YYYY-MM-DD": {"SYM": px}}`` (the repair script's
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import sys
@@ -235,8 +240,10 @@ def replay_check(st: Dict[str, Any], spec, prices: Prices) -> Dict[str, Any]:
 
 
 def derive(st: Dict[str, Any], spec,
-           cross: Sequence[Tuple[Dict[str, Any], Any]] = ()) -> Tuple[Prices, Dict[str, Any]]:
-    """Pure: (book state, spec, [(other state, other spec)]) → (closes, provenance)."""
+           cross: Sequence[Tuple[Dict[str, Any], Any]] = (),
+           agree_with: Sequence[Tuple[str, Prices]] = ()) -> Tuple[Prices, Dict[str, Any]]:
+    """Pure: (book state, spec, [(other state, other spec)], [(label, other closes)])
+    → (closes, provenance)."""
     if st.get("_schema") != "live_book/v1" or st.get("book") != spec.name:
         raise DeriveRefused(f"not a live_book/v1 file for {spec.name} "
                             f"({st.get('_schema')!r}, {st.get('book')!r})")
@@ -291,8 +298,29 @@ def derive(st: Dict[str, Any], spec,
     if off_grid:
         raise DeriveRefused(f"prices off the 4-dp grid: {off_grid}")
     prov["cross_checks"] = [replay_check(o_st, o_spec, prices) for o_st, o_spec in cross]
+    if not cross:
+        prov["cross_check_note"] = ("NO replay cross-check covers this derivation: no other "
+                                    "book copy was supplied whose span this one prices")
+    prov["agreements"] = [agree(prices, label, other) for label, other in agree_with]
     prov["degraded_days_held"] = [d["date"] for d in st["days"] if d.get("degraded")]
     return prices, prov
+
+
+def agree(prices: Prices, label: str, other: Prices) -> Dict[str, Any]:
+    """Every (day, symbol) this derivation and ``other`` both price must be EQUAL —
+    two books marked on the same run at the same fetch saw the same price. No
+    common (day, symbol) at all is a refusal, never a vacuous pass."""
+    common = [(d, s) for d in sorted(set(prices) & set(other))
+              for s in sorted(set(prices[d]) & set(other[d]))]
+    if not common:
+        raise DeriveRefused(f"--agree-with {label}: no common (day, symbol) to compare")
+    off = [(d, s, prices[d][s], other[d][s]) for d, s in common
+           if abs(prices[d][s] - other[d][s]) > 1e-9]
+    if off:
+        raise DeriveRefused(f"--agree-with {label}: {len(off)} disagreement(s), first {off[0]}")
+    return {"with": label, "common_days": len({d for d, _ in common}),
+            "symbols": sorted({s for _, s in common}),
+            "span": [common[0][0], common[-1][0]], "agree": True}
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -302,6 +330,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--out", required=True, help="NEW closes path (must not exist)")
     ap.add_argument("--cross-check", action="append", default=[], metavar="NAME=PATH",
                     help="another book copy to replay at the derived prices (repeatable)")
+    ap.add_argument("--agree-with", action="append", default=[], metavar="PATH",
+                    help="another derivation's closes; every (day, symbol) both price must "
+                         "be equal (repeatable)")
     args = ap.parse_args(argv)
     try:
         state_p, out_p = Path(args.state), Path(args.out)
@@ -316,7 +347,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             if path.strip().lower().startswith("s3:"):
                 raise DeriveRefused("S3 paths are refused — local copies only")
             cross.append((json.loads(Path(path).read_text()), _spec(name)))
-        prices, prov = derive(json.loads(state_p.read_text()), _spec(args.book), cross)
+        agree_with = []
+        for path in args.agree_with:
+            if path.strip().lower().startswith("s3:"):
+                raise DeriveRefused("S3 paths are refused — local copies only")
+            raw = Path(path).read_bytes()
+            agree_with.append((f"{Path(path).name} (md5 {hashlib.md5(raw).hexdigest()})",
+                               json.loads(raw)))
+        prices, prov = derive(json.loads(state_p.read_text()), _spec(args.book), cross,
+                              agree_with)
     except (RepairRefused, OSError, ValueError) as exc:
         print(f"REFUSED: {exc}", file=sys.stderr)
         return 2
@@ -333,6 +372,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     for c in prov["cross_checks"]:
         print(f"cross-check {c['book']}: {c['clean_days_reproduced']} clean days reproduced, "
               f"end state {c['end_state']}")
+    if prov.get("cross_check_note"):
+        print(prov["cross_check_note"])
+    for a in prov["agreements"]:
+        print(f"agrees with {a['with']}: {a['symbols']} equal on all {a['common_days']} "
+              f"common days {a['span'][0]}..{a['span'][1]}")
     print(f"wrote {out_p} and {prov_p} (the input was not modified)")
     return 0
 

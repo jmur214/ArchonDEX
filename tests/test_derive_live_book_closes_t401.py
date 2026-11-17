@@ -194,21 +194,40 @@ def test_LOCK_3_the_committed_momentum_closes_are_reproduced_by_a_second_method(
     assert prov["book_side"]["first_side"]["cash"] == 168.2775
 
 
-def _restate(tmp_path, name: str, spec, split: str, cross=()) -> dict:
-    prices, _ = _derive_file(name, spec, cross)
-    closes = tmp_path / f"closes_{spec.name}.json"
-    closes.write_text(json.dumps(prices))
-    out = tmp_path / f"{spec.name}.restated.json"
-    assert repair.main(["--state", str(FIX / name), "--book", spec.name, "--split", split,
-                        "--closes", str(closes), "--feed-json", str(FEED),
-                        "--out", str(out)]) == 0
-    return {d["date"]: d for d in json.loads(out.read_text())["days"]}
+CLOSES_1117 = {"momentum_satellite": FIX / "momentum_closes_derived_2026_11_17.json",
+               "quality_satellite": FIX / "quality_closes_derived_2026_11_17.json"}
 
 
 @pytest.mark.slow
+def test_LOCK_3_the_tool_reproduces_the_committed_11_17_closes_exactly():
+    """The fast restatement tests below read these two files; this proves the tool
+    still produces them, byte for byte, from the committed book copies — with
+    spy_null replayed for quality, and quality's SPY required to EQUAL momentum's
+    (momentum's span starts after spy_null's, so agreement is its only SPY check)."""
+    q, q_prov = _derive_file("book_quality_satellite_real_2026_11_17.json", QUALITY_SAT,
+                             cross=[("book_spy_null_real_2026_11_17.json", SPY_NULL)])
+    assert q == json.loads(CLOSES_1117["quality_satellite"].read_text())
+    assert q_prov["cross_checks"][0]["clean_days_reproduced"] == 78
+    st = json.loads((FIX / "book_momentum_satellite_real_2026_11_17.json").read_text())
+    m, m_prov = dv.derive(st, MOMENTUM_SAT, agree_with=[("quality closes", q)])
+    assert m == json.loads(CLOSES_1117["momentum_satellite"].read_text())
+    assert "NO replay cross-check covers this derivation" in m_prov["cross_check_note"]
+    assert m_prov["agreements"][0]["symbols"] == ["SPY"]
+    assert m_prov["agreements"][0]["common_days"] == 46
+
+
+def _restate(tmp_path, name: str, spec, split: str) -> tuple:
+    out = tmp_path / f"{spec.name}.restated.json"
+    assert repair.main(["--state", str(FIX / name), "--book", spec.name, "--split", split,
+                        "--closes", str(CLOSES_1117[spec.name]), "--feed-json", str(FEED),
+                        "--out", str(out)]) == 0
+    new = json.loads(out.read_text())
+    return {d["date"]: d for d in new["days"]}, new
+
+
 def test_LOCK_3_momentum_restated_on_the_2026_11_17_copy(tmp_path):
-    by = _restate(tmp_path, "book_momentum_satellite_real_2026_11_17.json", MOMENTUM_SAT,
-                  "MTUM:2026-11-05:4")
+    by, new = _restate(tmp_path, "book_momentum_satellite_real_2026_11_17.json",
+                       MOMENTUM_SAT, "MTUM:2026-11-05:4")
     # by hand: 333 x 4 = 1332 MTUM + $168.2775; at 65.59 the rule buys 2 → 1334 +
     # $37.0778 → $87,534.1378; on 11-17 at 65.6501 (the file's own last_px):
     # 1334 x 65.6501 + 37.0778 = $87,614.3112
@@ -216,18 +235,101 @@ def test_LOCK_3_momentum_restated_on_the_2026_11_17_copy(tmp_path):
     assert by["2026-11-05"]["recorded"]["book_growth"] == 0.220097
     assert by["2026-11-17"]["book_nav"] == 87_614.3112
     assert by["2026-11-17"]["book_growth"] == 0.876143
-    assert by["2026-11-16"]["degraded"] is True and "restated" not in by["2026-11-16"]
     assert by["2026-11-17"]["twin_nav"] == by["2026-11-17"]["recorded"]["twin_nav"]
+    # REVIEW 5: the parked 11-16 row held the UNSPLIT side (23,028.1278). It is
+    # restated to the held side after the split (= the restated 11-13 nav), stays
+    # degraded, and keeps what was recorded.
+    p = by["2026-11-16"]
+    assert p["degraded"] is True and p["restated"] is True
+    assert p["book_nav"] == by["2026-11-13"]["book_nav"] == 91_589.4978
+    assert p["recorded"] == {"book_nav": 23_028.1278, "twin_nav": 99_611.7254}
+    assert p["twin_nav"] == 99_611.7254
+    assert new["restatement"]["parked_days_held_nav_restated"] == ["2026-11-16"]
 
 
-@pytest.mark.slow
-def test_LOCK_3_quality_restated_and_spy_null_cross_checked(tmp_path):
-    by = _restate(tmp_path, "book_quality_satellite_real_2026_11_17.json", QUALITY_SAT,
-                  "QUAL:2026-11-05:4",
-                  cross=[("book_spy_null_real_2026_11_17.json", SPY_NULL)])
+def test_LOCK_3_quality_restated_on_the_2026_11_17_copy(tmp_path):
+    by, new = _restate(tmp_path, "book_quality_satellite_real_2026_11_17.json",
+                       QUALITY_SAT, "QUAL:2026-11-05:4")
     # by hand: 108 SPY + 91 QUAL + $168.9967 on 11-04; 91 x 4 = 364 QUAL; at SPY
     # 756.61 / QUAL 56.49 the rule sells 2 QUAL → $102,445.2198
     assert by["2026-11-05"]["book_nav"] == 102_445.2198
     assert by["2026-11-05"]["recorded"]["book_growth"] == 0.870198
     assert by["2026-11-17"]["book_nav"] == 99_937.1683
     assert by["2026-11-17"]["book_growth"] == 0.999372
+    p = by["2026-11-16"]
+    assert p["degraded"] is True and p["book_nav"] == by["2026-11-13"]["book_nav"]
+    assert p["recorded"]["book_nav"] == 86_907.3162
+
+
+# --------------------------------------------------------------------------- #
+# REVIEW 2(d): the three refusals no test reached (fast: the search is replaced
+# by the true start, so only the refusal under test can stop the run)
+# --------------------------------------------------------------------------- #
+SYN_DAY1 = {"SPY": SYN_PX[0][1], "QQQ": SYN_PX[0][2]}
+SYN_QQQ = tuple(q for _, s, q in SYN_PX if s is not None)
+
+
+def _true_start(copies: int = 1):
+    def _fake(nav1, w, notional, pinned, sym):
+        side = LiveBook._step(None, w, {**pinned, sym: SYN_DAY1[sym]}, notional, True)
+        return [dv._Path(side, (SYN_DAY1[sym],))] * copies
+    return _fake
+
+
+def test_the_true_start_alone_recovers_the_synthetic_prices(monkeypatch):
+    """Positive control for the three refusals below."""
+    monkeypatch.setattr(dv, "_starts", _true_start())
+    st, _ = _synthetic()
+    prices, _ = dv.derive(st, SYN)
+    assert tuple(prices[d]["QQQ"] for d in sorted(prices)) == SYN_QQQ
+
+
+def test_LOCK_3d_two_paths_landing_with_DIFFERENT_prices_is_ambiguous(monkeypatch):
+    monkeypatch.setattr(dv, "_starts", _true_start())
+    real_next = dv._next
+
+    def _with_a_twin(path, nav, w, notional, pinned, sym):
+        out = real_next(path, nav, w, notional, pinned, sym)
+        if sym == "QQQ" and path.px == SYN_QQQ[:2]:      # day 3: one more path,
+            out = out + [dv._Path(o.side, o.px[:-1] + (round(o.px[-1] + 0.0001, 4),))
+                         for o in out]                    # same side, other price
+        return out
+    monkeypatch.setattr(dv, "_next", _with_a_twin)
+    st, _ = _synthetic()
+    with pytest.raises(dv.DeriveRefused, match="DIFFERENT prices — ambiguous"):
+        dv.derive(st, SYN)
+
+
+def test_LOCK_3d_a_price_off_the_4dp_grid_is_REFUSED(monkeypatch):
+    """Unreachable from the search itself (every candidate is round(t x 1e-4, 4));
+    the check guards the output if the search ever changes."""
+    monkeypatch.setattr(dv, "_starts", _true_start())
+    real = dv.solve_symbol
+
+    def _off(days, nav_key, *a, **k):
+        px, prov = real(days, nav_key, *a, **k)
+        if nav_key != "book_nav":               # the book's own solve, after the twin's
+            return px, prov
+        d0 = sorted(px)[0]
+        return {**px, d0: px[d0] + 0.00005}, prov
+    monkeypatch.setattr(dv, "solve_symbol", _off)
+    st, _ = _synthetic()
+    with pytest.raises(dv.DeriveRefused, match="off the 4-dp grid"):
+        dv.derive(st, SYN)
+
+
+def test_LOCK_3d_more_live_paths_than_MAX_PATHS_is_REFUSED_not_truncated(monkeypatch):
+    monkeypatch.setattr(dv, "_starts", _true_start(copies=60))
+    monkeypatch.setattr(dv, "MAX_PATHS", 50)
+    st, _ = _synthetic()
+    with pytest.raises(dv.DeriveRefused, match="live paths > 50"):
+        dv.derive(st, SYN)
+
+
+def test_agree_with_refuses_a_disagreement_and_an_empty_overlap():
+    a = {"2026-11-04": {"SPY": 767.46}}
+    assert dv.agree(a, "x", {"2026-11-04": {"SPY": 767.46, "QUAL": 1.0}})["agree"] is True
+    with pytest.raises(dv.DeriveRefused, match="1 disagreement"):
+        dv.agree(a, "x", {"2026-11-04": {"SPY": 767.47}})
+    with pytest.raises(dv.DeriveRefused, match="no common"):
+        dv.agree(a, "x", {"2026-11-05": {"SPY": 767.46}})

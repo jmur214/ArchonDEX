@@ -1815,8 +1815,18 @@ python -m scripts.derive_live_book_closes \
   --state /path/to/copy/book_quality_satellite.json --book quality_satellite \
   --out /path/to/closes_quality.json \
   --cross-check spy_null=/path/to/copy/book_spy_null.json
+python -m scripts.derive_live_book_closes \
+  --state /path/to/copy/book_momentum_satellite.json --book momentum_satellite \
+  --out /path/to/closes_momentum.json --agree-with /path/to/closes_quality.json
 python -m pytest tests/test_derive_live_book_closes_t401.py -q -m ""   # incl. the slow tier
 ```
+
+`--agree-with PATH` (repeatable) requires another derivation's closes to EQUAL these on every
+(day, symbol) both price, and refuses on any difference or on no overlap. momentum_satellite
+starts after spy_null, so no replay cross-check covers it; its SPY is checked by agreement with
+quality's (the provenance says so). The repair script restates a PARKED (degraded) day after the
+ex-date too: its held navs are the previous side's, so they are restated to that side after the
+split, labelled `restated` with the recorded values kept, and the day stays degraded.
 
 It proves the prices are the ones the RECORD implies, not that the record is right: check them
 against a second source (each should sit inside that day's traded range) before restating.
