@@ -1,0 +1,31 @@
+---
+name: t401-live-book-marks-and-mirror
+description: What price a live book is marked at (intraday ~09:47 ET bar, never persisted), how to recover it exactly from the book file (end-state pin), and the fleet-mirror traps (pre-trade positions, in-place OrderRecord mutation, swallowed NameError) — T-401, 2026-11-17
+metadata:
+  type: project
+---
+
+**Live-book marks (account 1, `paper_trader/live_books.py` via `run_paper_cloud_day.py`):** the books
+are marked at `fetch_daily_closes(...).iloc[-1]` UNTRIMMED, i.e. the vendor's forming bar when the 09:45 ET
+run reaches them (~09:47; 48/48 sat inside Yahoo's day range, usually within ±1% of the open). The family
+trackers' `closes` are the PRIOR-day close (trimmed `< today`) — the two never match. No book price is
+persisted except `last_px` (from 2026-11-16). No on-disk price file covers November 2026 (newest MTUM on
+disk: data/research/b9/inputs/yf, ends 2026-06-30).
+
+**Exact recovery from the record (`scripts/derive_live_book_closes.py`):** replay from inception with the
+real `LiveBook._step`, solve one 4-dp price per day so each recorded nav reproduces (4-dp navs: tolerance
+5.5e-5). Day 1 bounds shares×price only to ±$0.34 → 40–50k (k, price) starts; a k=1 family reproduces
+EVERY nav, and same-k paths are SHIFT-INVARIANT (all prices +δ, cash −kδ). Only the recorded END STATE
+(side shares + cash to 4 dp, and `last_px`) pins the level — tick-roundness alone cannot. Cost 13–30 s per
+book → tests in the `slow` tier. It proves prices = what the record implies, never that the record is
+true: always run a second-source range check.
+
+**Fleet-mirror traps (`scripts/run_paper_cloud_day.py` block 11):** `broker_positions` is captured once
+BEFORE trading; `OrderRecord`s are MUTATED in place by later polls, so snapshot `filled_qty` at the
+capture (`filled_at_capture`) and add only fills since. The `json` NameError lived inside
+`except Exception` for the mirror's whole life — a `symtable` walk (implicit globals not on the imported
+module or builtins) found exactly that one name in the 1,800-line driver: zero false positives, cheap lock.
+
+**Why:** T-401 (2026-11-17). **How to apply:** before reusing a "close" from any paper artifact, check
+which bar it is; before restating a book, re-derive from a FRESH copy if its md5 changed (a run appended a day).
+Related: [[feedback_reversion_harness_and_worktree_bash_2026_11_12]].

@@ -14,3 +14,5 @@
 - [T-391 honest-N: what the 231/267 contain + standalone gap](project_t391_honest_n_standalone_trials_2026_11_12.md) — 267 is an N_eff; three disjoint populations; ruling 9.2 gates R3; branch unmerged.
 - [Stooq transient blocks + yfinance quirks](reference_stooq_transient_blocks_and_yf_quirks.md) — 4,517 one-dividend reverting blocks fool ex-date probes; widening the window backfired; yf empty dividends for delisted; processed-read lock marker.
 - [T-394 Tier-1 wiring](project_t394_tier1_wiring_2026_11_14.md) — 11 pinned rows in the cutover writer; 575/575 byte-identical to T-390; two-step multiplication keeps bit identity.
+- [T-401 live-book marks + mirror traps](project_t401_live_book_marks_and_mirror_2026_11_17.md) — books marked at the ~09:47 ET bar, never persisted; exact recovery needs the END-STATE pin; pre-trade positions; symtable lock.
+- [Paper S3 facts + worktree setup](reference_paper_s3_and_worktree_setup_2026_11_17.md) — prefixes, UNVERSIONED (archive = only rollback), ETag=md5, account-1 cron; branch from main; wt_data_layout.sh.
