@@ -594,6 +594,14 @@
 ### `census_fail_closed_reversion_proof.py`
 **Module Docstring:** Census fail-closed unit — proof by reversion: revert ONE fix, run ONLY its locks, require FAIL.
 
+### `check_marks_in_day_range.py`
+**Module Docstring:** Second-source check for recovered live-book marks: every price must sit inside that
+- **Function `read_bars()`**: No docstring
+- **Function `parse_splits()`**: No docstring
+- **Function `check()`**: One row per (day, symbol) on/after ``since``; ``ok`` False when the price is
+- **Function `fetch()`**: yfinance daily bars, split-adjusted (auto_adjust=False), into a NEW directory.
+- **Function `main()`**: No docstring
+
 ### `ci_coverage_audit_t257.py`
 **Module Docstring:** scripts/ci_coverage_audit_t257.py
 - **Function `simulate_garch_t()`**: GARCH(1,1) with standardized Student-t innovations.

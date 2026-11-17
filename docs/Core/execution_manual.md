@@ -1828,6 +1828,21 @@ quality's (the provenance says so). The repair script restates a PARKED (degrade
 ex-date too: its held navs are the previous side's, so they are restated to that side after the
 split, labelled `restated` with the recorded values kept, and the day stays degraded.
 
+#### The second-source check on recovered marks (added 2026-11-17, T-401)
+`scripts.check_marks_in_day_range` checks every recovered price against an INDEPENDENT daily
+bar: it must sit inside [Low, High] of its own date. The bars are split-adjusted, so a price
+dated before a `--split` ex-date is divided by the ratio first. A (day, symbol) with no bar
+FAILS (never skipped); nothing compared fails. Exit 0 = all inside; 1 = any outside or
+unverifiable (each named); 2 = unreadable input. `--fetch` downloads yfinance daily bars
+(`auto_adjust=False`) for the closes' symbols into `--ohlc-dir`, which must not exist (public
+market data over the network; no keys). `--since` limits the check to new days.
+
+```bash
+python -m scripts.check_marks_in_day_range --closes /path/to/closes_momentum.json \
+  --ohlc-dir /path/to/new_yf_dir --fetch --split MTUM:2026-11-05:4
+python -m pytest tests/test_check_marks_in_day_range_t401.py -q
+```
+
 It proves the prices are the ones the RECORD implies, not that the record is right: check them
 against a second source (each should sit inside that day's traded range) before restating.
 
