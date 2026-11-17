@@ -41,6 +41,11 @@ from typing import Any, Dict, List, Optional
 
 SCHEMA = "fleet_mirror/v1"
 SLICE_REL = "data/state/fleet_mirror_slice.json"
+# The arithmetic revision of a slice, stamped on every slice written. A change is
+# only a change between two slices built the same way. Rev 1 (unmarked, T-357)
+# read the base cap, valued the PRE-trade positions and clipped tier cash at zero;
+# rev 2 (T-401) does none of those. Bump it whenever the arithmetic changes.
+MIRROR_REV = 2
 
 # Display names. Deliberately descriptive of the STRATEGY, not of the broker
 # account, because the strategy is what the number means.
@@ -100,6 +105,16 @@ def read_prev_slice(root: str, run_date: str) -> PrevSlice:
         return _absent(f"the previous slice is unreadable ({type(exc).__name__}: {exc})")
     if not isinstance(prev, dict):
         return _absent(f"the previous slice is not a JSON object ({type(prev).__name__})")
+    rev = prev.get("mirror_rev")
+    if not isinstance(rev, int) or isinstance(rev, bool) or rev < MIRROR_REV:
+        # The first run after a deploy: yesterday's slice was built by older
+        # arithmetic (base cap, pre-trade positions, tier cash clipped at 0). On
+        # account 2's real 2026-11-17 slice the difference read -1,656.02 — the
+        # old clipping, not a day.
+        return _absent(f"the previous slice ({prev.get('run_date')}) is from mirror rev "
+                       f"{'1 (unmarked)' if rev is None else repr(rev)}, not {MIRROR_REV}: "
+                       "it was built with different arithmetic, so a change against it "
+                       "is not a day's change", prev.get("run_date"))
     prev_date = prev.get("run_date")
     if not isinstance(prev_date, str) or not prev_date:
         return _absent("the previous slice carries no run_date, so it cannot be "
@@ -130,7 +145,9 @@ def build_slice(*, account_id: str, strategy: str, run_date: str, as_of: str,
                 basis_dollars: Optional[float] = None,
                 vs_spy_at_tier: Optional[float] = None,
                 prev_tier_cap: Optional[float] = None,
-                prev_unavailable_reason: Optional[str] = None) -> Dict[str, Any]:
+                prev_unavailable_reason: Optional[str] = None,
+                prev_run_date: Optional[str] = None,
+                withhold_reason: Optional[str] = None) -> Dict[str, Any]:
     """One account's slice of `fleet_mirror/v1`.
 
     `tier_equity` is the number: positions x prices + tier cash. NOT the broker's
@@ -143,7 +160,12 @@ def build_slice(*, account_id: str, strategy: str, run_date: str, as_of: str,
     contribution raises tier cash and tier_equity together, so without it the
     day a contribution lands would read the $583 as a day's gain.
     `prev_unavailable_reason` (from `read_prev_slice`) is carried into
-    `day_change_unknown_reason` when there is no previous value.
+    `day_change_unknown_reason` when there is no previous value; `prev_run_date`
+    is published as `day_change_since`, so a change across a skipped session is
+    never read as one day's. `withhold_reason` makes tier_equity UNKNOWN with that
+    reason — the caller's own consistency check failed (T-401: the positions and
+    the broker disagree after trading), and a total it cannot vouch for is not
+    published.
     """
     rows: List[Dict[str, Any]] = []
     unpriced: List[str] = []
@@ -198,11 +220,14 @@ def build_slice(*, account_id: str, strategy: str, run_date: str, as_of: str,
     if cash is None:
         unpriced.append("(tier cash unknown — no tier_cash and no basis supplied)")
 
-    if unpriced:
+    if withhold_reason:
+        tier_equity: Optional[float] = None
+        unknown_reason: Optional[str] = withhold_reason
+    elif unpriced:
         # [NN-FAIL-CLOSED]: a partial sum presented as a total is a wrong number
         # that looks right. The app renders "—" and the reason, not a subtotal.
-        tier_equity: Optional[float] = None
-        unknown_reason: Optional[str] = (
+        tier_equity = None
+        unknown_reason = (
             f"no price for {', '.join(unpriced)} this session — tier_equity is "
             f"UNKNOWN rather than a partial sum")
     else:
@@ -252,12 +277,15 @@ def build_slice(*, account_id: str, strategy: str, run_date: str, as_of: str,
         "run_date": run_date,
         "as_of": as_of,
         "schema": SCHEMA,
+        "mirror_rev": MIRROR_REV,
         **({"tier_equity_unknown_reason": unknown_reason} if unknown_reason else {}),
         **({"tier_cash_overdrawn_reason": overdrawn} if overdrawn else {}),
         **({"day_change_unknown_reason": day_change_reason}
            if day_change is None and day_change_reason else {}),
         **({"day_change_excludes_cap_step": _round(cap_step)}
            if day_change is not None and abs(cap_step) > 0.005 else {}),
+        **({"day_change_since": prev_run_date}
+           if day_change is not None and prev_run_date else {}),
     }
 
 

@@ -1,0 +1,34 @@
+{
+  "as_of": "2026-11-17T14:51:51.716114+00:00",
+  "canonical": false,
+  "cash": 0.0,
+  "day_change": null,
+  "display_name": "Deploy Candidate",
+  "id": "deploy_candidate",
+  "positions": [
+    {
+      "last": 65.71,
+      "qty": 92,
+      "ticker": "MTUM",
+      "value": 6045.32
+    },
+    {
+      "last": 100.58,
+      "qty": 6,
+      "ticker": "SGOV",
+      "value": 603.48
+    },
+    {
+      "last": 680.26,
+      "qty": 12,
+      "ticker": "VOO",
+      "value": 8163.12
+    }
+  ],
+  "run_date": "2026-11-17",
+  "schema": "fleet_mirror/v1",
+  "tier_cap": 10000.0,
+  "tier_equity": 14811.92,
+  "total_change": 4811.92,
+  "vs_spy_at_tier": null
+}

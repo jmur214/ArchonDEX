@@ -1603,6 +1603,28 @@ def main(argv=None, *, now=None, client=None, cloud=None, root=None,
         # so a rebalance day no longer pairs yesterday's shares with today's basis.
         _basis, _positions = _mirror_book(om.orders.values(), broker_positions,
                                           filled_at_capture)
+        # T-401 review: the capture can ALREADY hold a fill the journal records only
+        # later — a resting order that fills between the capture-time poll and
+        # list_positions(), or whose capture poll raised (swallowed above). The
+        # fill is then counted twice (the review's attack_race: MTUM 50 vs the
+        # broker's 25, tier_equity 22,255 vs 11,166). So the broker is read again
+        # AFTER trading; if it disagrees with capture + journal, the rows show the
+        # broker's holdings and tier_equity is withheld with the reason — a total
+        # this run cannot vouch for is never published.
+        _withhold = None
+        try:
+            _after = {p["symbol"]: int(p["qty"]) for p in client.list_positions()}
+        except Exception as exc:    # a failed READ: nothing to vouch for the book with
+            _withhold = (f"broker positions could not be re-read after trading "
+                         f"({type(exc).__name__}); tier_equity withheld, not unverified")
+        else:
+            _seen = {t: q for t, q in _after.items() if q}
+            _ours = {t: q for t, q in _positions.items() if q}
+            if _seen != _ours:
+                _withhold = (f"positions disagree after trading: the broker holds {_seen}, "
+                             f"the pre-trade capture plus the journal's fills since give "
+                             f"{_ours}; tier_equity withheld, the rows show the broker")
+                _positions = _after
         # Yesterday's slice, for day_change. T-401: this read used `json` without
         # importing it inside `except Exception`, so the NameError was swallowed
         # and day_change was null on every slice ever written. The reader now
@@ -1630,10 +1652,14 @@ def main(argv=None, *, now=None, client=None, cloud=None, root=None,
             basis_dollars=(_basis if _basis > 0 else None),
             prev_tier_equity=_prev.tier_equity,
             prev_tier_cap=_prev.tier_cap,
-            prev_unavailable_reason=_prev.reason)
+            prev_unavailable_reason=_prev.reason,
+            prev_run_date=_prev.run_date,
+            withhold_reason=_withhold)
         MirrorSlice(_slice).write(str(root))
-        print(f"11. MIRROR   tier_equity={_slice['tier_equity']} "
-              f"cap={_slice['tier_cap']} cash={_slice['cash']} "
+        print(f"11. MIRROR   tier_equity={_slice['tier_equity']}"
+              + (f" ({_slice['tier_equity_unknown_reason']})"
+                 if _slice.get('tier_equity_unknown_reason') else "")
+              + f" cap={_slice['tier_cap']} cash={_slice['cash']} "
               f"day_change={_slice['day_change']}"
               + (f" ({_slice['day_change_unknown_reason']})"
                  if _slice.get('day_change_unknown_reason') else "")
