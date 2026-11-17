@@ -175,10 +175,21 @@ def build_slice(*, account_id: str, strategy: str, run_date: str, as_of: str,
     # Tier cash is what the tier did not SPEND: cap minus the BASIS of the
     # positions (their cost), not minus their current market value. Then
     # tier_equity moves with prices, which is the entire point.
+    #
+    # T-401: NOT clipped at zero. A basis above the cap means the tier spent
+    # more than its capital (the broker's cash outside the tier paid for it);
+    # clipping hid that overdraft and credited it to total_change as if it were
+    # gain. The negative balance is shown, and the slice says why.
+    overdrawn: Optional[str] = None
     if tier_cash is not None:
         cash: Optional[float] = float(tier_cash)
     elif basis_dollars is not None:
-        cash = max(float(tier_cap) - float(basis_dollars), 0.0)
+        cash = float(tier_cap) - float(basis_dollars)
+        if cash < -0.005:
+            overdrawn = (f"the positions' basis ${float(basis_dollars):,.2f} exceeds the "
+                         f"tier cap ${float(tier_cap):,.2f}: the tier has spent "
+                         f"${-cash:,.2f} more than its capital, paid from broker cash "
+                         "outside the tier; shown negative, never clipped to zero")
     elif not rows:
         cash = float(tier_cap)          # nothing deployed yet: the tier is all cash
     else:
@@ -242,6 +253,7 @@ def build_slice(*, account_id: str, strategy: str, run_date: str, as_of: str,
         "as_of": as_of,
         "schema": SCHEMA,
         **({"tier_equity_unknown_reason": unknown_reason} if unknown_reason else {}),
+        **({"tier_cash_overdrawn_reason": overdrawn} if overdrawn else {}),
         **({"day_change_unknown_reason": day_change_reason}
            if day_change is None and day_change_reason else {}),
         **({"day_change_excludes_cap_step": _round(cap_step)}

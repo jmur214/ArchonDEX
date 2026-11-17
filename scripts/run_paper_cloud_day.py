@@ -222,6 +222,35 @@ def _last_closes(closes):
     return out
 
 
+def _mirror_book(orders, pre_trade_positions, filled_at_capture):
+    """(basis, post-trade positions) for the fleet mirror, from ONE pass over the
+    journal with ONE fill predicate and ONE sign rule, so the two cannot drift.
+
+    basis     — net dollars this account has paid: Σ ±filled_qty x avg price over
+                every journal fill (unchanged from T-357).
+    positions — broker truth at the PRE-TRADE capture plus every fill the journal
+                recorded SINCE that capture (T-401 item 4). The mirror used the
+                pre-trade capture alone, so on a rebalance day it paired
+                yesterday's shares with today's basis: an arrival day read
+                tier_equity 0.0 (no positions, all the cap spent). A fill the
+                journal has not seen yet is in NEITHER number, so the slice is a
+                consistent pre-fill view instead of a half-updated one. With no
+                fill since the capture the positions are the capture, unchanged."""
+    basis = 0.0
+    positions = {t: int(q) for t, q in (pre_trade_positions or {}).items()}
+    for o in orders:
+        fq = int(getattr(o, "filled_qty", 0) or 0)
+        fp = getattr(o, "filled_avg_price", None)
+        if fq > 0 and fp:
+            sign = 1 if str(o.side).lower() in ("buy", "long", "cover") else -1
+            basis += sign * fq * float(fp)
+            new = fq - int(filled_at_capture.get(o.client_order_id, 0) or 0)
+            if new:
+                t = str(o.ticker).upper()
+                positions[t] = positions.get(t, 0) + sign * new
+    return basis, positions
+
+
 def _cash_rate(client) -> "float | None":
     """BIL's realized daily return, fetched ON ITS OWN and FAIL-OPEN.
 
@@ -621,6 +650,10 @@ def main(argv=None, *, now=None, client=None, cloud=None, root=None,
     broker_positions = {p["symbol"]: int(p["qty"]) for p in client.list_positions()}
     broker_cash = client.get_account()["cash"]
     journal_orders = list(om.orders.values())
+    # T-401 (4): what the journal had filled when `broker_positions` was read. The
+    # records are mutated in place by later polls, so the numbers are copied now;
+    # the fleet mirror adds only the fills recorded after this point.
+    filled_at_capture = {o.client_order_id: int(o.filled_qty or 0) for o in journal_orders}
 
     # --- 2026-11-10 CORPORATE-ACTION GATE, before the ledger converges and
     # before preflight. Ask the split feed about every ticker this account
@@ -1565,14 +1598,11 @@ def main(argv=None, *, now=None, client=None, cloud=None, root=None,
         from paper_trader.fleet_mirror import build_slice, MirrorSlice, read_prev_slice
         # Basis = what this account ACTUALLY paid, from its own filled orders —
         # the same thing A's digest means by `lots`, so the two surfaces cannot
-        # report different money.
-        _basis = 0.0
-        for _o in om.orders.values():
-            _fq = int(getattr(_o, "filled_qty", 0) or 0)
-            _fp = getattr(_o, "filled_avg_price", None)
-            if _fq > 0 and _fp:
-                _sign = 1 if str(_o.side).lower() in ("buy", "long", "cover") else -1
-                _basis += _sign * _fq * float(_fp)
+        # report different money. T-401 (4): the positions come from the SAME
+        # pass — the pre-trade broker capture plus the fills journaled since —
+        # so a rebalance day no longer pairs yesterday's shares with today's basis.
+        _basis, _positions = _mirror_book(om.orders.values(), broker_positions,
+                                          filled_at_capture)
         # Yesterday's slice, for day_change. T-401: this read used `json` without
         # importing it inside `except Exception`, so the NameError was swallowed
         # and day_change was null on every slice ever written. The reader now
@@ -1589,7 +1619,7 @@ def main(argv=None, *, now=None, client=None, cloud=None, root=None,
         _slice = build_slice(
             account_id=args.strategy, strategy=args.strategy,
             run_date=str(today), as_of=_dt.datetime.now(_dt.timezone.utc).isoformat(),
-            canonical=bool(canonical), positions=broker_positions,
+            canonical=bool(canonical), positions=_positions,
             # `sleeve_closes` is a dict of FLOATS on the trend_sleeve path and a
             # dict of Series elsewhere. Accept both rather than assume one — the
             # first driver run raised "object of type 'float' has no len()" here,

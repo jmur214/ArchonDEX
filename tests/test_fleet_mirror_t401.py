@@ -311,3 +311,148 @@ def test_LOCK_1_2_the_day_a_contribution_lands_is_not_a_days_gain(tmp_path, monk
     assert sizing_cap == s["tier_cap"] == 11_166.0
     assert s["day_change"] == 0.0, s
     assert s["day_change_excludes_cap_step"] == 583.0
+
+
+# =========================================================================== #
+# 3. item (4): the mirror values the POST-trade book — a reset account's
+#    seeding day, arrival day and first settled day, one persistent fake broker
+#    (the independent runbook review's sim_reset.py world, 2026-11-17)
+# =========================================================================== #
+RESET_PX = {"VOO": 680.26, "MTUM": 65.71, "SGOV": 100.58, "SPY": 739.95, "AGG": 95.15,
+            "GLD": 352.93}
+
+
+class _FillingBroker(FakePaperClient):
+    """A flat paper broker whose market DAY orders fill at once at RESET_PX."""
+
+    def __init__(self, cash: float) -> None:
+        super().__init__()
+        self.cash, self.pos, self.today = cash, {}, None
+        self.by_coid: dict = {}
+
+    def get_clock(self):
+        return types.SimpleNamespace(is_open=True)
+
+    def get_account(self):
+        eq = self.cash + sum(q * RESET_PX[t] for t, q in self.pos.items())
+        return {"equity": eq, "cash": self.cash, "status": "ACTIVE"}
+
+    def list_positions(self):
+        return [{"symbol": s, "qty": q} for s, q in self.pos.items() if q]
+
+    def submit_order(self, client_order_id, symbol, qty, side, tif):
+        sign = 1 if side == "buy" else -1
+        self.pos[symbol] = self.pos.get(symbol, 0) + sign * int(qty)
+        self.cash -= sign * int(qty) * RESET_PX[symbol]
+        o = {"broker_order_id": "b-" + client_order_id[-10:],
+             "client_order_id": client_order_id, "status": "filled", "symbol": symbol,
+             "qty": int(qty), "filled_qty": int(qty), "filled_avg_price": RESET_PX[symbol],
+             "filled_at": dt.datetime.now(dt.timezone.utc).isoformat(), "side": side,
+             "tif": tif}
+        self.by_coid[client_order_id] = o
+        self.submitted.append(o)
+        return dict(o)
+
+    def get_order(self, client_order_id):
+        from paper_trader.paper_client import ORDER_ABSENT
+        o = self.by_coid.get(client_order_id)
+        return dict(o) if o else ORDER_ABSENT
+
+    def list_orders(self, after=None):
+        return [dict(v) for v in self.by_coid.values()]
+
+    def fetch_daily_closes(self, tickers, lookback_days=400):
+        idx = pd.bdate_range(end=pd.Timestamp(self.today) - pd.Timedelta(days=1), periods=80)
+        return {t: pd.Series([RESET_PX[t]] * len(idx), index=idx)
+                for t in tickers if t in RESET_PX}
+
+    def fetch_latest_prices(self, tickers):
+        return {t: RESET_PX[t] for t in tickers if t in RESET_PX}
+
+    def trading_days(self, start, end):
+        s, e = (dt.date.fromisoformat(str(x)[:10]) for x in (start, end))
+        return {s + dt.timedelta(n) for n in range((e - s).days + 1)
+                if (s + dt.timedelta(n)).weekday() < 5}
+
+
+def _reset_account_days(root: Path, capsys) -> list:
+    """Seeding (11-19), arrival (11-20), first settled day (11-23): the slice and
+    the broker's holdings after each run."""
+    _base_root(root)
+    broker = _FillingBroker(103_514.78)
+    out = []
+    for day in (dt.date(2026, 11, 19), dt.date(2026, 11, 20), dt.date(2026, 11, 23)):
+        broker.today = day
+        drv.main(["--allocator", "mean_variance", "--strategy", "deploy_candidate",
+                  "--sleeve-notional-cap", "10000"],
+                 now=dt.datetime(day.year, day.month, day.day, 14, 50,
+                                 tzinfo=dt.timezone.utc),
+                 client=broker, cloud=_Cloud(), root=str(root))
+        log = capsys.readouterr().out
+        assert "11. MIRROR   tier_equity" in log, f"{day}: mirror did not complete\n{log[-2000:]}"
+        out.append((json.loads((root / SLICE_REL).read_text()),
+                    {t: q for t, q in broker.pos.items() if q}, len(broker.submitted)))
+    return out
+
+
+def test_LOCK_4_the_arrival_day_values_the_book_it_just_bought(tmp_path, capsys):
+    """THE lock for (4). Before T-401 the arrival day read tier_equity 0.0,
+    positions [] and total_change -cap: the basis had the three buys, the
+    positions were the pre-trade (empty) capture."""
+    (seed, seed_pos, n0), (arr, arr_pos, n1), _ = _reset_account_days(tmp_path, capsys)
+    assert n0 == 0 and seed_pos == {}, "the seeding day stands down and buys nothing"
+    assert n1 == 3 and arr_pos == {"MTUM": 25, "SGOV": 6, "VOO": 13}
+    held = {p["ticker"]: p["qty"] for p in arr["positions"]}
+    assert held == arr_pos, (held, arr_pos)
+    spent = 25 * 65.71 + 6 * 100.58 + 13 * 680.26                       # 11,089.61
+    assert arr["tier_cap"] == 11_166.0
+    assert arr["cash"] == round(11_166.0 - spent, 2) == 76.39
+    # the fake fills at the quote with no commission, so cap minus costs IS the cap
+    assert arr["tier_equity"] == 11_166.0 and arr["total_change"] == 0.0
+    assert "tier_cash_overdrawn_reason" not in arr
+
+
+def test_LOCK_4_a_no_trade_day_values_the_broker_capture_unchanged(tmp_path, capsys):
+    _, (arr, arr_pos, n1), (settled, settled_pos, n2) = _reset_account_days(tmp_path, capsys)
+    assert n2 == n1, "the settled day trades nothing"
+    assert {p["ticker"]: p["qty"] for p in settled["positions"]} == settled_pos == arr_pos
+    assert settled["tier_equity"] == 11_166.0 and settled["cash"] == 76.39
+    assert settled["day_change"] == 0.0, settled
+
+
+def test_LOCK_4_no_fill_since_the_capture_returns_the_capture_and_the_old_basis():
+    """The no-trade path, pure: positions are the capture (same object content),
+    and the basis is the T-357 loop's number."""
+    o = types.SimpleNamespace
+    orders = [o(client_order_id="a", ticker="VOO", side="buy", filled_qty=13,
+                filled_avg_price=680.26),
+              o(client_order_id="b", ticker="MTUM", side="sell", filled_qty=2,
+                filled_avg_price=65.0),
+              o(client_order_id="c", ticker="SGOV", side="buy", filled_qty=0,
+                filled_avg_price=None)]
+    capture = {"VOO": 13, "MTUM": 23}
+    basis, pos = drv._mirror_book(orders, capture, {"a": 13, "b": 2, "c": 0})
+    old = 0.0                                    # the T-357 loop, verbatim
+    for _o in orders:
+        _fq = int(getattr(_o, "filled_qty", 0) or 0)
+        _fp = getattr(_o, "filled_avg_price", None)
+        if _fq > 0 and _fp:
+            _sign = 1 if str(_o.side).lower() in ("buy", "long", "cover") else -1
+            old += _sign * _fq * float(_fp)
+    assert pos == capture and basis == old
+    # …and a fill recorded after the capture moves the positions by exactly it
+    _, pos2 = drv._mirror_book(orders, capture, {"a": 10, "b": 2, "c": 0})
+    assert pos2 == {"VOO": 16, "MTUM": 23}
+
+
+def test_LOCK_4_a_basis_above_the_cap_is_shown_negative_and_says_why():
+    """Clipping tier cash at zero hid an overdraft and credited it to
+    total_change as gain (the review's D+3 at the base cap: +$1,089.61 that was
+    never earned)."""
+    s = build_slice(account_id="deploy_candidate", strategy="deploy_candidate",
+                    run_date="2026-11-23", as_of="x", canonical=True,
+                    positions={"MTUM": 25, "SGOV": 6, "VOO": 13}, closes=RESET_PX,
+                    tier_cap=10_000.0, basis_dollars=11_089.61)
+    assert s["cash"] == -1_089.61
+    assert s["tier_equity"] == 10_000.0 and s["total_change"] == 0.0
+    assert "exceeds the tier cap" in s["tier_cash_overdrawn_reason"]
