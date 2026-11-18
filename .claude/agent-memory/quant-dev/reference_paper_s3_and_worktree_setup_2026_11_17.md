@@ -17,8 +17,11 @@ metadata:
 - AWS CLI 2.34 here: `s3api put-object --if-match <ETag>` (412 on mismatch), `copy-object
   --copy-source-if-match` + `--if-none-match '*'`, `get-object --if-match` all exist — use them for
   any propose-first S3 apply. `batch list-jobs --filters name=JOB_DEFINITION,values=<name>` returns
-  jobs of EVERY status and every revision (`--job-status` is IGNORED with a filter) — filter the
-  statuses client-side and refuse on anything not SUCCEEDED/FAILED.
+  jobs of EVERY status and every revision — filter the statuses client-side and refuse on anything
+  not SUCCEEDED/FAILED. Do NOT add `--job-status` to it: Batch REJECTS the pair ("job status are
+  not applicable when ListJobs filters are specified"; the reviewer, by execution, 2026-11-17).
+  CORRECTION: I first wrote that the status is "ignored", reading `aws batch list-jobs help`, which
+  says so — the API's actual behaviour is a rejection. Trust an execution over the help text.
 - **NEVER run the daily `main()` (or any sim) in a worktree whose `data/` links into main**:
   `eval_harness.py:35`, `event_service.py:30`, `thesis_desk.py:25`, `thesis_scan.py:36` write
   `ROOT/data/intel/...` ignoring `root=` — a reviewer overwrote main's `analyst_eval_summary.json`
