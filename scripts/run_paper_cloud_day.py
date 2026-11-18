@@ -1609,8 +1609,8 @@ def main(argv=None, *, now=None, client=None, cloud=None, root=None,
         # fill is then counted twice (the review's attack_race: MTUM 50 vs the
         # broker's 25, tier_equity 22,255 vs 11,166). So the broker is read again
         # AFTER trading; if it disagrees with capture + journal, the rows show the
-        # broker's holdings and tier_equity is withheld with the reason — a total
-        # this run cannot vouch for is never published.
+        # broker's holdings and tier_equity AND tier cash are withheld with the
+        # reason (build_slice) — no figure this run cannot vouch for is published.
         _withhold = None
         try:
             _after = {p["symbol"]: int(p["qty"]) for p in client.list_positions()}
@@ -1623,7 +1623,8 @@ def main(argv=None, *, now=None, client=None, cloud=None, root=None,
             if _seen != _ours:
                 _withhold = (f"positions disagree after trading: the broker holds {_seen}, "
                              f"the pre-trade capture plus the journal's fills since give "
-                             f"{_ours}; tier_equity withheld, the rows show the broker")
+                             f"{_ours}; tier_equity and tier cash withheld, the rows show "
+                             "the broker")
                 _positions = _after
         # Yesterday's slice, for day_change. T-401: this read used `json` without
         # importing it inside `except Exception`, so the NameError was swallowed

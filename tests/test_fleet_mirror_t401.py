@@ -84,8 +84,10 @@ def test_reader_returns_the_previous_sessions_values(tmp_path):
     ({"run_date": "2026-11-16", "tier_equity": 9_000.0}, "mirror rev 1 (unmarked)"),
     ({"mirror_rev": 1, "run_date": "2026-11-16", "tier_equity": 9_000.0}, "mirror rev 1,"),
     ({"mirror_rev": "2", "run_date": "2026-11-16", "tier_equity": 9_000.0}, "mirror rev '2',"),
+    ({"mirror_rev": 3, "run_date": "2026-11-16", "tier_equity": 9_000.0},
+     "mirror rev 3, not 2 — NEWER than this code"),
 ], ids=["absent", "bad-json", "not-object", "no-date", "same-day", "null", "string",
-        "unmarked", "rev1", "rev-not-int"])
+        "unmarked", "rev1", "rev-not-int", "rev3-newer"])
 def test_reader_names_every_way_the_value_can_be_absent(tmp_path, payload, needle):
     if payload is not None:
         _write_prev(tmp_path, payload)
@@ -409,6 +411,7 @@ class _FillingBroker(FakePaperClient):
         self.n_lists = 0
         self.race_on_first_list = False
         self.complete_after_capture: dict = {}
+        self.lag_next_list = None
 
     def begin(self, day: dt.date) -> None:
         self.today, self.n_lists = day, 0
@@ -439,6 +442,9 @@ class _FillingBroker(FakePaperClient):
 
     def list_positions(self):
         self.n_lists += 1
+        if self.lag_next_list is not None:        # a LAGGING positions endpoint, once
+            lagged, self.lag_next_list = self.lag_next_list, None
+            return [{"symbol": s, "qty": q} for s, q in lagged.items() if q]
         if self.race_on_first_list and self.n_lists == 1:
             self.race_on_first_list = False
             for o in list(self.pending.values()):
@@ -672,10 +678,39 @@ def test_LOCK_R3_a_fill_already_inside_the_capture_is_never_published_twice(tmp_
     b.race_on_first_list = True
     s = _run_day(tmp_path, b, NEXT, capsys)
     assert b.held() == {"MTUM": 25, "SGOV": 6, "VOO": 13}
-    assert s["tier_equity"] is None, s
+    assert s["tier_equity"] is None and s["cash"] is None, s
     assert "positions disagree after trading" in s["tier_equity_unknown_reason"]
     assert _rows(s) == b.held(), "the rows show the broker, never the doubled book"
     assert s["total_change"] is None and s["day_change"] is None
+
+
+def test_REVIEW_B_world_G_a_lagging_endpoint_withholds_cash_with_tier_equity(
+        tmp_path, monkeypatch, capsys):
+    """The review's world G: on the arrival day the re-read returns the PRE-trade
+    capture (an endpoint that lags its own fills). The slice used to print rows []
+    beside cash 63.32 — two views that disagree, paired as if one. Now neither the
+    total nor the cash is published; the reason names both views."""
+    _base_root(tmp_path)
+    b = _FillingBroker()
+    _run_day(tmp_path, b, SEED, capsys)
+    real = drv._mirror_book
+
+    def _arm_the_lag(orders, pre, at_capture):
+        out = real(orders, pre, at_capture)
+        b.lag_next_list = dict(pre)            # the mirror's re-read sees the capture
+        return out
+    monkeypatch.setattr(drv, "_mirror_book", _arm_the_lag)
+    s = _run_day(tmp_path, b, ARRIVE, capsys)
+    assert b.held() == {"MTUM": 25, "SGOV": 6, "VOO": 13}, "the trades did fill"
+    assert s["tier_equity"] is None and s["cash"] is None, s
+    assert "the broker holds {}" in s["tier_equity_unknown_reason"]
+    assert "'MTUM': 25" in s["tier_equity_unknown_reason"]
+    assert _rows(s) == {} and "tier_cash_overdrawn_reason" not in s
+    assert s["total_change"] is None and s["day_change"] is None
+    monkeypatch.setattr(drv, "_mirror_book", real)
+    nxt = _run_day(tmp_path, b, NEXT, capsys)            # the endpoint healthy again
+    assert nxt["tier_equity"] == _the_broker_s_own_valuation(b) == 11_166.0
+    assert nxt["cash"] == 76.39
 
 
 def test_LOCK_R3_control_the_same_fills_seen_by_the_poll_publish_normally(tmp_path, capsys):

@@ -106,15 +106,18 @@ def read_prev_slice(root: str, run_date: str) -> PrevSlice:
     if not isinstance(prev, dict):
         return _absent(f"the previous slice is not a JSON object ({type(prev).__name__})")
     rev = prev.get("mirror_rev")
-    if not isinstance(rev, int) or isinstance(rev, bool) or rev < MIRROR_REV:
+    if not isinstance(rev, int) or isinstance(rev, bool) or rev != MIRROR_REV:
         # The first run after a deploy: yesterday's slice was built by older
         # arithmetic (base cap, pre-trade positions, tier cash clipped at 0). On
         # account 2's real 2026-11-17 slice the difference read -1,656.02 — the
-        # old clipping, not a day.
+        # old clipping, not a day. A NEWER revision (this code running after a
+        # rollback) is just as incomparable: only an exact match is a day.
+        newer = isinstance(rev, int) and not isinstance(rev, bool) and rev > MIRROR_REV
         return _absent(f"the previous slice ({prev.get('run_date')}) is from mirror rev "
-                       f"{'1 (unmarked)' if rev is None else repr(rev)}, not {MIRROR_REV}: "
-                       "it was built with different arithmetic, so a change against it "
-                       "is not a day's change", prev.get("run_date"))
+                       f"{'1 (unmarked)' if rev is None else repr(rev)}, not {MIRROR_REV}"
+                       + (" — NEWER than this code (a rollback?)" if newer else "")
+                       + ": it was built with different arithmetic, so a change against "
+                       "it is not a day's change", prev.get("run_date"))
     prev_date = prev.get("run_date")
     if not isinstance(prev_date, str) or not prev_date:
         return _absent("the previous slice carries no run_date, so it cannot be "
@@ -162,10 +165,10 @@ def build_slice(*, account_id: str, strategy: str, run_date: str, as_of: str,
     `prev_unavailable_reason` (from `read_prev_slice`) is carried into
     `day_change_unknown_reason` when there is no previous value; `prev_run_date`
     is published as `day_change_since`, so a change across a skipped session is
-    never read as one day's. `withhold_reason` makes tier_equity UNKNOWN with that
-    reason — the caller's own consistency check failed (T-401: the positions and
-    the broker disagree after trading), and a total it cannot vouch for is not
-    published.
+    never read as one day's. `withhold_reason` makes tier_equity AND tier cash
+    UNKNOWN with that reason — the caller's own consistency check failed (T-401:
+    the positions and the broker disagree after trading), and no figure it cannot
+    vouch for is published.
     """
     rows: List[Dict[str, Any]] = []
     unpriced: List[str] = []
@@ -221,8 +224,15 @@ def build_slice(*, account_id: str, strategy: str, run_date: str, as_of: str,
         unpriced.append("(tier cash unknown — no tier_cash and no basis supplied)")
 
     if withhold_reason:
+        # The caller cannot vouch for the book (positions and broker disagree), so
+        # NOTHING derived from it is a number — tier cash included: cash is
+        # cap - journal basis, and published beside rows from another source it
+        # pairs two views that disagree (the review's world G: rows [] from a
+        # lagging endpoint beside cash 63.32). The rows stay as the broker
+        # reported them; the reason states both views.
         tier_equity: Optional[float] = None
         unknown_reason: Optional[str] = withhold_reason
+        cash, overdrawn = None, None
     elif unpriced:
         # [NN-FAIL-CLOSED]: a partial sum presented as a total is a wrong number
         # that looks right. The app renders "—" and the reason, not a subtotal.
