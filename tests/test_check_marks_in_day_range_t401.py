@@ -91,13 +91,25 @@ def test_REVIEW_C_yfinances_empty_frame_is_exit_2_and_a_retry_is_not_blocked(
     assert sorted(p.name for p in out.iterdir()) == ["MTUM.csv", "SPY.csv"]
 
 
-def test_REVIEW_C_a_raising_fetch_and_an_existing_target_are_exit_2(tmp_path, monkeypatch):
-    def _boom(sym):
-        raise ConnectionError("Yahoo 429")
-    _fake_yfinance(monkeypatch, _boom)
+class YFRateLimitError(Exception):
+    """Like yfinance's own: NOT an OSError/ValueError, so only the fetch's wrap
+    turns it into exit 2."""
+
+
+def test_REVIEW_C_a_raising_fetch_and_an_existing_target_are_exit_2(tmp_path, monkeypatch,
+                                                                     capsys):
+    def _second_symbol_fails(sym):
+        if sym == "SPY":                      # MTUM fetched, then SPY raises mid-run
+            raise YFRateLimitError("Too Many Requests. Rate limited.")
+        return _real_bars(sym)
+    _fake_yfinance(monkeypatch, _second_symbol_fails)
     out = tmp_path / "yf"
     args = ["--closes", str(MOM), "--ohlc-dir", str(out), "--fetch"]
     assert ck.main(args) == 2 and not out.exists()
+    assert "SPY: the fetch raised YFRateLimitError" in capsys.readouterr().err
+    partial = [p for p in tmp_path.iterdir() if p.name.startswith(".yf.fetching-")]
+    assert len(partial) == 1 and [f.name for f in partial[0].iterdir()] == ["MTUM.csv"], \
+        "the partial fetch is left beside, under its own name (nothing is deleted)"
     out.mkdir()
     assert ck.main(args) == 2
 
