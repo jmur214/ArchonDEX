@@ -11,12 +11,15 @@ split-ADJUSTED, so a price dated before a split's ex-date is divided by the rati
 
 FAIL-CLOSED: a (day, symbol) with no bar in the second source is a FAILURE, never a
 skip, and an empty comparison fails. Exit 0 = every price inside its day's range;
-exit 1 = any outside or unverifiable (a table names them); exit 2 = unreadable input.
+exit 1 = any outside or unverifiable (a table names them); exit 2 = unreadable input
+or a failed fetch (yfinance's empty frame included).
 
 ``--ohlc-dir`` holds ``<SYM>.csv`` with ``Date``, ``Low`` and ``High`` columns (a
 yfinance ``history(auto_adjust=False)`` export). ``--fetch`` first downloads those for
 the symbols in ``--closes`` into ``--ohlc-dir``, which must NOT exist (public market
-data over the network; nothing else is written).
+data over the network; nothing else is written). It writes into a unique sibling
+(``.<name>.fetching-<id>``) and renames it onto ``--ohlc-dir`` only when every symbol
+fetched, so a failed fetch never blocks a retry.
 
 Run:
   python -m scripts.check_marks_in_day_range --closes /tmp/x/closes_momentum.json \\
@@ -81,18 +84,46 @@ def check(closes: Dict[str, Dict[str, float]], bars: Bars,
     return rows
 
 
+class FetchFailed(ValueError):
+    """The second source could not be fetched; nothing usable was written."""
+
+
 def fetch(ohlc_dir: Path, symbols: Sequence[str], start: str, end: str) -> Dict[str, str]:
-    """yfinance daily bars, split-adjusted (auto_adjust=False), into a NEW directory."""
-    import yfinance as yf
-    ohlc_dir.mkdir(parents=True, exist_ok=False)
+    """yfinance daily bars, split-adjusted (auto_adjust=False), into a NEW directory.
+
+    Written into a uniquely named sibling and RENAMED onto ``ohlc_dir`` only when
+    every symbol fetched. A failure leaves ``ohlc_dir`` absent, so a retry is never
+    refused; the partial sibling (``.<name>.fetching-<id>``) is left for inspection,
+    because this tool deletes nothing. yfinance's usual failure is an EMPTY frame
+    with a RangeIndex (no error) — that is a failure here, never an empty file."""
+    if ohlc_dir.exists():
+        raise FetchFailed(f"--ohlc-dir {ohlc_dir} already exists; --fetch needs a new path")
+    import uuid
+    try:
+        import yfinance as yf
+    except ImportError as exc:
+        raise FetchFailed(f"yfinance is not importable ({exc})") from exc
+    ohlc_dir.parent.mkdir(parents=True, exist_ok=True)
+    tmp = ohlc_dir.with_name(f".{ohlc_dir.name}.fetching-{uuid.uuid4().hex[:8]}")
+    tmp.mkdir()
     end_x = (_dt.date.fromisoformat(end) + _dt.timedelta(days=1)).isoformat()
     md5s: Dict[str, str] = {}
     for sym in symbols:
-        df = yf.Ticker(sym).history(start=start, end=end_x, auto_adjust=False)
-        df.index = df.index.tz_localize(None).normalize()
-        p = ohlc_dir / f"{sym}.csv"
+        try:
+            df = yf.Ticker(sym).history(start=start, end=end_x, auto_adjust=False)
+        except Exception as exc:      # an external call: every failure is "could not fetch"
+            raise FetchFailed(f"{sym}: the fetch raised {type(exc).__name__}: {exc} "
+                              f"(partial files in {tmp})") from exc
+        if df is None or getattr(df, "empty", True) or not hasattr(df.index, "tz_localize"):
+            raise FetchFailed(f"{sym}: yfinance returned no daily bars for {start}..{end} "
+                              f"(partial files in {tmp})")
+        if df.index.tz is not None:
+            df.index = df.index.tz_localize(None)
+        df.index = df.index.normalize()
+        p = tmp / f"{sym}.csv"
         df.to_csv(p, index_label="Date")
         md5s[sym] = hashlib.md5(p.read_bytes()).hexdigest()
+    tmp.rename(ohlc_dir)
     return md5s
 
 
@@ -114,7 +145,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             for sym, m in fetch(Path(args.ohlc_dir), syms, days[0], days[-1]).items():
                 print(f"fetched {sym}.csv md5 {m}")
         rows = check(closes, read_bars(Path(args.ohlc_dir), syms), splits, args.since)
-    except (OSError, ValueError, KeyError) as exc:
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        # a failed fetch (FetchFailed is a ValueError) or an input that does not
+        # parse — never a check result, so never exit 1
         print(f"REFUSED: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 2
     bad = [r for r in rows if not r["ok"]]

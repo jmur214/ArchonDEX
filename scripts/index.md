@@ -596,6 +596,7 @@
 
 ### `check_marks_in_day_range.py`
 **Module Docstring:** Second-source check for recovered live-book marks: every price must sit inside that
+- **Class `FetchFailed`**: The second source could not be fetched; nothing usable was written.
 - **Function `read_bars()`**: No docstring
 - **Function `parse_splits()`**: No docstring
 - **Function `check()`**: One row per (day, symbol) on/after ``since``; ``ok`` False when the price is

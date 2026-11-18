@@ -52,6 +52,68 @@ def test_a_day_with_no_second_source_bar_FAILS_never_skips(capsys):
     assert "NO BAR in the second source" in capsys.readouterr().out
 
 
+def _fake_yfinance(monkeypatch, history):
+    """A stand-in `yfinance` module: Ticker(sym).history(...) -> history(sym)."""
+    import sys
+    import types
+    mod = types.ModuleType("yfinance")
+
+    class Ticker:
+        def __init__(self, sym):
+            self.sym = sym
+
+        def history(self, **kw):
+            return history(self.sym)
+    mod.Ticker = Ticker
+    monkeypatch.setitem(sys.modules, "yfinance", mod)
+
+
+def _real_bars(sym):
+    import pandas as pd
+    return pd.read_csv(YF / f"{sym}.csv", index_col="Date", parse_dates=True)
+
+
+def test_REVIEW_C_yfinances_empty_frame_is_exit_2_and_a_retry_is_not_blocked(
+        tmp_path, monkeypatch, capsys):
+    """yfinance's usual failure is an EMPTY frame with a RangeIndex, no error; it
+    crashed the tool (AttributeError, exit 1) and left --ohlc-dir behind, so the
+    retry was refused."""
+    import pandas as pd
+    out = tmp_path / "yf"
+    args = ["--closes", str(MOM), "--ohlc-dir", str(out), "--fetch", "--split",
+            "MTUM:2026-11-05:4", "--since", SINCE]
+    _fake_yfinance(monkeypatch, lambda sym: pd.DataFrame())
+    assert ck.main(args) == 2
+    assert "returned no daily bars" in capsys.readouterr().err
+    assert not out.exists(), "a failed fetch must not leave the target behind"
+    _fake_yfinance(monkeypatch, _real_bars)                  # the retry, now healthy
+    assert ck.main(args) == 0
+    assert sorted(p.name for p in out.iterdir()) == ["MTUM.csv", "SPY.csv"]
+
+
+def test_REVIEW_C_a_raising_fetch_and_an_existing_target_are_exit_2(tmp_path, monkeypatch):
+    def _boom(sym):
+        raise ConnectionError("Yahoo 429")
+    _fake_yfinance(monkeypatch, _boom)
+    out = tmp_path / "yf"
+    args = ["--closes", str(MOM), "--ohlc-dir", str(out), "--fetch"]
+    assert ck.main(args) == 2 and not out.exists()
+    out.mkdir()
+    assert ck.main(args) == 2
+
+
+def test_REVIEW_C_unparseable_inputs_are_exit_2(tmp_path):
+    bad = tmp_path / "c.json"
+    bad.write_text("[1, 2]")                                  # not a {day: {sym: px}}
+    assert ck.main(["--closes", str(bad), "--ohlc-dir", str(YF)]) == 2
+    bars = tmp_path / "bars"
+    bars.mkdir()
+    (bars / "MTUM.csv").write_text("Date,Open\n2026-11-17,1\n")   # no Low/High
+    one = tmp_path / "one.json"
+    one.write_text(json.dumps({"2026-11-17": {"MTUM": 65.6501}}))
+    assert ck.main(["--closes", str(one), "--ohlc-dir", str(bars)]) == 2
+
+
 def test_nothing_compared_is_a_failure(tmp_path):
     p = tmp_path / "c.json"
     p.write_text(json.dumps({"2026-11-17": {"MTUM": 65.6501}}))
