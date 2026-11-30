@@ -31,6 +31,8 @@ from typing import Any, Callable, Optional
 import numpy as np
 import pandas as pd
 
+from core.nyse_calendar import is_session
+
 ROOT = Path(__file__).resolve().parents[2]
 # 2026-11-19: the run's files as paths RELATIVE to a state root. The module constants
 # below join them onto THIS checkout (the standalone CLI's behaviour, unchanged);
@@ -1018,18 +1020,6 @@ def _g1_block(recs: list[dict]) -> dict:
     }
 
 
-def _market_holidays() -> frozenset:
-    """NYSE closed days — reused from the feature foundry's published list (T-353)."""
-    try:
-        from core.feature_foundry.features.calendar import US_MARKET_HOLIDAYS
-        return US_MARKET_HOLIDAYS
-    except Exception:              # noqa: BLE001 — absent list => weekday-only fallback
-        return frozenset()
-
-
-_MARKET_HOLIDAYS = _market_holidays()
-
-
 def note_coverage(notes: list[dict], as_of: str, until: Optional[str] = None) -> dict:
     """T-348: a VOIDED note surfaces NOWHERE today.
 
@@ -1060,11 +1050,14 @@ def note_coverage(notes: list[dict], as_of: str, until: Optional[str] = None) ->
             # NYSE holiday as a "missing note" — on 2026-09-07 (Labor Day) it flagged
             # BOTH arms for a day the market was shut and the pulse correctly never ran.
             # A coverage alarm that fires on closed days trains its reader to ignore it,
-            # which is exactly what a missing-note alarm cannot afford. Reuses the
-            # in-repo NYSE list rather than adding a calendar dependency.
+            # which is exactly what a missing-note alarm cannot afford.
+            # T-419: the holidays come from core.nyse_calendar (rules, standard library
+            # only). They used to be the feature foundry's list behind a broad `except`,
+            # and that import needs PyYAML, which the lean paper image does not have: in
+            # the cloud the list was EMPTY and this subtraction did nothing, silently.
             expected = {d.date().isoformat()
                         for d in pd.bdate_range(first, last)
-                        if d.date() not in _MARKET_HOLIDAYS}
+                        if is_session(d.date())}
         except Exception:
             expected = set(days)
         missing = sorted(expected - days)
@@ -1191,10 +1184,11 @@ MAX_CHRONIC = 5                 # this many chronically unresolvable predictions
 
 
 def last_completed_session(as_of: str) -> pd.Timestamp:
-    """The last NYSE session strictly before ``as_of`` (weekdays less the published
-    holidays) — the newest bar a pre-close run can legitimately have."""
+    """The last NYSE session strictly before ``as_of`` (weekdays less the scheduled
+    holidays, ``core.nyse_calendar``) — the newest bar a pre-close run can legitimately
+    have."""
     d = pd.Timestamp(str(as_of)[:10]) - pd.Timedelta(days=1)
-    while d.weekday() >= 5 or d.date() in _MARKET_HOLIDAYS:
+    while not is_session(d.date()):
         d -= pd.Timedelta(days=1)
     return d
 
