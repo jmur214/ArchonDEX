@@ -1859,47 +1859,90 @@ OAS_SERIES = ["BAMLH0A0HYM2", "BAMLC0A4CBBB"]      # HY OAS, BBB OAS
 OAS_WAYBACK_SNAPSHOTS = ["20251104204105"]          # pre-truncation captures (CSV endpoint)
 
 
-def pull_credit_spread_oas() -> str:
-    """Deep ICE BofA OAS history: recover from Wayback (once), then append the live
-    rolling tail daily. Idempotent — the deep rows are written once and preserved."""
+def _oas_archive(sid: str) -> pd.DataFrame:
+    """The archived rows of one series (empty when there is no archive, or none of it)."""
+    path = OUT_DIR / "credit_spread_oas.parquet"
+    if not path.exists():
+        return pd.DataFrame(columns=["series", "observation_date", "value"])
+    cur = pd.read_parquet(path)
+    return cur[cur["series"] == sid]
+
+
+def _oas_held(cur: pd.DataFrame) -> str:
+    """'N obs first..last' for a series' archived rows, or 'no archive on disk'."""
+    if cur.empty:
+        return "no archive on disk"
+    return f"{len(cur)} obs {cur.observation_date.min()}..{cur.observation_date.max()}"
+
+
+def _pull_one_oas(sid: str) -> tuple[bool, str]:
+    """(ok, '<sid>: …') for one series. The archive is only ever ADDED to. A live row
+    replaces the archived one for its date (FRED's revisions flow in, as before); a Wayback
+    row is written only for a date the archive does not hold, so an old snapshot can never
+    overwrite a newer value; and a night that brings nothing new does not touch the file.
+
+    T-419: the live FRED fetch was wrapped in ``except Exception: pass``. On nine nights
+    from 2026-11-18 to 11-27 (FRED was not serving the archiver's client name — see FRED_UA)
+    the nightly line read '<sid>: 7802 obs 1996-12-31..2026-11-16' — a success by every
+    word in it, the only tell being a last date that had stopped moving. A live tail that was
+    not fetched is now a FAILED series, with the reason, beside what the archive still holds."""
     import gzip
-    out = []
+    have = _oas_archive(sid)                      # an unreadable archive raises: FAILED
+    had_archive = not have.empty
+    archived_dates = set(have["observation_date"].astype(str))
+    frames, deep_err, live_err = [], None, None
+    # (1) the DEEP history, from pre-truncation archived snapshots
+    for ts in OAS_WAYBACK_SNAPSHOTS:
+        try:
+            raw = _get(f"https://web.archive.org/web/{ts}id_/"
+                       f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={sid}", timeout=120)
+            if raw[:2] == b"\x1f\x8b":
+                raw = gzip.decompress(raw)
+            deep = _fred_series_frame(sid, raw)
+            frames.append(deep[~deep["observation_date"].astype(str).isin(archived_dates)])
+        except Exception as e:
+            deep_err = f"{type(e).__name__}: {e}"
+    # (2) the LIVE rolling tail (keeps the series current going forward)
+    try:
+        frames.append(_fred_series_frame(sid, _get(
+            f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={sid}", timeout=60)))
+    except Exception as e:
+        live_err = f"{type(e).__name__}: {e}"
+    frames = [f for f in frames if len(f)]
+    if frames:
+        _append(pd.concat(frames, ignore_index=True),
+                OUT_DIR / "credit_spread_oas.parquet", ["series", "observation_date"])
+    held = _oas_held(_oas_archive(sid))
+    if live_err is not None:
+        return False, (f"{sid}: FAILED — the live FRED tail was not fetched ({live_err}); "
+                       f"archive kept: {held}")
+    if deep_err is not None and not had_archive:
+        # No deep history on disk and none recovered: the series would start ~3 years back.
+        return False, (f"{sid}: FAILED — the deep history was not recovered ({deep_err}); "
+                       f"live rows written: {held}")
+    # A Wayback miss with the deep history already archived loses nothing: say so, not FAILED.
+    return True, f"{sid}: {held}" + (" (wayback unreachable; archived history kept)"
+                                     if deep_err is not None else "")
+
+
+def pull_credit_spread_oas() -> str:
+    """Deep ICE BofA OAS history: recover from Wayback, then append the live rolling tail
+    daily. Idempotent — rows are only ever added, so the deep history is preserved.
+
+    The line says FAILED (and ends LOUD) when any series' live tail was not fetched or its
+    deep history is missing; ``_daily_rc`` then makes the run exit non-zero. Never raises."""
+    parts, ok = [], True
     for sid in OAS_SERIES:
         try:
-            frames = []
-            # (1) the DEEP history, from pre-truncation archived snapshots
-            for ts in OAS_WAYBACK_SNAPSHOTS:
-                try:
-                    url = (f"https://web.archive.org/web/{ts}id_/"
-                           f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={sid}")
-                    raw = _get(url, timeout=120)
-                    if raw[:2] == b"\x1f\x8b":
-                        raw = gzip.decompress(raw)
-                    frames.append(pd.read_csv(io.BytesIO(raw)))
-                except Exception:
-                    continue
-            # (2) the LIVE rolling tail (keeps the series current going forward)
-            try:
-                frames.append(pd.read_csv(io.BytesIO(_get(
-                    f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={sid}", timeout=60))))
-            except Exception:
-                pass
-            if not frames:
-                out.append(f"{sid}: NO source reachable — LOUD")
-                continue
-            df = pd.concat(frames, ignore_index=True)
-            df.columns = ["observation_date", "value"][:len(df.columns)]
-            df["value"] = pd.to_numeric(df["value"], errors="coerce")
-            df = df.dropna(subset=["value"])
-            df.insert(0, "series", sid)
-            _append(df, OUT_DIR / "credit_spread_oas.parquet", ["series", "observation_date"])
-            cur = pd.read_parquet(OUT_DIR / "credit_spread_oas.parquet")
-            cur = cur[cur["series"] == sid]
-            out.append(f"{sid}: {len(cur)} obs {cur.observation_date.min()}..{cur.observation_date.max()}")
+            good, part = _pull_one_oas(sid)
         except Exception as e:
-            out.append(f"{sid}: FAILED ({type(e).__name__})")
-    return ("credit_oas: " + " | ".join(out)
-            + "  [deep history from archived snapshots; FRED live serves ~3yr only]")
+            good, part = False, f"{sid}: FAILED ({type(e).__name__}: {e})"
+        ok = ok and good
+        parts.append(part)
+    tail = "  [deep history from archived snapshots; FRED live serves ~3yr only]"
+    if ok:
+        return "credit_oas: " + " | ".join(parts) + tail
+    return "credit_oas: FAILED — " + " | ".join(parts) + " — LOUD" + tail
 
 
 def _parse_args(argv: list[str] | None) -> argparse.Namespace:
@@ -1946,10 +1989,13 @@ def main(argv: list[str] | None = None) -> int:
 
 # The daily run's exit code. Most feeds are gated by the freshness verifier (zero fresh
 # rows) and by their cadence budgets, so their FAILED lines keep exit 0 (no double alarm,
-# no cry-wolf on known-flaky feeds). These three are not fully seen by any other gate — a
+# no cry-wolf on known-flaky feeds). These are not fully seen by any other gate — a
 # Kalshi PARTIAL day still writes rows, and nothing watches the resolvers — so their FAILED
 # line makes the run exit 1, which the launchd wrapper turns into its alarm.
-_RC_GATED_PREFIXES = ("kalshi:", "kalshi_resolve:", "polymarket_resolve:")
+# T-419: credit_oas joins them. It is collected by this laptop job only, the cloud's feed
+# gate declares it exempt for that reason, and the local verifier does not look at it — so
+# its nine silent nights (2026-11-18 to 11-27) had no gate at all.
+_RC_GATED_PREFIXES = ("kalshi:", "kalshi_resolve:", "polymarket_resolve:", "credit_oas:")
 
 
 def _daily_rc(lines: list[str]) -> int:
