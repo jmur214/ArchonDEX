@@ -26,6 +26,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from decimal import Decimal
+from fractions import Fraction
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -218,8 +219,30 @@ def is_real_number(x: Any) -> bool:
     return isinstance(x, (int, float)) and not isinstance(x, bool) and x == x and abs(x) != float("inf")
 
 
-def relative_return_holds(op: str, d: float, m: float) -> bool:
-    """Does ``d`` (a return difference) satisfy ``op`` against the threshold ``m``?"""
+def _exact(x: Any) -> Fraction:
+    """A close or a threshold as the exact decimal it is QUOTED as: 102.0 is 102, 0.1 is
+    1/10 (``str`` of a float is the shortest decimal that reads back as that float).
+
+    T-419: why the event desk's record is resolved with these and not with floats. A stock
+    that goes 100.00 -> 102.00 against a flat benchmark has moved exactly 200 bps, and
+    "within 200 bps" is TRUE. In floats 102.0 / 100.0 - 1 is 0.020000000000000018, which is
+    more than 200 / 1e4, so the claim scored FALSE — and `gt 200` scored TRUE. Any move that
+    lands exactly on its threshold was decided by the last bit of a division; a 10 % fall
+    (100 -> 90) read 9.999999999999998 % and missed "10% or more".
+
+    Used only where ``resolve`` is told ``extended=True`` (a record read from the event
+    ledger). The analysts' record is resolved with the float expressions it always was,
+    byte for byte: changing them would re-score a record that already exists. A
+    `price_above` needs no such care on either path — it compares one close with one level,
+    and two floats compare exactly."""
+    if not is_real_number(x):
+        raise ValueError(f"not a finite number: {x!r}")
+    return Fraction(str(x)) if isinstance(x, float) else Fraction(x)
+
+
+def relative_return_holds(op: str, d: Any, m: Any) -> bool:
+    """Does ``d`` (a return difference) satisfy ``op`` against the threshold ``m``? Both
+    are floats on the analysts' path and exact ``Fraction``s on the event desk's."""
     if op == "gt":
         return d > m
     if op == "gte":
@@ -361,6 +384,15 @@ def resolve(resolver: dict, note_date: str, as_of: str,
                 # a spin-off or a new listing: no price on the start date. It used to raise
                 # TypeError and take the whole day's eval with it.
                 return Resolution(False, None, exp, "price", "insufficient_window_data")
+            if extended:
+                # The event desk's record: exact arithmetic (see `_exact`).
+                if not all(is_real_number(v) for v in px):
+                    return Resolution(False, None, exp, "price", "insufficient_window_data")
+                a1, a0, b1, b0 = (_exact(v) for v in px)
+                d = (a1 / a0 - 1) - (b1 / b0 - 1)
+                out = int(relative_return_holds(
+                    resolver["op"], d, _exact(resolver.get("margin_bps", 0)) / 10000))
+                return Resolution(True, out, exp, "price", f"ra-rb={float(d):.4f}")
             ra, rb = px[0] / px[1] - 1, px[2] / px[3] - 1
             m = resolver.get("margin_bps", 0) / 1e4
             out = int(relative_return_holds(resolver["op"], ra - rb, m))
@@ -372,6 +404,16 @@ def resolve(resolver: dict, note_date: str, as_of: str,
         win = s[(s.index >= pd.Timestamp(resolver["start_date"])) & (s.index <= exp_ts)]
         if len(win) < 2:
             return Resolution(False, None, exp, "price", "insufficient_window_data")
+        if extended:
+            closes = win.tolist()
+            if not all(is_real_number(v) and v > 0 for v in closes):
+                return Resolution(False, None, exp, "price", "insufficient_window_data")
+            peak, worst = _exact(closes[0]), Fraction(0)
+            for close in map(_exact, closes):
+                peak = max(peak, close)
+                worst = max(worst, 1 - close / peak)
+            out = int(worst * 100 >= _exact(resolver["threshold_pct"]))
+            return Resolution(True, out, exp, "price", f"maxdd={float(worst * 100):.2f}%")
         dd = float((win / win.cummax() - 1).min()) * -100.0
         return Resolution(True, int(dd >= resolver["threshold_pct"]), exp, "price", f"maxdd={dd:.2f}%")
 
