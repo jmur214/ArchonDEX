@@ -115,6 +115,17 @@ def test_a_price_window_opens_at_the_call_not_at_the_filing():
     assert prediction_problem(canonical_statement(resolver), resolver) is None
 
 
+@pytest.mark.parametrize("resolver", [
+    _rr("gte", 0, "1997-01-17", "1997-01-20"),      # into the third Monday of January 1997
+    _dd("1990-06-01", "1990-06-15"),
+])
+def test_a_window_in_a_year_the_calendar_has_no_rules_for_is_refused(resolver):
+    """The calendar holds from 1998. A resolver dated before that is not judged on a list
+    that was never that year's — it is refused under its own code, call date or none."""
+    why = prediction_problem(canonical_statement(resolver), resolver)
+    assert why and why.startswith("window_outside_calendar"), why
+
+
 def test_the_rule_through_the_real_service(tmp_path):
     """The reviewer's case end to end: called Friday, Friday -> Saturday, `gte 0`."""
     resolver = _rr("gte", 0, "2026-12-04", "2026-12-05")

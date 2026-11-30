@@ -21,7 +21,7 @@ from datetime import date
 
 import pytest
 
-from core.nyse_calendar import has_session, is_session, nyse_holidays
+from core.nyse_calendar import FIRST_YEAR, has_session, is_session, nyse_holidays
 
 CHECKOUT = pathlib.Path(__file__).resolve().parents[1]
 
@@ -103,8 +103,41 @@ def test_the_rules_are_the_options_archivers_rules():
     """`scripts/archive_options_snapshots.py` is a standalone script with its own copy of the
     rules. The two must not drift."""
     opt = pytest.importorskip("scripts.archive_options_snapshots")
-    for year in range(1990, 2061):
+    for year in range(FIRST_YEAR, 2061):
         assert nyse_holidays(year) == opt.nyse_holidays(year), year
+
+
+# ── valid from 1998: an earlier year is refused, not answered (round 4, N-2) ───────────
+def test_the_first_year_is_1998_the_first_king_holiday():
+    """The NYSE first closed for Martin Luther King Jr. Day on 1998-01-19. That year is the
+    first whose list is the one these rules compute."""
+    assert FIRST_YEAR == 1998
+    assert date(1998, 1, 19) in nyse_holidays(1998) and not is_session(date(1998, 1, 19))
+    assert len(nyse_holidays(1998)) == 9
+    assert is_session(date(1998, 1, 20))
+
+
+@pytest.mark.parametrize("year", [1997, 1990, 1980, 1968, 1900, 0, -5])
+def test_a_year_before_1998_has_no_rules_here(year):
+    """1997-01-20 was the third Monday of January and the exchange was OPEN. Today's list
+    applied to that year called it a closure. The module refuses the year instead."""
+    with pytest.raises(ValueError, match="holds from 1998"):
+        nyse_holidays(year)
+
+
+@pytest.mark.parametrize("day", [date(1997, 1, 20), date(1997, 12, 31), date(1997, 12, 27),
+                                 date(1990, 6, 15)])
+def test_a_date_before_1998_is_not_judged(day):
+    """Weekdays and weekends alike: no answer is better than one nobody checked."""
+    with pytest.raises(ValueError):
+        is_session(day)
+
+
+def test_a_window_is_refused_only_for_the_dates_it_must_judge():
+    with pytest.raises(ValueError):
+        has_session(date(1997, 12, 26), date(1998, 1, 5))        # its first date is in 1997
+    assert has_session(date(1997, 12, 31), date(1998, 1, 2)) is True   # (1997-12-31, ...]: 1998 only
+    assert has_session(date(1997, 12, 31), date(1998, 1, 1)) is False  # New Year's Day 1998
 
 
 # ── it cannot go missing ───────────────────────────────────────────────────────────────

@@ -8,19 +8,32 @@ was therefore a trading day, silently: Thanksgiving counted as a missed analyst 
 "the last completed session" could be a day the market was shut. That list also ends in
 2026, so a window reaching into 2027 would have been judged on weekdays alone.
 
-A rule cannot go missing and does not run out: nothing is imported, nothing is read, and
-any year works. The cost is the one thing a rule cannot know — an UNSCHEDULED closure (a
-day of national mourning, a storm). Such a day is a session here. Callers that need the
-broker's word use the broker calendar (`paper_trader/market_calendar.py`).
+A rule cannot go missing and does not run out: nothing is imported, nothing is read. The
+cost is the one thing a rule cannot know — an UNSCHEDULED closure (a day of national
+mourning, a storm). Such a day is a session here. Callers that need the broker's word use
+the broker calendar (`paper_trader/market_calendar.py`).
+
+VALID FROM 1998 (`FIRST_YEAR`); an earlier year is REFUSED (ValueError), not answered. The
+list below is the one the NYSE has kept since 1998, the first year it closed for Martin
+Luther King Jr. Day (plus Juneteenth from 2022). Earlier years had other lists: no King
+holiday through 1997; Election Day closures until 1980; fixed-date holidays before 1971.
+The first cut of this module applied today's list to any year, so it called the third
+Monday of January a closure in 1990–1997 when the exchange was open. Nothing here asks
+about those years — every caller passes dates of the forward record — and a rule that
+returns a plausible, wrong list for a year nobody checked is the defect this module was
+written to remove. So the range is stated and enforced rather than extended backwards.
 
 The same rules are in `scripts/archive_options_snapshots.py` (a standalone script that
-imports nothing from this repo); `tests/test_t419_nyse_calendar.py` holds the two, and the
-feature foundry's published list for 2018–2026, to the same dates.
+imports nothing from this repo, and has no such floor: its copy still lists a King holiday
+before 1998, for years it never asks about). `tests/test_t419_nyse_calendar.py` holds the
+two to the same dates from 1998 on, and both to the feature foundry's list for 2018–2026.
 """
 from __future__ import annotations
 
 from datetime import date, timedelta
 from functools import lru_cache
+
+FIRST_YEAR = 1998       # the first year the present list of closures was in force
 
 
 def _easter(year: int) -> date:
@@ -60,7 +73,11 @@ def _observed(d: date) -> date:
 
 @lru_cache(maxsize=None)
 def nyse_holidays(year: int) -> frozenset[date]:
-    """The scheduled full-day NYSE closures of one year (nine before 2022, ten since)."""
+    """The scheduled full-day NYSE closures of one year (nine before 2022, ten since).
+    Raises ValueError for a year before ``FIRST_YEAR``: the rules here are not that year's."""
+    if year < FIRST_YEAR:
+        raise ValueError(f"nyse_calendar: no rules for {year} — the list of closures here "
+                         f"holds from {FIRST_YEAR}")
     hol: set[date] = set()
     ny = date(year, 1, 1)
     if ny.weekday() == 6:
@@ -81,13 +98,15 @@ def nyse_holidays(year: int) -> frozenset[date]:
 
 
 def is_session(d: date) -> bool:
-    """A weekday that is not a scheduled NYSE holiday."""
-    return d.weekday() < 5 and d not in nyse_holidays(d.year)
+    """A weekday that is not a scheduled NYSE holiday. Raises ValueError for a date before
+    ``FIRST_YEAR`` — weekends included: the answer for such a date is not known here."""
+    return d not in nyse_holidays(d.year) and d.weekday() < 5
 
 
 def has_session(after: date, through: date) -> bool:
     """Is there at least one session strictly after ``after`` and on or before ``through``?
-    Stops at the first one, so a window of decades costs a few steps."""
+    Stops at the first one, so a window of decades costs a few steps. Raises ValueError if
+    it has to judge a date before ``FIRST_YEAR``."""
     d = after + timedelta(days=1)
     while d <= through:
         if is_session(d):

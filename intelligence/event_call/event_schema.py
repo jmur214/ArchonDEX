@@ -231,9 +231,14 @@ def _resolver_problem(resolver: object, as_of: Optional[str], file_date: Optiona
     # before it. The window is (start, end] for a return or a drawdown and (as_of, by_date]
     # for a level. Sessions are core.nyse_calendar's: weekdays less the scheduled holidays.
     opens = called if t == "price_above" else start
-    if opens is not None and expiry is not None and not has_session(opens, expiry):
-        return (f"window_has_no_session: no NYSE session after {opens} and on or before "
-                f"{expiry}")
+    if opens is not None and expiry is not None:
+        try:
+            held = has_session(opens, expiry)
+        except ValueError as exc:      # a year the calendar has no rules for (before 1998)
+            return f"window_outside_calendar: {exc}"
+        if not held:
+            return (f"window_has_no_session: no NYSE session after {opens} and on or before "
+                    f"{expiry}")
     return None
 
 
