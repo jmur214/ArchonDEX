@@ -792,8 +792,10 @@ def _recalibrate_inplace(ordered: list[dict]) -> None:
 
     T-419: the fit is ``_isotonic_fit_predict`` (NumPy). It used to be a scikit-learn
     import made lazily inside this branch (T-310), which only DEFERRED the failure: the lean
-    paper image has no scikit-learn, so the day the 31st prediction resolved (2026-11-25)
-    the whole eval step raised ModuleNotFoundError and stopped rewriting its summary."""
+    paper image has no scikit-learn, so from the first run with more than MIN_RECAL_HISTORY
+    resolved predictions — 2026-09-04, when 61 resolved — every run that reached the
+    summary raised ModuleNotFoundError after appending its log rows. The cloud summary
+    stayed at "as_of 2026-09-03, 0 of 59" while the log grew to 289 resolved rows."""
     for i, r in enumerate(ordered):
         hist = ordered[:i]
         if len(hist) >= MIN_RECAL_HISTORY:

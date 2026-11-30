@@ -1,10 +1,13 @@
-"""T-419 fault 2 — the eval step crashed the day the 31st prediction resolved.
+"""T-419 fault 2 — the eval step crashed once more than 30 predictions had resolved.
 
 `eval_harness._recalibrate_inplace` imported scikit-learn lazily once the resolved history
-reached MIN_RECAL_HISTORY. The lean paper image has no scikit-learn, so from 2026-11-25
-`eval_harness.run` raised ModuleNotFoundError after appending its log rows and before
-writing its summary: the cloud summary still read "as_of 2026-09-03, 0 of 59 resolvable"
-while the log held 289 resolved predictions.
+reached MIN_RECAL_HISTORY. The lean paper image has no scikit-learn, so from 2026-09-04
+(the first run with resolved predictions: 61 that day) every run of `eval_harness.run`
+that reached the summary raised ModuleNotFoundError after appending its log rows and
+before writing it: the cloud summary still read "as_of 2026-09-03, 0 of 59 resolvable"
+on 2026-11-30, when the log held 289 resolved predictions. (Replayed day by day on a copy
+of the cloud log with the old code and scikit-learn blocked: the summary writes through
+09-03 and raises from 09-04 on.)
 
 The fit is now `_isotonic_fit_predict` (NumPy). Three kinds of test:
 

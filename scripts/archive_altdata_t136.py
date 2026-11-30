@@ -83,13 +83,14 @@ UA = {"User-Agent": "ArchonDEX-research/1.0"}
 #                          "Example-client/1.0", "Example Research", "Mozilla/5.0"
 # A refusal is an immediate stream reset over HTTP/2 and, over HTTP/1.1 (what urllib
 # speaks), a connection held open with no byte sent — 75 s and still nothing — which the
-# pull reports as "TimeoutError: The read operation timed out". So a longer timeout or a
-# retry cannot help: the request is refused, not slow.
-# The name above first went to FRED with the 2026-11-17 privacy fix. The rate-path pull has
-# timed out on the laptop from the next run (11-18) and in the cloud from the first run on
-# the image that carried the fix (11-19; the cloud copy ends 11-18); one laptop run, 11-28,
-# got through. The exact string above was NOT re-sent for this diagnosis (it names the
-# project) — names of its shape were, and were refused.
+# pull reports as "TimeoutError: The read operation timed out". A control request under
+# "python-urllib" straight after the refusals was served, so it is the name and not a rate
+# limit — and a longer timeout or a retry cannot help: the request is refused, not slow.
+# The name above first went to FRED with the 2026-11-17 privacy fix (21:42). On the laptop
+# the pull last worked at 17:30 that day and has timed out from the next run (11-18); the
+# cloud's copy ends 11-18, the day the fleet was redeployed with the fix (21:31). One laptop
+# run, 11-28, got through — unexplained. The exact string above was NOT re-sent for this
+# diagnosis (it names the project); names of its shape were, and were refused.
 # Why urllib's default rather than another served name: it is what the client is, it names
 # neither the project nor the owner, and it is what every `pandas.read_csv(<FRED url>)`
 # sends. Exact host only: a Wayback URL that embeds a FRED URL is not FRED.
@@ -122,8 +123,9 @@ def _is_fred_host(url: str) -> bool:
 
 def _headers_for(url: str) -> dict:
     """SEC hosts get the declared-contact UA their fair-access policy requires; FRED gets
-    urllib's own client name (the only kind its edge serves — see FRED_UA); every other
-    host gets the generic client name. Never send the contact address anywhere else."""
+    urllib's own client name (its edge refuses names shaped like the generic one — see
+    FRED_UA); every other host gets the generic client name. Never send the contact address
+    anywhere else."""
     if _is_sec_host(url):
         return SEC_UA
     return FRED_UA if _is_fred_host(url) else UA
