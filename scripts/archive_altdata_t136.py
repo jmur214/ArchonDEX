@@ -76,6 +76,25 @@ OUT_DIR = ROOT / "data" / "macro_data" / "alt"
 # USASpending, policyuncertainty.com, matteoiacoviello.com). `_get` picks SEC_UA only for
 # sec.gov hosts.
 UA = {"User-Agent": "ArchonDEX-research/1.0"}
+# T-419 (2026-11-30): FRED is asked under urllib's OWN client name, not the one above.
+# FRED's edge serves or refuses a request by its User-Agent. Measured from this laptop:
+#   served, 0.3-0.7 s      "python-urllib" (curl and urllib), "Python-urllib/3.14" (urllib)
+#   refused                "Example-research/1.0", "research-client/1.0",
+#                          "Example-client/1.0", "Example Research", "Mozilla/5.0"
+# A refusal is an immediate stream reset over HTTP/2 and, over HTTP/1.1 (what urllib
+# speaks), a connection held open with no byte sent — 75 s and still nothing — which the
+# pull reports as "TimeoutError: The read operation timed out". So a longer timeout or a
+# retry cannot help: the request is refused, not slow.
+# The name above first went to FRED with the 2026-11-17 privacy fix. The rate-path pull has
+# timed out on the laptop from the next run (11-18) and in the cloud from the first run on
+# the image that carried the fix (11-19; the cloud copy ends 11-18); one laptop run, 11-28,
+# got through. The exact string above was NOT re-sent for this diagnosis (it names the
+# project) — names of its shape were, and were refused.
+# Why urllib's default rather than another served name: it is what the client is, it names
+# neither the project nor the owner, and it is what every `pandas.read_csv(<FRED url>)`
+# sends. Exact host only: a Wayback URL that embeds a FRED URL is not FRED.
+FRED_HOST = "fred.stlouisfed.org"
+FRED_UA = {"User-Agent": f"Python-urllib/{urllib.request.__version__}"}
 SNAP_DATE = pd.Timestamp.now().strftime("%Y-%m-%d")
 
 KEYWORDS = ["fed", "rate", "recession", "inflation", "cpi", "gdp", "election",
@@ -96,10 +115,18 @@ def _is_sec_host(url: str) -> bool:
     return host == "sec.gov" or host.endswith(".sec.gov")
 
 
+def _is_fred_host(url: str) -> bool:
+    from urllib.parse import urlparse
+    return (urlparse(url).hostname or "").lower() == FRED_HOST
+
+
 def _headers_for(url: str) -> dict:
-    """SEC hosts get the declared-contact UA their fair-access policy requires; every other
+    """SEC hosts get the declared-contact UA their fair-access policy requires; FRED gets
+    urllib's own client name (the only kind its edge serves — see FRED_UA); every other
     host gets the generic client name. Never send the contact address anywhere else."""
-    return SEC_UA if _is_sec_host(url) else UA
+    if _is_sec_host(url):
+        return SEC_UA
+    return FRED_UA if _is_fred_host(url) else UA
 
 
 def _get(url: str, timeout: int = 90) -> bytes:
@@ -1344,22 +1371,40 @@ def snapshot_kxfed() -> str:
         return f"kxfed: FAILED ({type(e).__name__}: {e})"
 
 
+def _fred_series_frame(sid: str, blob: bytes) -> pd.DataFrame:
+    """One fredgraph.csv body as (series, observation_date, value). RAISES unless it is a
+    date column and a value column with at least one numeric value on a date that parses:
+    a 200 that carries a block page, a bare header or an all-blank series is not a quiet
+    day, and writing what is left of it would pass off a failed pull as an archived one."""
+    df = pd.read_csv(io.BytesIO(blob))
+    if df.shape[1] != 2:
+        raise ValueError(f"{sid}: {df.shape[1]} column(s), expected a date and a value")
+    df.columns = ["observation_date", "value"]
+    df["value"] = pd.to_numeric(df["value"], errors="coerce")
+    df = df.dropna(subset=["value"])        # FRED leaves the value blank on a no-print day
+    if df.empty:
+        raise ValueError(f"{sid}: no numeric observation in the response")
+    if pd.to_datetime(df["observation_date"], errors="coerce", format="ISO8601").isna().any():
+        raise ValueError(f"{sid}: an observation whose date does not parse")
+    df.insert(0, "series", sid)
+    return df
+
+
 def pull_fred_rate_path() -> str:
     """The FRED resolution series (DFEDTARL/U + EFFR) — what the KXFED markets
     settle against. Keyless fredgraph.csv; long-form (series, observation_date,
-    value), deduped so it re-fetches the full history idempotently each run."""
+    value), deduped so it re-fetches the full history idempotently each run.
+
+    All or nothing: every series must come back usable (``_fred_series_frame``) or the
+    line says FAILED and the file is not touched. One attempt per series — see FRED_UA for
+    why a retry or a longer timeout is not the remedy for the 2026-11 timeouts."""
     try:
         frames = []
         for sid in FRED_RATE_SERIES:
             url = f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={sid}"
-            df = pd.read_csv(io.BytesIO(_get(url, timeout=60)))
-            df.columns = ["observation_date", "value"]
-            df["value"] = pd.to_numeric(df["value"], errors="coerce")
-            df = df.dropna(subset=["value"])
-            df.insert(0, "series", sid)
-            frames.append(df)
+            frames.append(_fred_series_frame(sid, _get(url, timeout=60)))
         if not frames:
-            return "fred_rate_path: no series fetched"
+            return "fred_rate_path: FAILED (no series listed)"
         allf = pd.concat(frames, ignore_index=True)
         _append(allf, OUT_DIR / "fred_rate_path.parquet",
                 ["series", "observation_date"])
