@@ -388,7 +388,8 @@ class EventCall(BaseModel):
     def _consistency(self, info: ValidationInfo) -> "EventCall":
         # PIT: the document must not be dated after the decision (no reading the future).
         if _dt.date.fromisoformat(self.file_date) > _dt.date.fromisoformat(self.as_of):
-            raise ValueError("file_date is after as_of (PIT violation)")
+            raise ValueError(f"file_date_after_as_of: the document is dated {self.file_date}, "
+                             f"after the call date {self.as_of} (PIT violation)")
         # a 'routine_non_material' call cannot smuggle high materiality.
         if self.event_type == "routine_non_material" and self.materiality > _MATERIALITY_ROUTINE_MAX:
             raise ValueError(f"routine_non_material with materiality {self.materiality} > {_MATERIALITY_ROUTINE_MAX}")
