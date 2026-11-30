@@ -1551,17 +1551,12 @@ def main(argv=None, *, now=None, client=None, cloud=None, root=None,
                     prev_session=str(latest_bar_date) if latest_bar_date else None)
                 print(f"   INTEL      {_ip.summary_line()}")
                 # T-412: the event interpreter's view of its feed, on the record.
+                # T-419: with the causes of its invalid and refused calls (counts by
+                # cause), in the line and in the register outcome.
                 _ev = _ip.event if isinstance(_ip.event, dict) else {}
-                _evf = _ev.get("feed") or {}
-                print(f"   EVENT-FEED status={_ev.get('status')} reason={_ev.get('reason')} "
-                      f"panel_ok={_evf.get('ok')} newest={_evf.get('newest_filing_date')} "
-                      f"docs={_ev.get('n_documents')} called={_ev.get('n_called')} "
-                      f"ok={_ev.get('n_ok')} no_body={_ev.get('n_no_body')} "
-                      f"deferred={_ev.get('n_deferred')}")
+                print(_sr.event_feed_line(_ev))
                 register.outcome(_sr.INTEL_PULSE, {"event": {
-                    k: _ev.get(k) for k in ("status", "reason", "n_documents", "n_called",
-                                            "n_ok", "n_no_body", "n_invalid", "n_skipped",
-                                            "n_deferred")}},
+                    k: _ev.get(k) for k in _sr.EVENT_OUTCOME_KEYS}},
                     problem=_sr.event_interpreter_problems(_ev))
             except Exception as exc:
                 print(f"   INTEL warn: {type(exc).__name__} (non-fatal, report-only)")

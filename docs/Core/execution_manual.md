@@ -1484,8 +1484,13 @@ whole hoard, and pushes nothing when that pull was incomplete), `EDGAR-8K` (the 
 feed into `data/macro_data/alt/edgar_8k_items.parquet` + `edgar_8k_fetch_receipt.json`, SEC hosts
 only; a line starting `FAILED` or `PARTIAL` is a degraded feed and says why),
 `THESIS-FALSIFIERS[<desk>]` (fired / not_fired / pending / unresolvable), `EVENT-FEED` (what the
-event interpreter saw and called) and an `EVAL` line with the share of today's judged predictions
-that resolved, and the reasons and symbols of those that did not. On EVERY account, at the tail:
+event interpreter saw and called; since T-419 also `invalid=` / `skipped=` and, when either is
+non-zero, `invalid_reasons={cause: count}` / `skipped_reasons={…}` — the top five causes, the rest
+under `(other)`; the same counts ride in the register's `intel_pulse` outcome) and an `EVAL` line
+with the share of today's judged predictions that resolved, and the reasons and symbols of those
+that did not (if the eval step raises, the line is `EVAL warn: <error>` and
+`data/intel/analyst_eval_summary.json` is rewritten with `status: failed` and no metrics — the
+census clock `eval_scored_when_due` then reads MISS). On EVERY account, at the tail:
 `12. SOURCES` — the
 source register (`paper_trader/source_register.py`), also written to the heartbeat as
 `source_register`. Read it as: each declared source, each reader, a verdict (fresh / absent /

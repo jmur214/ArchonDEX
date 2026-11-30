@@ -422,25 +422,59 @@ def event_interpreter_problems(ev: Any) -> List[str]:
 
     def n(k: str) -> int:
         return int(ev.get(k) or 0)
+
+    def why(k: str) -> str:
+        """'; reasons: a ×3, b ×1' — T-419: a count of refusals explains nothing."""
+        reasons = ev.get(k)
+        if not isinstance(reasons, dict) or not reasons:
+            return ""
+        return "; reasons: " + ", ".join(f"{c} ×{m}" for c, m in reasons.items())
     docs, looked = n("n_documents"), n("n_documents") - n("n_deferred")
     if docs and not n("n_ok"):
         out.append(f"event interpreter read {docs} document(s) and interpreted none "
                    f"(no body {n('n_no_body')}, invalid {n('n_invalid')}, refused "
-                   f"{n('n_skipped')}, deferred {n('n_deferred')})")
+                   f"{n('n_skipped')}, deferred {n('n_deferred')})"
+                   + (why("invalid_reasons") if n("n_invalid") else ""))
     elif looked > 0:
         if n("n_no_body") / looked > MAX_NO_BODY_SHARE:
             out.append(f"event interpreter: no filing body for {n('n_no_body')} of {looked} "
                        f"document(s) (threshold {MAX_NO_BODY_SHARE:.0%})")
         if n("n_invalid") / looked > MAX_INVALID_SHARE:
             out.append(f"event interpreter: {n('n_invalid')} of {looked} replies invalid "
-                       f"(threshold {MAX_INVALID_SHARE:.0%})")
+                       f"(threshold {MAX_INVALID_SHARE:.0%})" + why("invalid_reasons"))
     if n("n_skipped"):
         out.append(f"event interpreter: {n('n_skipped')} call(s) refused or failed "
-                   f"(budget, kill switch or model error)")
+                   f"(budget, kill switch or model error)" + why("skipped_reasons"))
     if n("n_deferred"):
         out.append(f"event interpreter: {n('n_deferred')} of {docs} document(s) deferred to "
                    f"the next run")
     return out
+
+
+# What the daily run records of the event interpreter's day, in its log line and in the
+# register outcome. T-419: both now carry the CAUSES of the invalid and refused calls.
+EVENT_OUTCOME_KEYS = ("status", "reason", "n_documents", "n_called", "n_ok", "n_no_body",
+                      "n_invalid", "n_skipped", "n_deferred", "invalid_reasons",
+                      "skipped_reasons")
+
+
+def event_feed_line(ev: Any) -> str:
+    """The run log's EVENT-FEED line: the feed's state, the day's counts, and — when any
+    reply was invalid or any call refused — the count by cause. "invalid 55" with no cause
+    cost a trip to the raw archive (T-419)."""
+    ev = ev if isinstance(ev, dict) else {}
+    feed = ev.get("feed") or {}
+    line = (f"   EVENT-FEED status={ev.get('status')} reason={ev.get('reason')} "
+            f"panel_ok={feed.get('ok')} newest={feed.get('newest_filing_date')} "
+            f"docs={ev.get('n_documents')} called={ev.get('n_called')} "
+            f"ok={ev.get('n_ok')} no_body={ev.get('n_no_body')} "
+            f"deferred={ev.get('n_deferred')} invalid={ev.get('n_invalid')} "
+            f"skipped={ev.get('n_skipped')}")
+    for label, key in (("invalid_reasons", "invalid_reasons"),
+                       ("skipped_reasons", "skipped_reasons")):
+        if ev.get(key):
+            line += f" {label}={ev[key]}"
+    return line
 
 
 def register_line(block: Dict[str, Any]) -> str:
