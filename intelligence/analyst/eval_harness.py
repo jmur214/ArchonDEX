@@ -242,8 +242,8 @@ def is_resolvable_spec(r: dict, *, extended: bool = False) -> tuple[bool, str]:
 
     ``extended=False`` (the default) is resolver/v1, byte for byte what the analyst notes
     and the thesis desk have always been validated against — their gate does not move.
-    ``extended=True`` also admits the four resolver/v2 relative_return ops (see above).
-    ``resolve()`` always reads the extended vocabulary: anything valid can be scored."""
+    ``extended=True`` also admits the four resolver/v2 relative_return ops (see above);
+    ``resolve()`` is handed it only for a record read from the event ledger."""
     if not isinstance(r, dict) or r.get("type") not in RESOLVER_TYPES:
         return False, f"type not in {sorted(RESOLVER_TYPES)}"
     t = r["type"]
@@ -309,11 +309,18 @@ def _has_thru(s: pd.Series, d: pd.Timestamp) -> bool:
 
 
 def resolve(resolver: dict, note_date: str, as_of: str,
-            price_fn: PriceFn = _disk_price, event_fn: EventFn = _disk_event) -> Optional[Resolution]:
+            price_fn: PriceFn = _disk_price, event_fn: EventFn = _disk_event, *,
+            extended: bool = False) -> Optional[Resolution]:
     """Resolve one prediction as-of `as_of`. Returns None if NOT YET EXPIRED (wait);
     a Resolution otherwise (resolvable True with outcome, or False with a reason —
-    NEVER a fabricated outcome)."""
-    ok, why = is_resolvable_spec(resolver, extended=True)
+    NEVER a fabricated outcome).
+
+    ``extended`` chooses the vocabulary (see ``is_resolvable_spec``). The default is
+    resolver/v1: an analyst note or a thesis falsifier that carries gte / lte / within /
+    outside is ``invalid_resolver``, exactly as before those ops existed. ``_run`` passes
+    ``extended=True`` only for a record ``_load_event_ledger`` read from the event ledger
+    under event_call/v2 — the one desk whose schema defines the four ops."""
+    ok, why = is_resolvable_spec(resolver, extended=extended)
     t = resolver.get("type")
     exp = resolver.get("by_date") or resolver.get("end_date") or ""
     if not ok:
@@ -513,6 +520,17 @@ try:
 except Exception:                      # off-tree: keep the harness runnable standalone
     NOTE_GLOBS = ("note_*.json", "analyst_note_*.json")
 
+# WHICH RECORDS MAY USE THE resolver/v2 OPS (T-419). The four new relative_return ops are
+# the event desk's: its schema (event_call/v2) defines them and ties the statement to the
+# resolver. Nothing does that for an analyst note, so on an analyst's record they must stay
+# what they were before the ops existed — `invalid_resolver`, never a score. The vocabulary
+# is therefore decided by WHERE a record was read from, not by anything the record says:
+# `_load_event_ledger` sets this key (True only under a schema listed below) and
+# `_project_note` — every analyst note, live or backfilled — sets it False, over whatever
+# the note's own JSON carries. A note that dresses as an event call gains nothing.
+_LEDGER_V2 = "_event_ledger_v2"
+V2_OPS_EVENT_SCHEMAS = ("event_call/v2",)
+
 
 def _project_note(raw: dict, path: Optional[Path] = None, source: str = "analyst_constrained") -> dict:
     """Project an analyst_note/v1 into the note shape run() consumes — the same
@@ -526,7 +544,9 @@ def _project_note(raw: dict, path: Optional[Path] = None, source: str = "analyst
             "model_id": raw.get("model_id") or prov.get("model_id_served")
                         or prov.get("model_id_requested", ""),
             "prompt_version": raw.get("prompt_version") or prov.get("prompt_version", ""),
-            "source": raw.get("source") or source}
+            "source": raw.get("source") or source,
+            # An analyst note is resolver/v1 whatever its own text says (see _LEDGER_V2).
+            _LEDGER_V2: False}
 
 
 def _load_notes(notes_dir: Path, source: str = "analyst_constrained") -> list[dict]:
@@ -610,14 +630,19 @@ def _load_event_ledger(path: Path) -> list[dict]:
     (note_id / note_date / model_id / prompt_version / predictions[resolver/v1]) →
     CONSUMED UNCHANGED, zero harness or ledger change (claim holds, no drift). We only
     tag each prediction's `category` with `event:<event_type>` (from the `event_call`
-    block that rides alongside) so the summary segments per event type, as D intended."""
+    block that rides alongside) so the summary segments per event type, as D intended.
+
+    T-419: a record written under event_call/v2 may carry the four resolver/v2 ops, and is
+    marked so here (``_LEDGER_V2``) — the only place the mark is ever set True."""
     out = []
     for rec in _load_log(path):
-        et = (rec.get("event_call") or {}).get("event_type")
+        block = rec.get("event_call") if isinstance(rec.get("event_call"), dict) else {}
+        et = block.get("event_type")
         if et:
             for p in rec.get("predictions", []):
                 if isinstance(p, dict):
                     p.setdefault("category", f"event:{et}")
+        rec[_LEDGER_V2] = block.get("schema_version") in V2_OPS_EVENT_SCHEMAS
         out.append(rec)
     return out
 
@@ -770,7 +795,8 @@ def _run(as_of: str, notes: Optional[list[dict]] = None, *, price_fn: PriceFn = 
             # One bad prediction must not cost the rest: before this guard a single
             # raising resolver left the whole day's log and summary unwritten, every day.
             try:
-                res = resolve(spec, note.get("note_date", ""), as_of, price_fn, event_fn)
+                res = resolve(spec, note.get("note_date", ""), as_of, price_fn, event_fn,
+                              extended=note.get(_LEDGER_V2) is True)
             except Exception as exc:              # noqa: BLE001 — recorded, never fabricated
                 res = Resolution(False, None, _expiry(spec), "resolver",
                                  f"error:{type(exc).__name__}")

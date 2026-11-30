@@ -48,8 +48,10 @@ def _prices(a_end: float, b_end: float = 100.0) -> dict:
 
 
 def _outcome(resolver: dict, a_end: float, b_end: float = 100.0) -> int:
+    """Resolved with the event desk's vocabulary (``extended=True``); the default — the
+    analysts' — is locked in test_t419_v2_ops_event_ledger_only.py."""
     res = eh.resolve(resolver, AS_OF, "2026-12-02", _prices(a_end, b_end).get,
-                     lambda source, event_id: None)
+                     lambda source, event_id: None, extended=True)
     assert res is not None and res.resolvable, res
     return res.outcome
 
@@ -108,9 +110,11 @@ def test_a_malformed_new_op_is_never_scored(bad):
     """Fail closed: no positive band half-width, a margin that is not a number, an op the
     harness does not have — unresolvable, with no outcome."""
     assert eh.is_resolvable_spec(bad, extended=True)[0] is False
-    res = eh.resolve(bad, AS_OF, "2026-12-02", _prices(101.0).get, lambda s, e: None)
-    assert res is not None and not res.resolvable and res.outcome is None
-    assert res.detail.startswith("invalid_resolver:")
+    for extended in (True, False):
+        res = eh.resolve(bad, AS_OF, "2026-12-02", _prices(101.0).get, lambda s, e: None,
+                         extended=extended)
+        assert res is not None and not res.resolvable and res.outcome is None
+        assert res.detail.startswith("invalid_resolver:")
 
 
 # ── the analysts' gate did not move ────────────────────────────────────────────────────
