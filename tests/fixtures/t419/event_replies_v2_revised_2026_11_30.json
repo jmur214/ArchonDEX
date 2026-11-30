@@ -1,0 +1,27 @@
+{
+ "_about": "T-419 round 4. Two replies of the event interpreter under the REVISED text of event_interpreter/v2 (sha256 b6be1889…d3ec2a), from the bounded live smoke of 2026-11-30 (10 paid calls into a scratch directory, never the forward ledger; claude-haiku-4-5). `response` is byte-for-byte what the model returned — inside a markdown fence, although the prompt asks for none. Each statement is its resolver's own sentence, each window opens on the call date (2026-11-30), not on the filing date before it, and one prediction is measured against a sector fund from the declared list. The filing text is NOT stored: the tests use a synthetic body.",
+ "replies": [
+  {
+   "case": "two_predictions_against_spy",
+   "document_ref": "0001193125-26-480257#8.01",
+   "as_of": "2026-11-30",
+   "symbol": "XYZ",
+   "file_date": "2026-11-27",
+   "item_code": "8.01",
+   "model_id_served": "claude-haiku-4-5-20251001",
+   "prompt_sha256": "b6be18892cb4bd631f1c88c3f37e04cc21b97062e1f6cdb31e7eda965fd3ec2a",
+   "response": "```json\n{\n  \"event_type\": \"legal_regulatory\",\n  \"materiality\": 0.72,\n  \"direction\": \"bearish\",\n  \"rationale\": \"Block, Inc. announced an agreement in principle to settle a federal securities class action for approximately $442.5 million, subject to court approval. This material settlement represents a significant cash outflow and legal liability resolution for the company.\",\n  \"predictions\": [\n    {\n      \"statement\": \"XYZ underperforms SPY by more than 200 bps from 2026-11-30 to 2026-12-14.\",\n      \"probability\": 0.58,\n      \"horizon\": \"2 weeks\",\n      \"resolver\": {\n        \"type\": \"relative_return\",\n        \"symbol_a\": \"XYZ\",\n        \"symbol_b\": \"SPY\",\n        \"start_date\": \"2026-11-30\",\n        \"end_date\": \"2026-12-14\",\n        \"op\": \"lt\",\n        \"margin_bps\": -200\n      }\n    },\n    {\n      \"statement\": \"XYZ's return is within 500 bps of SPY's from 2026-11-30 to 2026-12-31.\",\n      \"probability\": 0.42,\n      \"horizon\": \"1 month\",\n      \"resolver\": {\n        \"type\": \"relative_return\",\n        \"symbol_a\": \"XYZ\",\n        \"symbol_b\": \"SPY\",\n        \"start_date\": \"2026-11-30\",\n        \"end_date\": \"2026-12-31\",\n        \"op\": \"within\",\n        \"margin_bps\": 500\n      }\n    }\n  ],\n  \"suspected_prompt_injection\": false\n}\n```"
+  },
+  {
+   "case": "one_against_a_sector_fund",
+   "document_ref": "0001193125-26-476850#1.01",
+   "as_of": "2026-11-30",
+   "symbol": "FE",
+   "file_date": "2026-11-25",
+   "item_code": "1.01",
+   "model_id_served": "claude-haiku-4-5-20251001",
+   "prompt_sha256": "b6be18892cb4bd631f1c88c3f37e04cc21b97062e1f6cdb31e7eda965fd3ec2a",
+   "response": "```json\n{\n  \"event_type\": \"material_agreement\",\n  \"materiality\": 0.45,\n  \"direction\": \"neutral\",\n  \"rationale\": \"FirstEnergy contributed 6.3 million shares (~$300 million) to its pension trust to satisfy future funding obligations, with State Street as independent fiduciary; this is a routine pension funding action that reduces cash but strengthens balance sheet and pension funding status, neither clearly bullish nor bearish.\",\n  \"predictions\": [\n    {\n      \"statement\": \"FE's return is within 300 bps of SPY's from 2026-11-30 to 2026-12-15.\",\n      \"probability\": 0.62,\n      \"horizon\": \"15 trading days\",\n      \"resolver\": {\n        \"type\": \"relative_return\",\n        \"symbol_a\": \"FE\",\n        \"symbol_b\": \"SPY\",\n        \"start_date\": \"2026-11-30\",\n        \"end_date\": \"2026-12-15\",\n        \"op\": \"within\",\n        \"margin_bps\": 300\n      }\n    },\n    {\n      \"statement\": \"FE outperforms XLU by at least 50 bps from 2026-11-30 to 2026-12-15.\",\n      \"probability\": 0.48,\n      \"horizon\": \"15 trading days\",\n      \"resolver\": {\n        \"type\": \"relative_return\",\n        \"symbol_a\": \"FE\",\n        \"symbol_b\": \"XLU\",\n        \"start_date\": \"2026-11-30\",\n        \"end_date\": \"2026-12-15\",\n        \"op\": \"gte\",\n        \"margin_bps\": 50\n      }\n    }\n  ],\n  \"suspected_prompt_injection\": false\n}\n```"
+  }
+ ]
+}

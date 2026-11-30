@@ -400,6 +400,35 @@ def test_a_first_text_reply_whose_windows_open_at_the_filing_date_is_refused(tmp
                                   file_date=r["file_date"], symbol=r["symbol"]) is None
 
 
+# ── REAL replies written under the REVISED text (the smoke of round 4) ─────────────────
+REVISED_FIXTURE = (CHECKOUT / "tests" / "fixtures" / "t419"
+                   / "event_replies_v2_revised_2026_11_30.json")
+REAL_REVISED = {r["case"]: r for r in json.loads(REVISED_FIXTURE.read_text())["replies"]}
+
+
+@pytest.mark.parametrize("case,shapes", [
+    ("two_predictions_against_spy", [("lt", "SPY", -200), ("within", "SPY", 500)]),
+    ("one_against_a_sector_fund", [("within", "SPY", 300), ("gte", "XLU", 50)]),
+])
+def test_a_real_reply_under_the_revised_text_is_a_call(tmp_path, case, shapes):
+    """What the model wrote when given the revised prompt, byte for byte, through the real
+    service: every statement its resolver's own sentence, every window opening on the call
+    date (the documents were filed three and five days earlier), a declared benchmark."""
+    r = REAL_REVISED[case]
+    assert r["prompt_sha256"] == V2_TEXT_SHA and r["file_date"] < r["as_of"]
+    res = _serve_real(tmp_path, r)
+    assert res.status == "ok", res.status
+    rec = json.loads((tmp_path / "event_calls.jsonl").read_text().splitlines()[0])
+    assert [(p["resolver"]["op"], p["resolver"]["symbol_b"], p["resolver"]["margin_bps"])
+            for p in rec["predictions"]] == shapes
+    for p in rec["predictions"]:
+        assert p["statement"] == canonical_statement(p["resolver"])
+        assert p["resolver"]["start_date"] == r["as_of"]          # not the filing date
+        assert p["resolver"]["symbol_a"] == r["symbol"]
+        assert p["claim"] == eh.render_claim(p["resolver"], r["as_of"])
+    assert rec["note_date"] == r["as_of"] and rec["event_call"]["file_date"] == r["file_date"]
+
+
 def test_the_prompt_files_are_the_ones_the_evidence_was_gathered_on():
     """A prompt is the instrument: an edit is a VERSION BUMP (copy to v3.txt and move the
     caller), never an edit in place. v2 is pinned to the text its live smoke ran on and that
@@ -419,6 +448,7 @@ def test_the_prompt_files_are_the_ones_the_evidence_was_gathered_on():
     assert V2_TEXT_SHA != FIRST_V2_TEXT_SHA
     assert sha("v1.txt") == "ecd3cbdae3b5a3cdfa1fa5b35c1a78d719b3e93446c96e353c16312ee5569b1b"
     assert all(r["prompt_sha256"] == FIRST_V2_TEXT_SHA for r in REAL_V2.values())
+    assert all(r["prompt_sha256"] == sha("v2.txt") for r in REAL_REVISED.values())
 
 
 # ── the ledger carries what is scored ──────────────────────────────────────────────────

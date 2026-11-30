@@ -27,10 +27,19 @@ the machine actually produces rather than against a hand-written idea of it.
   an invented resolver type, a null price level. Model replies only: no filing
   text is stored.
 - `t419/event_replies_v2_2026_11_30.json` — two real replies written under the
-  `event_interpreter/v2` prompt, from the bounded live smoke of 2026-11-30 (ten
-  paid calls into a scratch directory, never the forward ledger). Used by
-  `test_t419_event_resolver_contract.py`. Both meet `event_call/v2` as written;
-  both are still fenced.
+  FIRST text of the `event_interpreter/v2` prompt, from the bounded live smoke
+  of 2026-11-30 (ten paid calls into a scratch directory, never the forward
+  ledger). Used by `test_t419_event_resolver_contract.py`. Both are still
+  fenced, and every statement is its resolver's own sentence. Since the text
+  was revised (before first use) one of the two is refused: its three windows
+  open on the filing date, three days before the call. The file's bytes are as
+  first vendored; its own `_about` line predates the revision.
+- `t419/event_replies_v2_revised_2026_11_30.json` — two real replies written
+  under the REVISED text of the same prompt, from its own bounded live smoke
+  the same day (ten paid calls, a scratch directory). Used by
+  `test_t419_event_resolver_contract.py`. Every window opens on the call date;
+  one prediction is measured against a sector fund (XLU) from the declared
+  benchmark list.
 - `t419/analyst_replies_long_reason.json` — two real analyst replies from the
   same archive (`agentic_raw_2026-11-27.json`, `raw_2026-11-10.json`), each
   rejected whole by the old 300-character cap on `no_action_reason` (461 and

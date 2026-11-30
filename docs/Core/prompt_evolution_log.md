@@ -538,3 +538,28 @@ version rather than leave a `v2` that was never used and start the record at
 - **Pre-stated outcome measures: unchanged** (1–4 above). Measure 2's floor for
   the bounded smoke of the revised text was set before it ran: at least 7 of 10
   replies accepted, or stop and report before changing anything else.
+
+**The smoke of the revised text, 2026-11-30 (not a forward record).** Ten paid
+calls through the real `run_forward`, the real SEC body fetch and the real model
+adapter into a scratch directory — the same ten documents as the first smoke
+(three filed 11-27, seven filed 11-25; called 11-30), `claude-haiku-4-5-20251001`,
+$0.0599 by the cost governor's own rows (41,361 input / 3,702 output tokens).
+
+| | first text | revised text |
+|---|---:|---:|
+| replies accepted when written | 10 of 10 | 10 of 10 |
+| the same replies against the final rules | 1 of 10 | 10 of 10 |
+| predictions | 19 | 15 |
+| statements byte-equal to the resolver's sentence | 19 | 15 |
+| windows opening before the call date | 18 | 0 |
+| windows opening on the call date | 1 | 15 |
+| benchmark | SPY ×18 | SPY ×14, XLU ×1 |
+
+Nine of the first text's ten replies are refused under the final rules, each for
+`window_starts_before_as_of` and for nothing else. The tenth (one prediction,
+its window on the call date) is accepted. Under the revised text the resolver
+shapes were `within` ×10, `gt` ×2, `lt` ×2, `gte` ×1: no `price_above` and no
+`dd_exceeds`, so the level rules and the drawdown bounds have still not met a
+live reply. All ten replies were fenced, as before. Two are vendored as
+`tests/fixtures/t419/event_replies_v2_revised_2026_11_30.json`; the first text's
+two stay beside them.
