@@ -80,7 +80,12 @@ _META_EVENT_TYPES = ("routine_non_material", "other_material")
 EVENT_TYPES = _8K_EVENT_TYPES + _SPECIAL_SIT_EVENT_TYPES + _META_EVENT_TYPES
 
 _MATERIALITY_ROUTINE_MAX = 0.30      # a 'routine_non_material' call cannot claim high materiality
-_SYM = r"^[A-Z][A-Z0-9.\-]{0,9}$"
+# A ticker: a letter, up to five more letters or digits, and at most ONE class suffix of one
+# or two characters after a single '.' or '-' (BRK-B, BF.B). The first cut,
+# `[A-Z][A-Z0-9.\-]{0,9}`, also passed "ZZZZ.", "ZZZZ-", "A..B" and "A-.-": strings no
+# price series is keyed by, which would have sat in the ledger unresolvable. Every one of
+# the 1,202 tickers of the S&P 500 membership panel (the 8-K universe) matches this rule.
+_SYM = r"^[A-Z][A-Z0-9]{0,5}(?:[.\-][A-Z0-9]{1,2})?$"
 
 
 def sha256_text(s: str) -> str:
