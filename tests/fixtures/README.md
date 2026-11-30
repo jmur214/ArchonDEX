@@ -25,3 +25,9 @@ the machine actually produces rather than against a hand-written idea of it.
   replies had and the bare `json.loads` rejected. One is valid inside its fence;
   two break the resolver contract (an invented resolver type; a null price
   level) and must stay refused. Model replies only: no filing text is stored.
+- `t419/analyst_replies_long_reason.json` — two real analyst replies from the
+  same archive (`agentic_raw_2026-11-27.json`, `raw_2026-11-10.json`), each
+  rejected whole by the old 300-character cap on `no_action_reason` (461 and
+  333 characters). Used by `test_t419_no_action_reason_limit.py`. `response` is
+  byte-for-byte what the model returned, including the agentic arm's prose
+  before its JSON.

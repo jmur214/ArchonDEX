@@ -19,7 +19,7 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
-from intelligence.analyst.note_schema import validate_note
+from intelligence.analyst.note_schema import NO_ACTION_REASON_MAX_CHARS, validate_note
 from paper_trader.llm_analyst_constructor import LLMAnalystConstructor
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -164,7 +164,10 @@ def test_extra_forbid_still_bites_on_a_genuinely_unknown_key():
 
 
 def test_an_overlong_reason_is_rejected():
-    n, _ = validate_note(_note(reason="x" * 400))
+    """T-419 moved the bound from 300 to NO_ACTION_REASON_MAX_CHARS (the 300 cap voided 9
+    real notes whose reason ran 309-461 characters). This test used 400; the rule it locks
+    — a reason past the bound voids the note — is unchanged, so it now asks one past it."""
+    n, _ = validate_note(_note(reason="x" * (NO_ACTION_REASON_MAX_CHARS + 1)))
     assert n is None
 
 
