@@ -1490,7 +1490,8 @@ under `(other)`; the same counts ride in the register's `intel_pulse` outcome) a
 with the share of today's judged predictions that resolved, and the reasons and symbols of those
 that did not (if the eval step raises, the line is `EVAL warn: <error>` and
 `data/intel/analyst_eval_summary.json` is rewritten with `status: failed` and no metrics — the
-census clock `eval_scored_when_due` then reads MISS). On EVERY account, at the tail:
+census clock `eval_scored_when_due` then reads MISS; it advances only on a summary with
+`status: ok` and today's `as_of`, and says what it found otherwise). On EVERY account, at the tail:
 `12. SOURCES` — the
 source register (`paper_trader/source_register.py`), also written to the heartbeat as
 `source_register`. Read it as: each declared source, each reader, a verdict (fresh / absent /

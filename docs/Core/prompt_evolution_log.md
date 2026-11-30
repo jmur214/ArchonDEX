@@ -463,3 +463,27 @@ the four new ops, and a test locks that.
 **The smoke is not a forward record.** Ten paid calls on 2026-11-30 (ten documents
 filed 11-25 and 11-27, $0.06) went to a scratch directory, never the ledger. Two
 of the replies are vendored as test fixtures.
+
+**Addendum, 2026-11-30 (review round 3) — the prompt is unchanged; what accepts
+its replies is stricter.** Same file, same SHA-256, no version bump: no record
+exists yet, and the prompt already says "copy the sentence and fill in the
+values". An independent review got 37 of 106 adversarial statement/resolver
+pairs through the first cut of `event_call/v2`, which checked a statement by
+rules over its words, and scored as a different claim. The schema now requires:
+
+- the statement to EQUAL the resolver's sentence (whitespace, case and one final
+  period aside). Measure 1 above is therefore mechanical for the statement; the
+  hand read still checks the rendered `claim`;
+- the resolver's subject (`symbol` / `symbol_a`) to be the document's own
+  issuer, and `symbol_a != symbol_b`;
+- a trading session inside the window (`core/nyse_calendar.py`);
+- the five fields the service owns (`as_of`, `source`, `document_ref`, `symbol`,
+  `file_date`) to be the service's: a reply that states another value is refused.
+
+Re-run on the final code: the reviewer's 106 pairs — 15 accepted, each of them
+the resolver's own sentence, none scored as another claim; the 109 archived v1
+replies — 0 accepted; the 10 smoke replies — 10 accepted, all 19 statements
+byte-equal to the sentence and about the issuer. Known cost, to watch under
+measure 2: a statement that writes a level as `35.00` or `$35` where the
+resolver holds `35` is refused (`statement_not_canonical`); no `price_above`
+prediction has been observed yet.

@@ -9,7 +9,8 @@ and predictions whose resolver the eval harness can score, so every call is Brie
 Ownership: D owns `event_schema.py` / `event_service.py` / `eightk_feed.py`. Reused
 verbatim from the analyst package: `Provenance`/`Usage` (note_schema), `is_resolvable_spec`
 + the `run()` scorer (eval_harness), `CostGovernor` (cost_governor). The PREDICTION is the
-event desk's own since v2 (T-419): its statement must restate its resolver (event_schema).
+event desk's own since v2 (T-419): its statement must EQUAL its resolver's sentence, and
+its subject must be the document's own issuer (event_schema).
 
 `[NN-AI-GATE]`: exploration on a SEPARATE track, FORWARD-ONLY (no historical LLM calls —
 memorization look-ahead), machine-scoreable. It becomes a live signal only after the
