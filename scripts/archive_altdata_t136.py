@@ -1374,20 +1374,58 @@ def snapshot_kxfed() -> str:
 
 
 def _fred_series_frame(sid: str, blob: bytes) -> pd.DataFrame:
-    """One fredgraph.csv body as (series, observation_date, value). RAISES unless it is a
-    date column and a value column with at least one numeric value on a date that parses:
-    a 200 that carries a block page, a bare header or an all-blank series is not a quiet
-    day, and writing what is left of it would pass off a failed pull as an archived one."""
-    df = pd.read_csv(io.BytesIO(blob))
-    if df.shape[1] != 2:
-        raise ValueError(f"{sid}: {df.shape[1]} column(s), expected a date and a value")
-    df.columns = ["observation_date", "value"]
-    df["value"] = pd.to_numeric(df["value"], errors="coerce")
-    df = df.dropna(subset=["value"])        # FRED leaves the value blank on a no-print day
+    """One fredgraph.csv body as (series, observation_date, value). RAISES unless the body
+    is THE SERIES THAT WAS ASKED FOR, WHOLE: a 200 that carries a block page, another
+    series, a bare header or a body cut short is not a quiet day, and writing what is left
+    of it would pass off a failed pull as an archived one. Checked, in order:
+
+      * the header line is exactly ``observation_date,<sid>`` — what all seven real bodies
+        carry (three rate series and two OAS series live, two OAS Wayback captures; read
+        2026-11-30). A header that names another series, or a notice page that happens to
+        have two columns, used to be relabelled to (observation_date, value) and archived
+        under ``sid``;
+      * the body ends with a newline. A body cut mid-line otherwise had its last row
+        archived with part of its value ("9." reads as 9.0) or dropped as a blank;
+      * every row is one date and one value;
+      * every row's date is a real YYYY-MM-DD date — on every row, not only on those that
+        survive the blank-value filter;
+      * every value is a finite number, or blank / "." (FRED's no-print day; those rows
+        are dropped);
+      * at least one observation is left."""
+    text = blob.decode("utf-8-sig")         # not text (a gzip, a binary page) -> raises
+    header = text.split("\n", 1)[0].rstrip("\r")
+    if header != f"observation_date,{sid}":
+        raise ValueError(f"{sid}: the body's header is {header[:60]!r}, not "
+                         f"'observation_date,{sid}' — another series, or not a series")
+    if not text.endswith("\n"):
+        cut = text.rsplit("\n", 1)[-1]
+        raise ValueError(f"{sid}: the body does not end with a newline — its last line "
+                         f"({cut[:40]!r}) is cut short")
+    # Split by hand, not with read_csv: given a row with one field more than the header,
+    # read_csv quietly takes the first field as an index and shifts the rest left.
+    rows = [ln.rstrip("\r").split(",") for ln in text.split("\n")[1:-1]]
+    odd = [r for r in rows if len(r) != 2]
+    if odd:
+        raise ValueError(f"{sid}: a row that is not one date and one value "
+                         f"({','.join(odd[0])[:40]!r})")
+    df = pd.DataFrame(rows, columns=["observation_date", "value"], dtype="str")
+    dates = df["observation_date"]
+    real = dates.str.fullmatch(r"\d{4}-\d{2}-\d{2}") & pd.to_datetime(
+        dates, errors="coerce", format="%Y-%m-%d").notna()
+    if not real.all():
+        raise ValueError(f"{sid}: an observation whose date is not a YYYY-MM-DD date "
+                         f"({dates[~real].iloc[0][:20]!r})")
+    raw = df["value"].str.strip()
+    blank = raw.isin(["", "."])             # FRED leaves the value blank on a no-print day
+    value = pd.to_numeric(raw.where(~blank), errors="coerce")
+    bad = ~blank & ~np.isfinite(value.to_numpy(dtype="float64", na_value=np.nan))
+    if bad.any():
+        raise ValueError(f"{sid}: a value that is not a finite number "
+                         f"({raw[bad].iloc[0][:20]!r} on {dates[bad].iloc[0]})")
+    df["value"] = value.astype("float64")
+    df = df[~blank].copy()
     if df.empty:
         raise ValueError(f"{sid}: no numeric observation in the response")
-    if pd.to_datetime(df["observation_date"], errors="coerce", format="ISO8601").isna().any():
-        raise ValueError(f"{sid}: an observation whose date does not parse")
     df.insert(0, "series", sid)
     return df
 
