@@ -629,6 +629,51 @@ def _under_root(explicit: Optional[Path | str], root: Optional[Path | str], rel:
     return Path(root) / rel if root is not None else checkout_default
 
 
+SUMMARY_OK, SUMMARY_FAILED = "ok", "failed"
+
+
+def summary_failure(summ: Any) -> Optional[str]:
+    """Why a summary must NOT be read as a result, or None when it is one. A summary is a
+    failure when it says so (``status: failed`` / ``degraded``) or is not a summary at all.
+    Every reader of the file asks this first: a failed run's summary carries no metrics, and
+    an older summary's numbers are not today's."""
+    if not isinstance(summ, dict):
+        return "the summary is not a JSON object"
+    if summ.get("status") == SUMMARY_FAILED or summ.get("degraded"):
+        return (f"the eval step FAILED on {summ.get('as_of')} "
+                f"({summ.get('error') or 'no error recorded'}); it holds no metrics")
+    return None
+
+
+def _write_failed_summary(summary: Path, as_of: str, exc: BaseException) -> None:
+    """Replace the summary with one that says the run failed. Best effort: this is called
+    while an exception is already on its way out and must never hide it.
+
+    T-419: before this, a run that raised left the PREVIOUS summary in place — and the
+    durable push re-uploaded it every day with a fresh timestamp. The cloud's read "as_of
+    2026-09-03, 0 of 59 resolvable" for twelve weeks while the eval raised on every run that
+    reached it. A failed summary names the date, the error class and the last date a real
+    one was written, and carries NO metric."""
+    try:
+        try:
+            prev = json.loads(summary.read_text())
+        except Exception:                               # noqa: BLE001 — absent or unreadable
+            prev = {}
+        prev = prev if isinstance(prev, dict) else {}
+        last_ok = (prev.get("last_ok_as_of") if summary_failure(prev)
+                   else prev.get("as_of"))
+        summary.parent.mkdir(parents=True, exist_ok=True)
+        summary.write_text(json.dumps({
+            "as_of": as_of, "status": SUMMARY_FAILED, "degraded": True,
+            "error": type(exc).__name__, "error_detail": str(exc)[:200],
+            "last_ok_as_of": last_ok,
+            "note": ("the eval step raised on this date and computed nothing; this file "
+                     "carries no metric. Rows already resolved are in the prediction log."),
+        }, indent=2))
+    except Exception:                                   # noqa: BLE001 — never mask `exc`
+        pass
+
+
 def run(as_of: str, notes: Optional[list[dict]] = None, *, price_fn: PriceFn = _disk_price,
         event_fn: EventFn = _disk_event, root: Optional[Path | str] = None,
         pred_log: Optional[Path] = None, summary: Optional[Path] = None,
@@ -639,7 +684,7 @@ def run(as_of: str, notes: Optional[list[dict]] = None, *, price_fn: PriceFn = _
     """Resolve every EXPIRED, not-yet-logged prediction as-of `as_of`; append records
     (idempotent — a prediction_id already in the log is never re-resolved); rewrite
     the summary. Returns the summary dict. Consumes BOTH the analyst notes and D's
-    event-call ledger (event_call/v1, note-shaped → unchanged). `directional` (the
+    event-call ledger (note-shaped → unchanged). `directional` (the
     LLM-shadow-book twin comparison — Δwealth vs the 60/40 twin) rides into the summary
     so the dashboard has the FULL G1 picture (prediction skill + directional) in one JSON.
 
@@ -650,7 +695,31 @@ def run(as_of: str, notes: Optional[list[dict]] = None, *, price_fn: PriceFn = _
 
     T-412: the Kalshi/FRED settlement data is read under ``root`` too (when ``event_fn`` is
     the default) — the run's alt-data pull lands it there, and the harness used to read
-    the checkout's copy, which in a fresh cloud container did not exist when it ran."""
+    the checkout's copy, which in a fresh cloud container did not exist when it ran.
+
+    T-419: if anything here RAISES, the summary is first rewritten as a failed one
+    (``status: failed``, the error class, no metrics) and the exception then propagates
+    as before — the caller still sees the failure, and the file no longer shows an older
+    run's numbers. A summary that was written normally carries ``status: ok``."""
+    summary_path = _under_root(summary, root, SUMMARY_REL, SUMMARY)
+    try:
+        return _run(as_of, notes, price_fn=price_fn, event_fn=event_fn, root=root,
+                    pred_log=pred_log, summary=summary, notes_dir=notes_dir,
+                    event_ledger=event_ledger, agentic_notes_dir=agentic_notes_dir,
+                    backfill_raw_dir=backfill_raw_dir, directional=directional)
+    except Exception as exc:
+        _write_failed_summary(summary_path, as_of, exc)
+        raise
+
+
+def _run(as_of: str, notes: Optional[list[dict]] = None, *, price_fn: PriceFn = _disk_price,
+         event_fn: EventFn = _disk_event, root: Optional[Path | str] = None,
+         pred_log: Optional[Path] = None, summary: Optional[Path] = None,
+         notes_dir: Optional[Path] = None, event_ledger: Optional[Path] = None,
+         agentic_notes_dir: Optional[Path] = None,
+         backfill_raw_dir: Optional[Path] = None,
+         directional: Optional[dict] = None) -> dict:
+    """The body of ``run`` (see there)."""
     alt_dir = Path(root) / ALT_REL if root is not None else None
     if event_fn is _disk_event and root is not None:
         event_fn = event_fn_for_root(root)
@@ -739,6 +808,7 @@ def run(as_of: str, notes: Optional[list[dict]] = None, *, price_fn: PriceFn = _
                 fh.write(json.dumps(r) + "\n")
     summ = summarize(_load_log(pred_log))
     summ["as_of"] = as_of
+    summ["status"] = SUMMARY_OK
     # T-348: make a VOIDED/missing note VISIBLE. A note that was never written leaves
     # no trace in the prediction log — the harness just sees fewer rows. This reports
     # note-days present vs business days expected, per source, and names the gaps.

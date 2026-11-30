@@ -140,11 +140,49 @@ def _analyst_note(root: Path, as_of: str) -> ClockResult:
     return ClockResult("analyst_note_written", ADVANCED, f"notes present for {as_of}")
 
 
+EVAL_SUMMARY_REL = "data/intel/analyst_eval_summary.json"
+
+
+def _eval_summary_verdict(root: Path, as_of: str) -> Optional[ClockResult]:
+    """What the eval's own summary says about TODAY's run — or None when there is no
+    summary to read (the due-check below then decides, as before).
+
+    T-419: the summary is the eval step's last write, so "it is today's and it is not a
+    failed one" is the artifact that proves the step completed. Twelve weeks of a summary
+    frozen at 2026-09-03 went unseen because nothing read its date: the step raised on a
+    missing dependency after appending its rows, and the clock below never fires on a real
+    log (it reads `resolve_by` / `brier` / `scored_at`; the harness writes `resolve_date` /
+    `resolved_at` / `resolvable`). A failed or stale summary is a MISS, never a pass."""
+    p = root / EVAL_SUMMARY_REL
+    if not p.exists():
+        return None
+    summ = _read_json(p)
+    if summ is None:
+        return ClockResult("eval_scored_when_due", MISS, "eval summary unparseable")
+    from intelligence.analyst.eval_harness import summary_failure
+    failed = summary_failure(summ)
+    if failed:
+        return ClockResult("eval_scored_when_due", MISS, failed)
+    written = str(summ.get("as_of") or "")[:10]
+    if written != as_of:
+        return ClockResult("eval_scored_when_due", MISS,
+                           f"eval summary is as of {written or 'no date'}, not {as_of} — the "
+                           f"eval step did not complete today")
+    return ClockResult("eval_scored_when_due", ADVANCED,
+                       f"eval summary written for {as_of}: {summ.get('n_resolvable')} of "
+                       f"{summ.get('n_records')} logged predictions resolved")
+
+
 def _eval_scored_when_due(root: Path, as_of: str) -> ClockResult:
-    """Clock 2: if any prediction MATURED, a newly-scored row must exist.
+    """Clock 2: the eval step completed today — its summary is today's and not a failed one
+    (``_eval_summary_verdict``). With no summary on disk: if any prediction MATURED, a
+    newly-scored row must exist.
 
     The due-check is artifact-derived (a prediction whose resolve-by has passed and which
-    carries no score). If the ledger is unreadable we cannot establish due-ness → MISS."""
+    carries no score). If the ledger is unreadable we cannot establish due-ness → MISS.
+    KNOWN (T-419, reported, not changed): that due-check reads fields the harness has never
+    written, so on a real log it can only ever say NOT_DUE; the summary check above is what
+    fires on a real run."""
     p = root / "data/intel/analyst_predictions.jsonl"
     if not p.exists():
         return ClockResult("eval_scored_when_due", MISS, "predictions ledger missing")
@@ -162,6 +200,9 @@ def _eval_scored_when_due(root: Path, as_of: str) -> ClockResult:
                 scored_today += 1
     except Exception:
         return ClockResult("eval_scored_when_due", MISS, "predictions ledger unparseable")
+    verdict = _eval_summary_verdict(root, as_of)
+    if verdict is not None:
+        return verdict
     if matured_unscored == 0:
         return ClockResult("eval_scored_when_due", NOT_DUE, "no matured-unscored predictions")
     if scored_today > 0:
@@ -465,7 +506,8 @@ def _similarity_panel_refreshed(root: Path, as_of: str) -> ClockResult:
 REGISTRY: List[Clock] = (
     [Clock("analyst_note_written", _analyst_note,
            ("data/intel/analyst_notes", "data/intel/analyst_notes_agentic")),
-     Clock("eval_scored_when_due", _eval_scored_when_due, ("data/intel/analyst_predictions.jsonl",)),
+     Clock("eval_scored_when_due", _eval_scored_when_due,
+           ("data/intel/analyst_predictions.jsonl", EVAL_SUMMARY_REL)),
      Clock("news_month_pushed", _news_month_pushed, ()),
      Clock("scan_filed_when_due", _scan_filed_when_due,
            ("data/intel/thesis_scan_state.json", "data/intel/thesis_scan_provenance.jsonl")),
@@ -523,7 +565,6 @@ EXEMPT: Dict[str, str] = {
     "data/paper_state/recon.jsonl": "written by reconcile; the trading census already gates it",
     "data/intel/thesis_calls.jsonl": "output of the scan clock — covered transitively by scan_filed_when_due",
     "data/coordination/thesis_inbox.md": "human-facing relay, not a machine clock",
-    "data/intel/analyst_eval_summary.json": "derived rollup of the predictions ledger (covered by eval_scored_when_due)",
     "data/intel/event_calls.jsonl": "feed consumed by event_desk_rolled, which fails if it stalls",
     "data/intel/llm_spend.jsonl": "budget ledger — advances only when spend occurs; a no-spend day is healthy",
     "data/state/tax_lots.jsonl": "advances only on taxable lots; a no-lot day is healthy",
