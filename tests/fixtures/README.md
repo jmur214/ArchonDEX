@@ -17,3 +17,11 @@ the machine actually produces rather than against a hand-written idea of it.
   canonical serialiser, every writer and a sync all reproduce these bytes
   exactly) and the pure-import lock's "healthy registry" case. A hand-written
   registry would not carry the real file's key order, params and extras.
+- `t419/event_replies_2026_11.json` — three real replies of the live event
+  interpreter (2026-11-25 and 11-27), from the cloud raw-reply archive
+  `paper_state/data/intel/llm_raw/raw_event_calls_2026-11.jsonl`. Used by
+  `test_t419_event_reply_fence.py`. `response` is byte-for-byte what the model
+  returned — valid JSON inside one markdown fence, the shape all 109 archived
+  replies had and the bare `json.loads` rejected. One is valid inside its fence;
+  two break the resolver contract (an invented resolver type; a null price
+  level) and must stay refused. Model replies only: no filing text is stored.

@@ -2,7 +2,8 @@
 
 Clones the ordered seam of `analyst_service.run_daily_note`, scoped to a single document:
     governor.check → build per-document bundle → ONE model_call (no tools/loop) → archive raw →
-    governor.record_spend → json.loads + validate_event_call → append to the forward ledger.
+    governor.record_spend → strict parse (bare JSON, or one fenced object) + validate_event_call →
+    append to the forward ledger.
 
 The ledger record is written in the shape A's `eval_harness.run()` consumes (a `note`-like dict
 with `note_id`, `note_date`, `model_id`, `prompt_version`, and a `predictions:[...]` array whose
@@ -19,6 +20,7 @@ import pathlib
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Set
 
+from intelligence.analyst.analyst_service import _strip_json_fence
 from intelligence.analyst.cost_governor import CostGovernor
 from intelligence.event_call.eightk_feed import EventDocument
 from intelligence.event_call.event_schema import sha256_text, validate_event_call
@@ -65,6 +67,24 @@ def _sha(s: str) -> str:
 def _prompt_text(prompt_path: str) -> "tuple[str, str]":
     t = pathlib.Path(prompt_path).read_text()
     return t, _sha(t)
+
+
+def _parse_reply(text: str) -> Any:
+    """The JSON value of one model reply: bare, or inside exactly ONE complete markdown fence.
+
+    T-419: the prompt says "no markdown fences", and every one of the first 109 live replies
+    (2026-11-25 .. 11-30, claude-haiku-4-5) arrived as ```json … ``` anyway, so a bare
+    ``json.loads`` kept none of them. A fence is formatting, not content: the object inside
+    still passes ``validate_event_call`` in full or the call is discarded.
+
+    The fence is removed by the analyst path's own helper (one definition), and nothing else
+    is tolerated — this is NOT ``_loads_lenient``. Prose before or after the fence, a second
+    fenced block, or a fence that is opened and never closed all raise here (→ ``not_json``);
+    a fence around anything but an object is caught by the caller (→ ``not_an_object``)."""
+    s = (text or "").strip()
+    if s.startswith("```") and not (len(s) >= 6 and s.endswith("```")):
+        raise ValueError("a fence is opened and never closed")
+    return json.loads(_strip_json_fence(s))
 
 
 def _to_ledger_record(call: dict, doc: EventDocument) -> dict:
@@ -134,7 +154,7 @@ def run_event_call(doc: EventDocument, *, as_of: str, prompt_path: str,
 
     # 4. parse + independent local re-validation → bad ⇒ NO call
     try:
-        payload = json.loads(resp.get("text", ""))
+        payload = _parse_reply(resp.get("text", ""))
     except Exception:
         return EventCallResult(None, "invalid:not_json", document_ref=doc.document_ref, raw_path=raw_path)
     if not isinstance(payload, dict):      # valid JSON, wrong shape — one bad reply, not a crash
