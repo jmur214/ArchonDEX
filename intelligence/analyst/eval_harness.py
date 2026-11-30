@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -386,10 +387,27 @@ def resolve(resolver: dict, note_date: str, as_of: str,
     return Resolution(False, None, exp, "validator", "unhandled_type")
 
 
+def plain_number(x: Any) -> str:
+    """A resolver's number in plain decimal digits, EXACTLY the value the harness compares
+    against: no rounding and no exponent (100, 35.5, 0.0001, 1000000000). ``f"{x:g}"`` keeps
+    six significant digits — it writes 1234.5678 as 1234.57 — so a sentence built with it
+    could state a different number from the one that is scored. Raises on anything that is
+    not a finite number."""
+    if not is_real_number(x):
+        raise ValueError(f"not a finite number: {x!r}")
+    if isinstance(x, int):
+        return str(x)
+    s = format(Decimal(repr(x)), "f")      # repr: the shortest text that round-trips x
+    if "." in s:
+        s = s.rstrip("0").rstrip(".")
+    return "0" if s in ("", "-0") else s
+
+
 def _bps(m: Any) -> str:
     """A signed threshold in basis points: '+50', '-150', '0'."""
-    v = int(m) if float(m) == int(m) else float(m)
-    return "0" if v == 0 else f"{v:+g}"
+    if not is_real_number(m):
+        raise ValueError(f"margin_bps is not a finite number: {m!r}")
+    return "0" if m == 0 else ("+" if m > 0 else "-") + plain_number(abs(m))
 
 
 def render_claim(resolver: dict, note_date: Optional[str] = None) -> str:
@@ -405,7 +423,7 @@ def render_claim(resolver: dict, note_date: Optional[str] = None) -> str:
     called = note_date or "the call date"
     if t == "price_above":
         side = "at or above" if resolver["direction"] == "above" else "at or below"
-        level, sym, by = f"{resolver['level']:g}", resolver["symbol"], resolver["by_date"]
+        level, sym, by = plain_number(resolver["level"]), resolver["symbol"], resolver["by_date"]
         if resolver.get("mode", "terminal") == "touch":
             return (f"{sym} closes {side} {level} on at least one session after {called} "
                     f"and on or before {by}")
@@ -415,14 +433,14 @@ def render_claim(resolver: dict, note_date: Optional[str] = None) -> str:
         m = resolver.get("margin_bps", 0)
         how = {"gt": f"greater than {_bps(m)} bps", "gte": f"at least {_bps(m)} bps",
                "lt": f"less than {_bps(m)} bps", "lte": f"at most {_bps(m)} bps",
-               "within": f"within ±{abs(m):g} bps (inclusive)",
-               "outside": f"outside ±{abs(m):g} bps"}[op]
+               "within": f"within ±{plain_number(abs(m))} bps (inclusive)",
+               "outside": f"outside ±{plain_number(abs(m))} bps"}[op]
         return (f"{a} return minus {b} return, from the close on or before "
                 f"{resolver.get('start_date') or called} to the close on or before "
                 f"{resolver['end_date']}, is {how}")
     if t == "dd_exceeds":
-        return (f"{resolver['symbol']} closes {resolver['threshold_pct']:g}% or more below "
-                f"its highest close since {resolver['start_date']}, on at least one session "
+        return (f"{resolver['symbol']} closes {plain_number(resolver['threshold_pct'])}% or "
+                f"more below its highest close since {resolver['start_date']}, on at least one session "
                 f"on or before {resolver['end_date']}")
     pred = resolver["predicate"]
     want = pred.get("settles") or pred.get("action")

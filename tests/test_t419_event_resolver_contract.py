@@ -242,27 +242,27 @@ REFUSALS = [
      _rr("lt", -100)),
     ("statement_missing_date", "ZZZZ underperforms SPY by more than 100 bps over the next "
                                "5 trading days.", _rr("lt", -100)),
-    ("statement_missing_number",
+    ("statement_not_canonical",
      "ZZZZ underperforms SPY by more than 150 bps from 2026-11-24 to 2026-12-01.",
      _rr("lt", -100)),
-    ("statement_missing_number", "ZZZZ underperforms SPY from 2026-11-24 to 2026-12-01.",
+    ("statement_not_canonical", "ZZZZ underperforms SPY from 2026-11-24 to 2026-12-01.",
      _rr("lt", -100)),
-    ("statement_wording_mismatch",
+    ("statement_not_canonical",
      "ZZZZ underperforms SPY by at least 100 bps from 2026-11-24 to 2026-12-01.",
      _rr("lt", -100)),                                          # "at least" is lte
-    ("statement_wording_mismatch",
+    ("statement_not_canonical",
      "ZZZZ outperforms SPY by more than 100 bps from 2026-11-24 to 2026-12-01.",
      _rr("lt", -100)),                                          # the opposite direction
-    ("statement_wording_mismatch",
+    ("statement_not_canonical",
      "ZZZZ's return is within 200 bps of SPY's from 2026-11-24 to 2026-12-01.",
      _rr("outside", 200)),
-    ("statement_wording_mismatch", "ZZZZ closes above 35 on 2026-12-31.", _px()),
-    ("statement_wording_mismatch", "ZZZZ closes at or above 35 on at least one day through "
+    ("statement_not_canonical", "ZZZZ closes above 35 on 2026-12-31.", _px()),
+    ("statement_not_canonical", "ZZZZ closes at or above 35 on at least one day through "
                                    "2026-12-31.", _px(mode="terminal")),
-    ("statement_wording_mismatch", "ZZZZ closes at or above 35 on 2026-12-31.",
+    ("statement_not_canonical", "ZZZZ closes at or above 35 on 2026-12-31.",
      _px(mode="touch")),
     # a real v1 statement shape: "by <date>" reads as terminal or as touch
-    ("statement_wording_mismatch", "ZZZZ will close at or above $35 within 15 trading days "
+    ("statement_not_canonical", "ZZZZ will close at or above $35 within 15 trading days "
                                    "(by 2026-12-31)", _px()),
 ]
 

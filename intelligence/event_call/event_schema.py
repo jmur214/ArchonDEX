@@ -24,17 +24,27 @@ predictions it would have ACCEPTED include:
 The forward ledger was still empty when v2 replaced v1, so no record crosses the boundary.
 
 HOW v2 MAKES THAT IMPOSSIBLE TO ACCEPT. A free sentence cannot be checked against a
-resolver, so the statement is no longer free. Each resolver has ONE sentence shape
-(`canonical_statement`, spelled out in the v2 prompt), and `prediction_problem` refuses a
-statement that does not carry that shape's parts: every symbol, every date, the number,
-the comparison words — and no negation, and no two-sided wording on a one-sided resolver.
-A claim that "will not" happen is the same event at a low probability; a claim the three
-resolvers cannot express is not made.
+resolver, so the statement is not free: each resolver has ONE sentence
+(`canonical_statement`, spelled out in the v2 prompt), rendered from the resolver alone,
+and THE STATEMENT MUST EQUAL IT — after collapsing whitespace, ignoring case and one final
+period, and nothing else. A claim that "will not" happen is the same sentence at a low
+probability; a claim the three resolvers cannot express is not made.
 
-These are rules over text, so they prove less than they refuse: a statement can carry
-every required part and still add a qualifier a rule cannot read. What is scored is
-therefore also rendered from the resolver alone and stored beside the model's sentence
-(`event_service._to_ledger_record`, `eval_harness.render_claim`).
+Round 2 checked the statement with rules over its words instead (it must name the symbols,
+the dates, the number and the comparison words, and hold no negation or band wording). A
+reviewer got 37 of 106 adversarial pairs through them and scored as a different claim:
+"fails to outperform", "more than 0 bps but less than 100 bps", the two symbols swapped
+against the sentence, a rise worded as a drawdown. No list of words closes that; equality
+does. The word patterns that remain below only NAME, for the day's count of refusals, the
+most recognisable way a refused statement differs — they can never accept one.
+
+Equality ties the statement to the resolver. Three more rules tie the resolver to the call:
+its subject (`symbol` / `symbol_a`) is the document's own issuer, a relative return
+compares two different symbols, and an outperformance margin is not negative (nor an
+underperformance margin positive) — the sentence prints the margin without its sign.
+
+The ledger also stores `claim`, rendered by the harness from the resolver in the harness's
+own terms (`event_service._to_ledger_record`, `eval_harness.render_claim`).
 """
 from __future__ import annotations
 
@@ -47,7 +57,7 @@ from pydantic import (BaseModel, ConfigDict, Field, ValidationInfo, field_valida
                       model_validator)
 
 from intelligence.analyst.eval_harness import (RELATIVE_RETURN_BAND_OPS, is_real_number,
-                                               is_resolvable_spec)
+                                               is_resolvable_spec, plain_number)
 from intelligence.analyst.note_schema import Provenance, Usage, _describe_validation_error
 
 SCHEMA_VERSION = "event_call/v2"
@@ -91,10 +101,9 @@ _SYMBOL_KEYS = ("symbol", "symbol_a", "symbol_b")
 _DATE_KEYS = ("start_date", "end_date", "by_date")
 
 _ISO_DATE = re.compile(r"\b\d{4}-\d{2}-\d{2}\b")
-# A negation reverses or blurs the comparison ("will not outperform by more than 150 bps"
-# was scored as outperforming by more than 150 bps). No rule can read one reliably, so the
-# statement may not contain one: the event that will not happen is the same event at a
-# low probability.
+# LABELS ONLY (see `_why_not_canonical`): two recognisable ways a refused statement differs
+# from its resolver's sentence. Neither pattern is ever a reason to accept a statement.
+# A negation ("will not outperform by more than 150 bps" was scored as outperforming):
 _NEGATION = re.compile(r"\b(?:not|never|no|nor|neither|without|cannot)\b|n't\b|n’t\b", re.I)
 # Two-sided wording: a symbol (±, +/-), "within <number><unit>", "between <number> and
 # <number>", "<number>–<number> <unit>", or "range-bound". "within 5 trading days" is a
@@ -108,21 +117,9 @@ _BAND_WORDING = re.compile(
     rf"|\bbetween\s+[-+−]?{_NUM}\s*{_UNIT}?\s*(?:and|to)\s+[-+−]?{_NUM}"
     rf"|{_NUM}\s*{_UNIT}?\s*(?:–|—|-|\bto\b)\s*{_NUM}\s*{_UNIT}"
     r"|\brange[-\s]bound\b|\btrading\s+range\b|\beither\s+(?:direction|way)\b", re.I)
-_VALUE = r"(?<![\w.,])\$?(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)"   # 1,500 or 1500 or 20.50
-_BPS = re.compile(_VALUE + r"\s*(?:bps?|basis\s+points?)\b", re.I)
-_PCT = re.compile(_VALUE + r"\s*(?:%|percent\b)", re.I)
-_ANY_NUMBER = re.compile(_VALUE)
-_TOUCH_WORDING = re.compile(r"\bat\s+least\s+one\b|\bany\s+(?:close|day|session)\b|\btouch", re.I)
-# The comparison words each relative_return op's sentence carries, and the words that
-# belong to a different op (see `canonical_statement`).
-_OP_WORDS = {
-    "gt": ((r"\boutperform", r"\bmore\s+than\b"), (r"\bunderperform", r"\bat\s+least\b")),
-    "gte": ((r"\boutperform", r"\bat\s+least\b"), (r"\bunderperform", r"\bmore\s+than\b")),
-    "lt": ((r"\bunderperform", r"\bmore\s+than\b"), (r"\boutperform", r"\bat\s+least\b")),
-    "lte": ((r"\bunderperform", r"\bat\s+least\b"), (r"\boutperform", r"\bmore\s+than\b")),
-    "within": ((r"\bwithin\b",), (r"\boutside\b", r"\boutperform", r"\bunderperform")),
-    "outside": ((r"\boutside\b",), (r"\bwithin\b", r"\boutperform", r"\bunderperform")),
-}
+# A number as a document writes it (1,500 or 1500 or 20.50): what a price level is looked
+# for in the document with.
+_ANY_NUMBER = re.compile(r"(?<![\w.,])\$?(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)")
 
 
 def _iso_date(x: object) -> Optional[_dt.date]:
@@ -148,33 +145,43 @@ def _has_number(pattern: "re.Pattern[str]", text: str, value: float) -> bool:
 
 
 def canonical_statement(resolver: dict) -> str:
-    """THE sentence for a resolver — the shape the v2 prompt tells the model to write and
-    `prediction_problem` checks for. One per op; each states the event the resolver scores
-    TRUE, positively. (`eval_harness.render_claim` is the longer text stored in the ledger:
-    the same claim in the harness's own terms.)"""
+    """THE sentence for a resolver — what the v2 prompt tells the model to write and what
+    the statement must equal. One per op; each states the event the resolver scores TRUE,
+    positively, and every value in it is the resolver's own: the numbers are written out
+    exactly (``plain_number`` — no rounding), a margin without its sign (the sign rule in
+    ``_resolver_problem`` is what makes that safe). (`eval_harness.render_claim` is the
+    longer text stored in the ledger: the same claim in the harness's own terms.)"""
     t = resolver["type"]
     if t == "relative_return":
-        a, b, m = resolver["symbol_a"], resolver["symbol_b"], abs(resolver["margin_bps"])
+        a, b = resolver["symbol_a"], resolver["symbol_b"]
+        m = plain_number(abs(resolver["margin_bps"]))
         window = f"from {resolver['start_date']} to {resolver['end_date']}"
         return {
-            "gt": f"{a} outperforms {b} by more than {m:g} bps {window}.",
-            "gte": f"{a} outperforms {b} by at least {m:g} bps {window}.",
-            "lt": f"{a} underperforms {b} by more than {m:g} bps {window}.",
-            "lte": f"{a} underperforms {b} by at least {m:g} bps {window}.",
-            "within": f"{a}'s return is within {m:g} bps of {b}'s {window}.",
-            "outside": f"{a}'s return is outside {m:g} bps of {b}'s {window}.",
+            "gt": f"{a} outperforms {b} by more than {m} bps {window}.",
+            "gte": f"{a} outperforms {b} by at least {m} bps {window}.",
+            "lt": f"{a} underperforms {b} by more than {m} bps {window}.",
+            "lte": f"{a} underperforms {b} by at least {m} bps {window}.",
+            "within": f"{a}'s return is within {m} bps of {b}'s {window}.",
+            "outside": f"{a}'s return is outside {m} bps of {b}'s {window}.",
         }[resolver["op"]]
     if t == "price_above":
         side = "at or above" if resolver["direction"] == "above" else "at or below"
         when = (f"on at least one day through {resolver['by_date']}"
                 if resolver["mode"] == "touch" else f"on {resolver['by_date']}")
-        return f"{resolver['symbol']} closes {side} {resolver['level']:g} {when}."
-    return (f"{resolver['symbol']} falls {resolver['threshold_pct']:g}% or more below its "
-            f"highest close from {resolver['start_date']} to {resolver['end_date']}.")
+        return f"{resolver['symbol']} closes {side} {plain_number(resolver['level'])} {when}."
+    return (f"{resolver['symbol']} falls {plain_number(resolver['threshold_pct'])}% or more "
+            f"below its highest close from {resolver['start_date']} to {resolver['end_date']}.")
 
 
-def _resolver_problem(resolver: object, as_of: Optional[str],
-                      file_date: Optional[str]) -> Optional[str]:
+def _normalised(text: object) -> str:
+    """A sentence for comparison: runs of whitespace are one space, case is ignored, and one
+    final period is optional. Nothing else is forgiven."""
+    s = " ".join(str(text or "").split()).casefold()
+    return s[:-1].rstrip() if s.endswith(".") else s
+
+
+def _resolver_problem(resolver: object, as_of: Optional[str], file_date: Optional[str],
+                      symbol: Optional[str] = None) -> Optional[str]:
     if not isinstance(resolver, dict):
         return "resolver_fields: the resolver is not an object"
     t = resolver.get("type")
@@ -200,6 +207,14 @@ def _resolver_problem(resolver: object, as_of: Optional[str],
     for k in _SYMBOL_KEYS:
         if k in resolver and not re.fullmatch(_SYM, str(resolver[k])):
             return f"symbol_not_a_ticker: {k}={resolver[k]!r}"
+    if t == "relative_return" and resolver["symbol_a"] == resolver["symbol_b"]:
+        # A return against itself is 0: `within` is certain, `gt 0` impossible.
+        return (f"resolver_same_symbol_both_sides: symbol_a and symbol_b are both "
+                f"{resolver['symbol_a']!r}")
+    subject = "symbol_a" if t == "relative_return" else "symbol"
+    if symbol is not None and resolver[subject] != symbol:
+        return (f"resolver_symbol_not_the_issuer: {subject}={resolver[subject]!r}, but the "
+                f"document interpreted is {symbol}'s")
     expiry, start = dates.get("by_date") or dates.get("end_date"), dates.get("start_date")
     if start is not None and expiry is not None and start >= expiry:
         return f"window_start_not_before_end: {start} .. {expiry}"
@@ -212,27 +227,34 @@ def _resolver_problem(resolver: object, as_of: Optional[str],
     return None
 
 
-def _statement_problem(statement: str, resolver: dict) -> Optional[str]:
-    """Does the statement carry every part of its resolver's sentence, and nothing that
-    contradicts it? (The resolver has already passed ``_resolver_problem``.)"""
-    text = statement or ""
+def _margin_sign_problem(resolver: dict) -> Optional[str]:
+    """The sentence prints a margin WITHOUT its sign ("outperforms by more than 100 bps"),
+    so the sign must be the one the verb implies: `gt, -100` is scored d > -1 % while its
+    sentence says "by more than 100 bps". Checked after the statement, so a refusal is
+    counted under what the sentence says where it says something recognisable."""
+    if resolver["type"] != "relative_return":
+        return None
+    op, m = resolver["op"], resolver["margin_bps"]
+    if (op in ("gt", "gte") and m < 0) or (op in ("lt", "lte") and m > 0):
+        return (f"margin_sign_not_allowed: {op} with margin_bps {m:+g} — gt/gte take a "
+                f"margin ≥ 0 (outperformance), lt/lte a margin ≤ 0 (underperformance); "
+                f"the opposite claim is the same resolver at a low probability")
+    return None
+
+
+def _why_not_canonical(text: str, resolver: dict) -> str:
+    """A LABEL for a statement that has ALREADY been refused: the most recognisable way it
+    differs from its resolver's sentence, so a day's refusals can be counted by cause. It is
+    called only after the equality test has failed and always returns a code — it can name a
+    refusal, never grant an acceptance."""
     neg = _NEGATION.search(text)
     if neg:
-        return (f"negated_statement: {neg.group(0)!r} — state the event the resolver scores "
-                f"TRUE; if it is unlikely, give it a low probability")
-    t = resolver["type"]
-    op = resolver.get("op")
-    plain = _ISO_DATE.sub(" <date> ", text)
-    said = _BAND_WORDING.search(plain)
-    if said and op not in RELATIVE_RETURN_BAND_OPS:
-        return (f"band_statement_one_sided_resolver: the statement says {said.group(0)!r} "
-                f"but {t}{' ' + op if op else ''} scores one side only")
-    if t == "relative_return":
-        m = resolver["margin_bps"]
-        if (op in ("gt", "gte") and m < 0) or (op in ("lt", "lte") and m > 0):
-            return (f"margin_sign_not_allowed: {op} with margin_bps {m:+g} — gt/gte take a "
-                    f"margin ≥ 0 (outperformance), lt/lte a margin ≤ 0 (underperformance); "
-                    f"the opposite claim is the same resolver at a low probability")
+        return (f"negated_statement: {neg.group(0)!r} — a claim that will not happen is the "
+                f"same sentence at a low probability")
+    said = _BAND_WORDING.search(_ISO_DATE.sub(" <date> ", text))
+    if said and resolver.get("op") not in RELATIVE_RETURN_BAND_OPS:
+        return (f"band_statement_one_sided_resolver: {said.group(0)!r} on a resolver that "
+                f"scores one side only")
     absent = [str(resolver[k]) for k in _SYMBOL_KEYS
               if k in resolver and not _names(str(resolver[k]), text)]
     if absent:
@@ -240,40 +262,21 @@ def _statement_problem(statement: str, resolver: dict) -> Optional[str]:
     absent = [resolver[k] for k in _DATE_KEYS if k in resolver and resolver[k] not in text]
     if absent:
         return f"statement_missing_date: {', '.join(absent)}"
-    if t == "relative_return":
-        m = abs(resolver["margin_bps"])
-        if not _has_number(_BPS, plain, m):
-            return f"statement_missing_number: {m:g} bps"
-        need, forbid = _OP_WORDS[op]
-    elif t == "price_above":
-        if not _has_number(_ANY_NUMBER, plain, resolver["level"]):
-            return f"statement_missing_number: the level {resolver['level']:g}"
-        above = resolver["direction"] == "above"
-        need = (r"\bat\s+or\s+above\b",) if above else (r"\bat\s+or\s+below\b",)
-        forbid = (r"\bat\s+or\s+below\b",) if above else (r"\bat\s+or\s+above\b",)
-        touch = bool(_TOUCH_WORDING.search(plain))
-        if touch != (resolver["mode"] == "touch"):
-            return (f"statement_wording_mismatch: mode {resolver['mode']!r} but the statement "
-                    f"{'says' if touch else 'does not say'} 'on at least one day'")
-        # "by <date>" and "within 15 days" read as either mode; a terminal claim says "on".
-        if not touch and not re.search(rf"\bon\s+{re.escape(resolver['by_date'])}", text, re.I):
-            return (f"statement_wording_mismatch: mode 'terminal' is the close ON "
-                    f"{resolver['by_date']}; write {canonical_statement(resolver)!r}")
-    else:
-        if not _has_number(_PCT, plain, resolver["threshold_pct"]):
-            return f"statement_missing_number: {resolver['threshold_pct']:g}%"
-        need, forbid = (r"\bor\s+more\b",), ()
-    lacks = [w for w in need if not re.search(w, plain, re.I)]
-    wrong = [w for w in forbid if re.search(w, plain, re.I)]
-    if lacks or wrong:
-        return (f"statement_wording_mismatch: for {t}{' ' + op if op else ''} write "
-                f"{canonical_statement(resolver)!r}")
-    return None
+    return "statement_not_canonical: it is not the resolver's sentence"
+
+
+def _statement_problem(statement: str, resolver: dict) -> Optional[str]:
+    """None when the statement IS its resolver's sentence (``canonical_statement``, compared
+    by ``_normalised``); otherwise why not. The resolver has passed ``_resolver_problem``."""
+    want = canonical_statement(resolver)
+    if _normalised(statement) == _normalised(want):
+        return None
+    return f"{_why_not_canonical(statement or '', resolver)}; write {want!r}"
 
 
 def prediction_problem(statement: str, resolver: object, *, as_of: Optional[str] = None,
-                       file_date: Optional[str] = None,
-                       document_text: Optional[str] = None) -> Optional[str]:
+                       file_date: Optional[str] = None, document_text: Optional[str] = None,
+                       symbol: Optional[str] = None) -> Optional[str]:
     """Why an event prediction may NOT be accepted, as ``"<code>: <detail>"`` — or None.
 
     The resolver first, then the statement against it. The codes, in the order checked (a
@@ -284,28 +287,34 @@ def prediction_problem(statement: str, resolver: object, *, as_of: Optional[str]
                                   the harness does not have, a band with no positive margin)
       resolver_date_not_iso       a date that is not YYYY-MM-DD
       symbol_not_a_ticker         "DS Smith" where a ticker belongs
+      resolver_same_symbol_both_sides    a relative return of a symbol against itself
+      resolver_symbol_not_the_issuer     the claim is about another company than the one
+                                  whose document this is (when ``symbol`` is given)
       window_start_not_before_end
       window_starts_before_file_date     (when ``file_date`` is given)
       expiry_not_after_as_of      already over when the call was made (when ``as_of`` is)
       price_level_not_in_document a price_above level the document does not state (when
                                   ``document_text`` is given): the model is shown no
                                   prices, so any other level is a guess from memory
+    and then the statement, which must EQUAL the resolver's sentence. A statement that does
+    not is refused under the most recognisable of these labels (``_why_not_canonical``):
       negated_statement           "will not …"
-      band_statement_one_sided_resolver  "within ±3 %" scored as one side only
+      band_statement_one_sided_resolver  "within ±3 %" beside a one-sided resolver
+      statement_missing_symbol / statement_missing_date
+      statement_not_canonical     any other difference
+    and last, because the sentence prints a margin without its sign:
       margin_sign_not_allowed     gt/gte with a negative margin, lt/lte with a positive one
-      statement_missing_symbol / _date / _number   a part of the resolver the sentence omits
-      statement_wording_mismatch  the comparison words belong to a different op
     """
-    problem = _resolver_problem(resolver, as_of, file_date)
+    problem = _resolver_problem(resolver, as_of, file_date, symbol)
     if problem:
         return problem
     assert isinstance(resolver, dict)
     if (document_text is not None and resolver["type"] == "price_above"
             and not _has_number(_ANY_NUMBER, _ISO_DATE.sub(" ", document_text),
                                 resolver["level"])):
-        return (f"price_level_not_in_document: {resolver['level']:g} is not a number the "
-                f"document states")
-    return _statement_problem(statement, resolver)
+        return (f"price_level_not_in_document: {plain_number(resolver['level'])} is not a "
+                f"number the document states")
+    return _statement_problem(statement, resolver) or _margin_sign_problem(resolver)
 
 
 class EventPrediction(BaseModel):
@@ -373,14 +382,15 @@ class EventCall(BaseModel):
         # source ↔ taxonomy: special-sit event types only from the special-sit feed, and vice-versa.
         if self.event_type in _SPECIAL_SIT_EVENT_TYPES and self.source != "special_situation":
             raise ValueError(f"{self.event_type} requires source=special_situation")
-        # The rules that need more than the prediction itself: a claim already over when it
-        # was made, a window that opens before the document existed, and — when the caller
-        # hands over the document (validation context) — a price level it does not state.
+        # The rules that need more than the prediction itself: a claim about another company
+        # than the document's, a claim already over when it was made, a window that opens
+        # before the document existed, and — when the caller hands over the document
+        # (validation context) — a price level it does not state.
         document_text = (info.context or {}).get("document_text")
         for i, p in enumerate(self.predictions):
             problem = prediction_problem(p.statement, p.resolver, as_of=self.as_of,
                                          file_date=self.file_date,
-                                         document_text=document_text)
+                                         document_text=document_text, symbol=self.symbol)
             if problem:
                 raise ValueError(f"predictions.{i}: {problem}")
         return self
@@ -409,9 +419,10 @@ def rejection_code(reason: Optional[str]) -> str:
     there is one ("band_statement_one_sided_resolver"), else the field and message with the
     list index taken out. Used to count a day's refusals by cause."""
     text = str(reason or "").strip()
-    start = text.find("[")
-    if start < 0:                                  # "not_json", "not_an_object", …
-        return re.sub(r"\s+", " ", text)[:80] or "unknown"
+    start = text.find("[") if re.match(r"\d+ validation errors? for ", text) else -1
+    if start < 0:              # the service's own reasons, or a bare "<code>: <detail>"
+        bare = re.match(r"([a-z][a-z0-9]*(?:_[a-z0-9]+)+)(?:: |$)", text)
+        return bare.group(1) if bare else (re.sub(r"\s+", " ", text)[:80] or "unknown")
     # "<count> validation error(s) for EventCall [<loc>: <msg>] (+k more)"; the describer
     # cuts at 300 characters, so the closing bracket may be gone.
     body = re.sub(r"\](?: \(\+\d+ more\))?$", "", text[start + 1:], flags=re.S)
