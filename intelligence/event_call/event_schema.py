@@ -19,7 +19,8 @@ from typing import List, Literal, Optional
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 # Reuse the analyst sub-models verbatim (Prediction carries the resolver/v1 gate).
-from intelligence.analyst.note_schema import Prediction, Provenance, Usage
+from intelligence.analyst.note_schema import (Prediction, Provenance, Usage,
+                                              _describe_validation_error)
 
 SCHEMA_VERSION = "event_call/v1"
 
@@ -101,8 +102,13 @@ class EventCall(BaseModel):
 
 def validate_event_call(payload: dict) -> "tuple[Optional[EventCall], Optional[str]]":
     """Independent local re-validation. Returns (call, None) or (None, reason); never raises.
-    On failure the caller emits NO event call and archives the raw response for forensics."""
+    On failure the caller emits NO event call and archives the raw response for forensics.
+
+    T-419: the reason NAMES THE FIELD (the analyst schema's own describer, T-364). It used to
+    be the first line of the pydantic error, which is only the count — "1 validation error
+    for EventCall" — so once replies stopped failing on their fence, the 34 of 109 that break
+    the resolver contract would have been recorded with a reason that says nothing."""
     try:
         return EventCall.model_validate(payload), None
     except Exception as e:   # noqa: BLE001 — any validation error → no call
-        return None, str(e).splitlines()[0][:300]
+        return None, _describe_validation_error(e)

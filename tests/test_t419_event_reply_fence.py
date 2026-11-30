@@ -123,6 +123,9 @@ def test_real_replies_that_break_the_resolver_contract_are_still_refused(tmp_pat
     res = _run(tmp_path, r["response"], doc=_real_doc(case), as_of=r["as_of"])
     assert res.call is None and res.status.startswith("invalid:")
     assert res.status not in ("invalid:not_json", "invalid:not_an_object")
+    # ... and it NAMES the field and the reason, not just "1 validation error for EventCall"
+    assert "[predictions." in res.status and ".resolver:" in res.status, res.status
+    assert why in res.status, res.status
     assert not (tmp_path / "event_calls.jsonl").exists()  # no suspect record
     assert pathlib.Path(res.raw_path).exists()            # kept for forensics
 
@@ -178,7 +181,7 @@ def test_a_fenced_object_is_still_validated_in_full(tmp_path):
     bad = json.loads(OBJECT)
     bad["materiality"] = 1.7
     res = _run(tmp_path, f"```json\n{json.dumps(bad)}\n```")
-    assert res.status.startswith("invalid:") and res.status != "invalid:not_json"
+    assert res.status.startswith("invalid:") and "[materiality:" in res.status, res.status
     assert not (tmp_path / "event_calls.jsonl").exists()
 
 
