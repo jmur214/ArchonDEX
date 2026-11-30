@@ -28,6 +28,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+import numpy as np
 import pandas as pd
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -710,24 +711,95 @@ def _block_boot_ci_low(d: list[float], seed: int = 0, n_iter: int = 1000) -> flo
     return means[int(0.025 * len(means))]
 
 
+# Two x values closer than this are ONE point (scikit-learn's own rule, `_make_unique`:
+# float64 resolution). 0.1 + 0.2 and 0.3 differ in the last bit and must pool together.
+_ISOTONIC_TIE_EPS = float(np.finfo(np.float64).resolution)
+
+
+def _finite_1d(values: Any, what: str) -> np.ndarray:
+    """``values`` as a 1-d float64 array. A missing or non-finite entry RAISES: a probability
+    that is not a number has no recalibrated value, and inventing one is not an option."""
+    a = np.asarray(values, dtype=np.float64).reshape(-1)
+    if not np.isfinite(a).all():
+        raise ValueError(f"isotonic: {what} holds a non-finite value")
+    return a
+
+
+def _isotonic_fit(x: Any, y: Any, *, y_min: float = 0.0,
+                  y_max: float = 1.0) -> tuple[np.ndarray, np.ndarray]:
+    """Increasing isotonic regression of ``y`` on ``x`` by pooling adjacent violators.
+    Returns ``(thresholds, fitted)``: strictly increasing x, non-decreasing fitted y.
+
+    The steps are scikit-learn's ``IsotonicRegression.fit``, in its order:
+      1. TIES FIRST — every group of equal x becomes one point carrying the MEAN of its y,
+         weighted by how many observations it holds. (Pooling without this step gives a
+         different answer: tied x have no order, so their y cannot "violate" each other.)
+      2. pool adjacent violators over those weighted points;
+      3. clip the fitted values to ``[y_min, y_max]``."""
+    xs, ys = _finite_1d(x, "x"), _finite_1d(y, "y")
+    if xs.size == 0 or xs.size != ys.size:
+        raise ValueError(f"isotonic: {xs.size} x value(s) for {ys.size} y value(s)")
+    ux, inverse = np.unique(xs, return_inverse=True)
+    weight = np.bincount(inverse, minlength=ux.size).astype(np.float64)
+    total = np.bincount(inverse, weights=ys, minlength=ux.size)
+    if ux.size > 1 and bool((np.diff(ux) < _ISOTONIC_TIE_EPS).any()):
+        # Near-ties: a point joins the group whose FIRST x is within the tolerance.
+        gx, gt, gw = [float(ux[0])], [float(total[0])], [float(weight[0])]
+        for xv, tv, wv in zip(ux[1:].tolist(), total[1:].tolist(), weight[1:].tolist()):
+            if xv - gx[-1] >= _ISOTONIC_TIE_EPS:
+                gx.append(xv)
+                gt.append(tv)
+                gw.append(wv)
+            else:
+                gt[-1] += tv
+                gw[-1] += wv
+        ux, total, weight = np.array(gx), np.array(gt), np.array(gw)
+    # Pool adjacent violators. A block is (sum of y, weight, points); its value is sum/weight.
+    sums: list[float] = []
+    weights: list[float] = []
+    counts: list[int] = []
+    for tv, wv in zip(total.tolist(), weight.tolist()):
+        n = 1
+        while sums and sums[-1] / weights[-1] >= tv / wv:   # the block before is not below
+            tv += sums.pop()
+            wv += weights.pop()
+            n += counts.pop()
+        sums.append(tv)
+        weights.append(wv)
+        counts.append(n)
+    fitted = np.repeat(np.array(sums) / np.array(weights), counts)
+    return ux, np.clip(fitted, y_min, y_max)
+
+
+def _isotonic_fit_predict(x: Any, y: Any, x_new: Any, *, y_min: float = 0.0,
+                          y_max: float = 1.0) -> np.ndarray:
+    """Fit on ``(x, y)`` and evaluate at ``x_new``: linear between fitted points, and the
+    end value outside them. Pure NumPy.
+
+    Reproduces ``sklearn.isotonic.IsotonicRegression(out_of_bounds="clip", y_min=y_min,
+    y_max=y_max).fit(x, y).predict(x_new)`` (tests/test_t419_isotonic_recalibration.py
+    holds it to 1e-9 against scikit-learn wherever scikit-learn is installed). Raises
+    ValueError on an empty or non-finite input; it never returns a made-up number."""
+    thresholds, fitted = _isotonic_fit(x, y, y_min=y_min, y_max=y_max)
+    return np.interp(_finite_1d(x_new, "x_new"), thresholds, fitted)
+
+
 def _recalibrate_inplace(ordered: list[dict]) -> None:
     """WALK-FORWARD isotonic recalibration: each prediction's recalibrated prob is the
     isotonic map fit on ALL EARLIER resolved predictions applied to it (never in-sample).
     RLHF models hedge to 0.5; recalibrated Brier is the honest discrimination read. Stores
     `_recal_prob` per record (= raw prob until ≥ MIN_RECAL_HISTORY history exists).
 
-    T-310: the sklearn import is LAZY — inside the ≥MIN_RECAL_HISTORY branch — so the
-    eval harness runs on the lean paper image (no scikit-learn) until enough resolved
-    predictions accumulate to actually recalibrate. Before then there is nothing to fit,
-    so an eager import only added a heavy ML dep to crash the whole EVAL step with
-    ModuleNotFoundError while zero predictions existed (caught in the T-310 verify)."""
+    T-419: the fit is ``_isotonic_fit_predict`` (NumPy). It used to be a scikit-learn
+    import made lazily inside this branch (T-310), which only DEFERRED the failure: the lean
+    paper image has no scikit-learn, so the day the 31st prediction resolved (2026-11-25)
+    the whole eval step raised ModuleNotFoundError and stopped rewriting its summary."""
     for i, r in enumerate(ordered):
         hist = ordered[:i]
         if len(hist) >= MIN_RECAL_HISTORY:
-            from sklearn.isotonic import IsotonicRegression
-            iso = IsotonicRegression(out_of_bounds="clip", y_min=0.0, y_max=1.0)
-            iso.fit([h["probability"] for h in hist], [h["outcome"] for h in hist])
-            r["_recal_prob"] = float(iso.predict([r["probability"]])[0])
+            r["_recal_prob"] = float(_isotonic_fit_predict(
+                [h["probability"] for h in hist], [h["outcome"] for h in hist],
+                [r["probability"]])[0])
         else:
             r["_recal_prob"] = r["probability"]
 
