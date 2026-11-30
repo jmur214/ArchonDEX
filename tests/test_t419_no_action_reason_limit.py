@@ -166,6 +166,20 @@ def test_a_reason_past_the_bound_is_refused_whole_and_names_the_field(tmp_path):
         assert pathlib.Path(res.raw_path).exists()        # the reply is archived either way
 
 
+def test_the_bound_is_two_thousand_characters_as_a_number(tmp_path):
+    """T-419 round 3: every other test here is written relative to the constant, so the
+    constant raised to 20,000 passed them all (the review's mutant M43). The bound is a
+    number that was chosen — 2000 — and it is pinned as one, at the constant and through
+    both analyst services."""
+    assert NO_ACTION_REASON_MAX_CHARS == 2000
+    kept = _agentic(tmp_path / "k", _synthetic_note("y" * 2000), "2026-11-27")
+    assert kept.status == "ok" and len(kept.note["no_action_reason"]) == 2000
+    for res in (_agentic(tmp_path / "a", _synthetic_note("y" * 2001), "2026-11-27"),
+                _constrained(tmp_path / "c", _synthetic_note("y" * 2001), "2026-11-27"),
+                _agentic(tmp_path / "b", _synthetic_note("y" * 20000), "2026-11-27")):
+        assert res.note is None and "no_action_reason" in res.status
+
+
 @pytest.mark.parametrize("n,ok", [(300, True), (301, True), (461, True),
                                   (NO_ACTION_REASON_MAX_CHARS, True),
                                   (NO_ACTION_REASON_MAX_CHARS + 1, False)])
