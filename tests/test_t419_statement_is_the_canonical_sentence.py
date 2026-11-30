@@ -29,7 +29,7 @@ from intelligence.event_call.event_service import run_event_call
 
 CHECKOUT = pathlib.Path(__file__).resolve().parents[1]
 PROMPT_V2 = CHECKOUT / "config" / "prompts" / "event_interpreter" / "v2.txt"
-AS_OF, FILED = "2026-11-25", "2026-11-24"
+AS_OF, FILED = "2026-11-24", "2026-11-20"
 BODY = ("Synthetic paraphrase for a contract test: the board approved a tender offer at "
         "$35.00 per share. 20.50, 1,250.00 and 1234.5678 are also stated.")
 

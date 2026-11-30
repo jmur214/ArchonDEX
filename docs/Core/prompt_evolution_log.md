@@ -404,6 +404,14 @@ the writer's.
 SHA-256 `a01ae6c2e3f93c4877a7104eed4382fcc2bc348291bfb7ca82ac4ef45e371f09`.
 `v1.txt` stays on disk unmodified (`ecd3cbda…9b1b`). A test pins both hashes.
 
+> **[2026-11-30, added the same day] THE TEXT OF v2 WAS REVISED ONCE BEFORE ITS FIRST
+> USE.** The hash above is the FIRST text's. The file on disk is now
+> `b6be18892cb4bd631f1c88c3f37e04cc21b97062e1f6cdb31e7eda965fd3ec2a`. No forward
+> record carries the first hash: the event ledger was empty when the text changed.
+> What changed, why, and what it was tested on are in **"Revision before first
+> use"** at the end of this entry. Everything between here and that note describes
+> the first text and is left as it was written.
+
 **Scope of change** (by `diff v1.txt v2.txt`). Byte-identical to v1: the role
 lines, the SECURITY paragraph, the output-object header, the event taxonomy,
 `materiality` and `direction` (lines 2–4 and 6–22). Changed: the version line;
@@ -487,3 +495,46 @@ byte-equal to the sentence and about the issuer. Known cost, to watch under
 measure 2: a statement that writes a level as `35.00` or `$35` where the
 resolver holds `35` is refused (`statement_not_canonical`); no `price_above`
 prediction has been observed yet.
+
+**Revision before first use, 2026-11-30 (review round 4) — the text of v2 was
+edited in place, once, and this is why that was allowed.** A prompt is edited by
+bumping its version, never in place: a record's `prompt_version` must name one
+text. That rule protects records. On 2026-11-30 there were none — the event
+ledger was empty, the interpreter had never had a reply accepted, and the first
+text had been sent to the model exactly ten times, in a smoke that wrote to a
+scratch directory. So the director ruled the text be corrected under the same
+version rather than leave a `v2` that was never used and start the record at
+`v3`. From the first forward record on, the rule holds without exception.
+
+- **Hashes.** First text `a01ae6c2e3f93c4877a7104eed4382fcc2bc348291bfb7ca82ac4ef45e371f09`;
+  revised text `b6be18892cb4bd631f1c88c3f37e04cc21b97062e1f6cdb31e7eda965fd3ec2a`
+  (pinned by `tests/test_t419_event_resolver_contract.py`). `v1.txt` unchanged.
+- **Why.** The first text said "start_date is file_date or later". A document is
+  called up to three days after it is filed, so a window that opens at the filing
+  date counts closes already known when the model is asked: a drawdown that has
+  happened, a relative move already made. 18 of the 19 windows of the first smoke
+  opened at the filing date. For a forward record that decides a prediction
+  before it is written.
+- **Scope of change** (by `diff`, 18 lines added and 9 removed, in seven places;
+  the role lines, the SECURITY paragraph, the taxonomy, the eleven sentences and
+  the closing rules are byte-identical):
+  1. `start_date` is `as_of` or later, never earlier — said for `relative_return`,
+     for `dd_exceeds` and in the dates paragraph; the worked example now says
+     which `as_of` it was written for;
+  2. `symbol_b` is exactly one of twelve named funds (SPY and the eleven sector
+     SPDRs) where the first text said "SPY, or a sector ETF";
+  3. the bounds the schema enforces: a margin at most 10000 bps and a band at
+     least 1 (the table's `M (> 0)` became `M (≥ 1)`), a drawdown threshold from 1
+     to under 100, a level above 0, an end date within 365 days of `as_of`;
+  4. a window must hold a trading day; `symbol` / `symbol_a` is the bundle's own
+     symbol; the five fields the service fills are to be omitted, or equal the
+     bundle's.
+- **What it ships with** (`event_schema`, same commits): `window_starts_before_as_of`,
+  `resolver_benchmark_not_allowed`, `resolver_value_out_of_bounds`,
+  `expiry_too_far`, a tighter ticker pattern, and exact arithmetic for a move that
+  lands on its threshold (`eval_harness`, event-ledger records only).
+- **The first text's ten replies against the revised rules:** recorded below with
+  the revised text's own smoke.
+- **Pre-stated outcome measures: unchanged** (1–4 above). Measure 2's floor for
+  the bounded smoke of the revised text was set before it ran: at least 7 of 10
+  replies accepted, or stop and report before changing anything else.

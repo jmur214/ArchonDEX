@@ -9,8 +9,12 @@ construction, or can never be resolved.
        refuses two share classes of one issuer); a price level is positive; a drawdown
        threshold is in [1, 100); a margin is at most 10,000 bps, a band at least 1 bp.
 
-(The horizon cap and the window's opening date are added to this file by the commits that
-introduce them.)
+  N-4  a claim ends within 365 days of the call.
+  N-6  the window of a return or a drawdown opens at the call or after it, never at the
+       filing date before it: a move already made when the call is made is not a forecast.
+
+The v2 prompt states each of these; `test_the_prompt_states_every_bound` holds the two
+together.
 """
 from __future__ import annotations
 
@@ -186,6 +190,94 @@ def test_the_cap_is_counted_from_the_call_and_needs_one():
     assert _code(_why(resolver, as_of="2026-11-24")) == "expiry_too_far"
     assert _why({**resolver, "start_date": "2026-11-25"}, as_of="2026-11-25", filed="2026-11-20") is None
     assert _why(_rr(end="2099-12-31"), as_of=None) is None
+
+
+# ── N-6: the window opens at the call or after it — never at the filing date before it ──
+def test_a_drawdown_that_has_already_happened_is_not_a_forecast():
+    """Hand-worked. Filed Friday 2026-11-20, called Tuesday 2026-11-24. The stock closed 100
+    on Friday and 88 on Monday: a 12 % fall, before the call. A drawdown window that opens
+    on the filing date has ALREADY met "falls 10% or more" when the model is asked — the
+    harness can say so from Monday's close alone."""
+    import pandas as pd
+
+    from intelligence.analyst import eval_harness as eh
+    known_at_the_call = {"ZZZZ": pd.Series([100.0, 88.0],
+                                           index=pd.to_datetime(["2026-11-20", "2026-11-23"]))}
+    opens_at_filing = _dd(10, start="2026-11-20")
+    decided = eh._determined_early(opens_at_filing, "2026-11-20", "2026-11-23",
+                                   known_at_the_call.get)
+    assert decided is not None and decided.outcome == 1            # true before it is made
+    assert _code(_why(opens_at_filing)) == "window_starts_before_as_of"
+    opens_at_call = _dd(10, start=AS_OF)
+    assert _why(opens_at_call) is None
+    assert eh._determined_early(opens_at_call, AS_OF, "2026-11-23",
+                                known_at_the_call.get) is None      # nothing known yet
+
+
+@pytest.mark.parametrize("start,ok", [
+    ("2026-11-20", False),       # the filing date
+    ("2026-11-21", False), ("2026-11-23", False),      # between filing and call
+    ("2026-11-24", True),        # the call date
+    ("2026-11-25", True), ("2026-11-30", True),        # after it
+])
+def test_a_return_or_drawdown_window_opens_at_the_call_or_later(start, ok):
+    for resolver in (_rr(start=start), _rr("within", 200, start=start), _dd(start=start)):
+        why = _why(resolver)
+        assert (why is None) is ok, (start, why)
+        if not ok:
+            assert _code(why) == "window_starts_before_as_of", why
+
+
+def test_the_rule_needs_the_call_date_and_is_not_the_file_date_rule():
+    """Opening on the filing date satisfies the file-date rule and breaks this one."""
+    resolver = _rr(start=FILED)
+    assert _why(resolver, as_of=None) is None                      # no call date: not judged
+    assert _code(_why(resolver)) == "window_starts_before_as_of"
+    assert _code(_why(_rr(start="2026-11-19"))) == "window_starts_before_file_date"
+
+
+def test_a_price_level_has_no_window_to_open():
+    """`price_above` is judged on closes after the call by its own definition."""
+    assert _why(_px()) is None and _why(_px(mode="touch")) is None
+
+
+# ── the prompt and the constants say the same thing ────────────────────────────────────
+def test_the_prompt_states_every_bound():
+    """The model can only meet a rule it is told. Each bound enforced above is in the v2
+    prompt, with the number the schema holds."""
+    import pathlib
+    prompt = (pathlib.Path(__file__).resolve().parents[1] / "config" / "prompts"
+              / "event_interpreter" / "v2.txt").read_text()
+    flat = " ".join(prompt.split())
+    assert f"symbol_b is EXACTLY ONE OF: {', '.join(es.EVENT_BENCHMARKS)} " in flat
+    listed = re.search(r"EXACTLY ONE OF: ([A-Z, ]+?) —", flat).group(1).split(", ")
+    assert tuple(listed) == es.EVENT_BENCHMARKS                 # no more, no fewer
+    assert f"margin_bps is at most {es.MAX_MARGIN_BPS} in size" in flat
+    assert f'for "within" and "outside" it is at least {es.MIN_BAND_MARGIN_BPS}.' in flat
+    assert (f"threshold_pct is at least {es.MIN_DD_THRESHOLD_PCT} and under "
+            f"{es.MAX_DD_THRESHOLD_PCT_EXCLUSIVE}") in flat
+    assert "level is greater than 0." in flat
+    assert f"no more than {es.MAX_HORIZON_DAYS} days after it" in flat
+    assert "start_date is as_of (the bundle's date) or later — NEVER earlier" in flat
+    assert "start_date is as_of or later (never earlier)" in flat          # the drawdown too
+    assert "every start_date must be as_of or later" in flat
+    assert "at least one trading day must fall after start_date" in flat
+    assert "symbol / symbol_a is the bundle's own symbol" in flat
+    assert "file_date or later" not in flat                     # the first text's rule is gone
+    assert "each must be exactly the bundle's value" in flat    # the service's five fields
+
+
+def test_the_prompts_own_example_meets_every_rule():
+    """The example is "for a bundle whose symbol is ADI and whose as_of is 2026-11-24"."""
+    example = {"type": "relative_return", "symbol_a": "ADI", "symbol_b": "SPY",
+               "start_date": "2026-11-24", "end_date": "2026-12-01", "op": "lt",
+               "margin_bps": -100}
+    statement = "ADI underperforms SPY by more than 100 bps from 2026-11-24 to 2026-12-01."
+    assert prediction_problem(statement, example, as_of="2026-11-24", file_date="2026-11-20",
+                              symbol="ADI") is None
+    assert _code(prediction_problem(statement, example, as_of="2026-11-25",
+                                    file_date="2026-11-20", symbol="ADI")
+                 ) == "window_starts_before_as_of"
 
 
 def test_the_calls_own_symbol_is_held_to_the_same_rule():

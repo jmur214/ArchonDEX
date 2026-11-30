@@ -77,15 +77,16 @@ def _real_doc(case: str) -> EventDocument:
     return _doc(ref=r["document_ref"], sym=r["symbol"], fd=r["file_date"], item=r["item_code"])
 
 
-# An object that meets event_call/v2: the statement is its resolver's own sentence.
+# An object that meets event_call/v2: the statement is its resolver's own sentence, and its
+# window opens on the call date (2026-11-25), not on the filing date before it.
 OBJECT = json.dumps({
     "event_type": "earnings_result", "materiality": 0.6, "direction": "bearish",
     "rationale": "Synthetic: results came in below the company's prior guidance.",
     "predictions": [{"statement": "ZZZZ underperforms SPY by more than 100 bps from "
-                                  "2026-11-24 to 2026-12-15.", "probability": 0.58,
+                                  "2026-11-25 to 2026-12-15.", "probability": 0.58,
                      "horizon": "15 trading days",
                      "resolver": {"type": "relative_return", "symbol_a": "ZZZZ",
-                                  "symbol_b": "SPY", "start_date": "2026-11-24",
+                                  "symbol_b": "SPY", "start_date": "2026-11-25",
                                   "end_date": "2026-12-15", "op": "lt", "margin_bps": -100}}],
     "suspected_prompt_injection": False}, indent=2)
 

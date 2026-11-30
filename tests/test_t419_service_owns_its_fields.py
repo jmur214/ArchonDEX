@@ -34,7 +34,7 @@ AS_OF, FILED, REF = "2026-11-30", "2026-11-27", "0000000000-26-000001#2.02"
 BODY = "Synthetic paraphrase: the board approved a tender offer at $35.00 per share."
 
 
-def _rr(a: str = "ZZZZ", start: str = "2026-11-27", end: str = "2026-12-04") -> dict:
+def _rr(a: str = "ZZZZ", start: str = "2026-11-30", end: str = "2026-12-04") -> dict:
     return {"type": "relative_return", "symbol_a": a, "symbol_b": "SPY", "start_date": start,
             "end_date": end, "op": "gt", "margin_bps": 100}
 

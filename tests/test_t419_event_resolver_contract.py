@@ -38,7 +38,7 @@ CHECKOUT = pathlib.Path(__file__).resolve().parents[1]
 PROMPT_V2 = CHECKOUT / "config" / "prompts" / "event_interpreter" / "v2.txt"
 FIXTURE = CHECKOUT / "tests" / "fixtures" / "t419" / "event_replies_2026_11.json"
 REAL = {r["case"]: r for r in json.loads(FIXTURE.read_text())["replies"]}
-AS_OF, FILED = "2026-11-25", "2026-11-24"
+AS_OF, FILED = "2026-11-24", "2026-11-20"
 BODY = ("Synthetic paraphrase for a contract test: the board approved a tender offer at "
         "$35.00 per share. No real filing text is stored here.")
 
@@ -203,12 +203,34 @@ REFUSALS = [
     ("resolver_date_not_iso", OK_LT, _rr("lt", -100, end_date="Dec 1, 2026")),
     ("symbol_not_a_ticker", OK_LT, _rr("lt", -100, symbol_a="DS Smith")),
     ("window_start_not_before_end", OK_LT, _rr("lt", -100, start_date="2026-12-01")),
-    ("window_starts_before_file_date", OK_LT.replace("2026-11-24", "2026-11-20"),
-     _rr("lt", -100, start_date="2026-11-20")),
-    ("expiry_not_after_as_of", OK_LT.replace("2026-12-01", AS_OF),
-     _rr("lt", -100, end_date=AS_OF)),                          # expires ON the call date
-    ("expiry_not_after_as_of", "ZZZZ closes at or above 35 on 2026-11-24.",
-     _px(by_date="2026-11-24")),                                # ... and before it
+    ("window_starts_before_file_date", OK_LT.replace("2026-11-24", "2026-11-19"),
+     _rr("lt", -100, start_date="2026-11-19")),                 # filed 2026-11-20
+    ("expiry_not_after_as_of",
+     "ZZZZ underperforms SPY by more than 100 bps from 2026-11-20 to 2026-11-24.",
+     _rr("lt", -100, start_date="2026-11-20", end_date=AS_OF)),  # expires ON the call date
+    ("expiry_not_after_as_of", "ZZZZ closes at or above 35 on 2026-11-23.",
+     _px(by_date="2026-11-23")),                                # ... and before it
+    # round 4: the window opens at the call or after it, never between filing and call
+    ("window_starts_before_as_of", OK_LT.replace("2026-11-24", "2026-11-23"),
+     _rr("lt", -100, start_date="2026-11-23")),                 # filed 11-20, called 11-24
+    ("window_starts_before_as_of",
+     "ZZZZ falls 5% or more below its highest close from 2026-11-20 to 2026-12-24.",
+     {**DD, "start_date": "2026-11-20"}),                       # opens ON the filing date
+    ("expiry_too_far", OK_LT.replace("2026-12-01", "2027-11-25"),
+     _rr("lt", -100, end_date="2027-11-25")),                   # 366 days after the call
+    ("resolver_benchmark_not_allowed", OK_LT.replace("SPY", "QQQ"),
+     _rr("lt", -100, symbol_b="QQQ")),
+    ("resolver_value_out_of_bounds",
+     "ZZZZ falls 0.5% or more below its highest close from 2026-11-24 to 2026-12-24.",
+     {**DD, "threshold_pct": 0.5}),
+    ("resolver_value_out_of_bounds", "ZZZZ closes at or above 0 on 2026-12-31.", _px(level=0)),
+    ("resolver_same_symbol_both_sides", OK_LT.replace("SPY", "ZZZZ"),
+     _rr("lt", -100, symbol_b="ZZZZ")),
+    ("resolver_symbol_not_the_issuer", OK_LT.replace("ZZZZ", "TSLA"),
+     _rr("lt", -100, symbol_a="TSLA")),
+    ("window_has_no_session", OK_LT.replace("2026-11-24", "2026-11-27").replace(
+        "2026-12-01", "2026-11-29"), _rr("lt", -100, start_date="2026-11-27",
+                                         end_date="2026-11-29")),   # Friday -> Sunday
     ("price_level_not_in_document", "ZZZZ closes at or above 180 on 2026-12-31.",
      _px(level=180)),
     ("negated_statement",
@@ -294,14 +316,19 @@ def test_the_real_band_statement_is_refused_under_every_one_sided_encoding():
     pred = _parse_reply(r["response"])["predictions"][0]
     assert "within ±3%" in pred["statement"]
     assert (pred["resolver"]["op"], pred["resolver"]["margin_bps"]) == ("lt", 300)
-    why = prediction_problem(pred["statement"], pred["resolver"], as_of=r["as_of"],
-                             file_date=r["file_date"])
+    # The statement against the resolver, without the call's dates: since round 4 this real
+    # prediction is ALSO refused for when its window opens (the filing date, a day before
+    # the call), and that rule speaks first when the call date is known.
+    why = prediction_problem(pred["statement"], pred["resolver"], file_date=r["file_date"])
     assert why and why.startswith("band_statement_one_sided_resolver"), why
     for op, m in (("gt", 300), ("gte", 0), ("lt", -300), ("lte", -300), ("lt", 300)):
         alt = {**pred["resolver"], "op": op, "margin_bps": m}
-        got = prediction_problem(pred["statement"], alt, as_of=r["as_of"],
-                                 file_date=r["file_date"])
+        got = prediction_problem(pred["statement"], alt, file_date=r["file_date"])
         assert got and got.startswith("band_statement_one_sided_resolver"), (op, m, got)
+    assert pred["resolver"]["start_date"] < r["as_of"]
+    dated = prediction_problem(pred["statement"], pred["resolver"], as_of=r["as_of"],
+                               file_date=r["file_date"])
+    assert dated and dated.startswith("window_starts_before_as_of"), dated
 
 
 @pytest.mark.parametrize("case,index,code", [
@@ -316,22 +343,22 @@ def test_the_real_unresolvable_predictions_stay_refused(case, index, code):
     assert why and why.split(":", 1)[0] == code, why
 
 
-# ── REAL replies written under the v2 prompt (the live smoke of 2026-11-30) ────────────
+# ── REAL replies written under the FIRST text of the v2 prompt (the smoke of round 2) ──
+# That text said "start_date is file_date or later". 18 of its 19 windows opened at the
+# filing date, up to three days before the call. The text was revised before any forward
+# record existed (round 4); these two replies stay as what the first text produced.
 V2_FIXTURE = CHECKOUT / "tests" / "fixtures" / "t419" / "event_replies_v2_2026_11_30.json"
 REAL_V2 = {r["case"]: r for r in json.loads(V2_FIXTURE.read_text())["replies"]}
+FIRST_V2_TEXT_SHA = "a01ae6c2e3f93c4877a7104eed4382fcc2bc348291bfb7ca82ac4ef45e371f09"
+V2_TEXT_SHA = "b6be18892cb4bd631f1c88c3f37e04cc21b97062e1f6cdb31e7eda965fd3ec2a"   # the revision
 
 
-@pytest.mark.parametrize("case,n_predictions", [("one_band_prediction", 1),
-                                                ("three_predictions", 3)])
-def test_a_real_v2_reply_is_accepted_and_the_ledger_shows_what_is_scored(tmp_path, case,
-                                                                         n_predictions):
-    """What the model actually wrote when given the v2 prompt, byte for byte (fence
-    included), through the real service. Each statement is its resolver's own sentence."""
-    r = REAL_V2[case]
+def _serve_real(tmp_path: pathlib.Path, r: dict):
+    """A vendored reply, byte for byte (fence included), through the real service."""
     assert r["response"].startswith("```json\n{")              # v2 asks for no fence, too
     doc = EventDocument(document_ref=r["document_ref"], source="8k", symbol=r["symbol"],
                         file_date=r["file_date"], item_code=r["item_code"], text=BODY)
-    res = run_event_call(
+    return run_event_call(
         doc, as_of=r["as_of"], prompt_path=str(PROMPT_V2),
         model_call=lambda p, b, m: {"text": r["response"],
                                     "model_id_served": r["model_id_served"], "usage": {}},
@@ -339,29 +366,59 @@ def test_a_real_v2_reply_is_accepted_and_the_ledger_shows_what_is_scored(tmp_pat
         model_id_requested="claude-haiku-4-5-20251001", prompt_version="event_interpreter/v2",
         projected_cost_usd=0.01, raw_dir=str(tmp_path / "raw"),
         ledger_path=tmp_path / "event_calls.jsonl", now_iso=f"{r['as_of']}T15:00:00")
+
+
+def test_a_first_text_reply_whose_window_opens_at_the_call_is_a_call(tmp_path):
+    """The one window of the nineteen that opened on the call date (2026-11-30)."""
+    r = REAL_V2["one_band_prediction"]
+    res = _serve_real(tmp_path, r)
     assert res.status == "ok", res.status
     rec = json.loads((tmp_path / "event_calls.jsonl").read_text().splitlines()[0])
-    assert len(rec["predictions"]) == n_predictions
-    for p in rec["predictions"]:
-        assert p["statement"] == canonical_statement(p["resolver"])
-        assert p["claim"] == eh.render_claim(p["resolver"], r["as_of"])
-    if case == "three_predictions":                            # lt (negative margin), within, dd
-        shapes = [(p["resolver"]["type"], p["resolver"].get("op")) for p in rec["predictions"]]
-        assert shapes == [("relative_return", "lt"), ("relative_return", "within"),
-                          ("dd_exceeds", None)]
-        assert rec["predictions"][0]["resolver"]["margin_bps"] == -300
+    (p,) = rec["predictions"]
+    assert p["resolver"]["start_date"] == r["as_of"]
+    assert p["statement"] == canonical_statement(p["resolver"])
+    assert p["claim"] == eh.render_claim(p["resolver"], r["as_of"])
+
+
+def test_a_first_text_reply_whose_windows_open_at_the_filing_date_is_refused(tmp_path):
+    """Filed 2026-11-27, called 2026-11-30: all three windows open on 11-27, so each counts
+    the close of 11-27 -> the call. Refused whole — statements, numbers and benchmark are
+    all in order; only the opening date is not."""
+    r = REAL_V2["three_predictions"]
+    preds = _parse_reply(r["response"])["predictions"]
+    assert [p["resolver"]["start_date"] for p in preds] == ["2026-11-27"] * 3
+    assert all(p["statement"] == canonical_statement(p["resolver"]) for p in preds)
+    res = _serve_real(tmp_path, r)
+    assert res.call is None and _code(res) == "window_starts_before_as_of", res.status
+    assert not (tmp_path / "event_calls.jsonl").exists()
+    for p in preds:                                            # and each one on its own
+        why = prediction_problem(p["statement"], p["resolver"], as_of=r["as_of"],
+                                 file_date=r["file_date"], symbol=r["symbol"])
+        assert why and why.startswith("window_starts_before_as_of"), why
+        moved = {**p["resolver"], "start_date": r["as_of"]}
+        assert prediction_problem(canonical_statement(moved), moved, as_of=r["as_of"],
+                                  file_date=r["file_date"], symbol=r["symbol"]) is None
 
 
 def test_the_prompt_files_are_the_ones_the_evidence_was_gathered_on():
     """A prompt is the instrument: an edit is a VERSION BUMP (copy to v3.txt and move the
-    caller), never an edit in place. v2 is pinned to the text the live smoke ran on and that
-    every v2 record's provenance carries; v1 stays on disk, unmodified, as the revert target."""
+    caller), never an edit in place. v2 is pinned to the text its live smoke ran on and that
+    every v2 record's provenance will carry; v1 stays on disk, unmodified, as the revert
+    target.
+
+    v2 WAS REVISED ONCE, BEFORE ITS FIRST USE (T-419 round 4, 2026-11-30): the event ledger
+    was still empty, so no record carries the first text's hash. The first text
+    (`FIRST_V2_TEXT_SHA`) let a window open at the filing date; the revision requires the
+    call date, names the benchmark list and states the bounds. From the first forward
+    record on, the rule above holds without exception: a change is v3."""
     import hashlib
     sha = lambda name: hashlib.sha256(  # noqa: E731
         (CHECKOUT / "config/prompts/event_interpreter" / name).read_bytes()).hexdigest()
-    assert sha("v2.txt") == "a01ae6c2e3f93c4877a7104eed4382fcc2bc348291bfb7ca82ac4ef45e371f09"
+    assert sha("v2.txt") == V2_TEXT_SHA
+    assert V2_TEXT_SHA == "b6be18892cb4bd631f1c88c3f37e04cc21b97062e1f6cdb31e7eda965fd3ec2a"
+    assert V2_TEXT_SHA != FIRST_V2_TEXT_SHA
     assert sha("v1.txt") == "ecd3cbdae3b5a3cdfa1fa5b35c1a78d719b3e93446c96e353c16312ee5569b1b"
-    assert all(r["prompt_sha256"] == sha("v2.txt") for r in REAL_V2.values())
+    assert all(r["prompt_sha256"] == FIRST_V2_TEXT_SHA for r in REAL_V2.values())
 
 
 # ── the ledger carries what is scored ──────────────────────────────────────────────────

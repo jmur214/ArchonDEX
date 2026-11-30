@@ -287,6 +287,15 @@ def _resolver_problem(resolver: object, as_of: Optional[str], file_date: Optiona
     called = _iso_date(as_of) if as_of else None
     if called is not None and expiry is not None and expiry <= called:
         return f"expiry_not_after_as_of: {expiry} <= {called}"
+    if called is not None and start is not None and start < called:
+        # A FORWARD record: the window of a return or a drawdown opens at the call or after
+        # it, never at the filing date before it. A window that opens earlier counts closes
+        # already known when the model is asked — a drawdown that has happened, a relative
+        # move already made — so the prediction is partly or wholly decided before it is
+        # written. (18 of the first smoke's 19 windows opened at the filing date, up to
+        # three days before the call.) `price_above` is judged on closes after the call.
+        return (f"window_starts_before_as_of: start {start} is before the call date "
+                f"{called} — a move already made when the call is made is not a forecast")
     if called is not None and expiry is not None and (expiry - called).days > MAX_HORIZON_DAYS:
         return (f"expiry_too_far: {expiry} is {(expiry - called).days} days after the call "
                 f"({called}); a claim ends within {MAX_HORIZON_DAYS} days of it")
@@ -376,7 +385,9 @@ def prediction_problem(statement: str, resolver: object, *, as_of: Optional[str]
       window_start_not_before_end
       window_starts_before_file_date     (when ``file_date`` is given)
       expiry_not_after_as_of      already over when the call was made (when ``as_of`` is)
-      expiry_too_far              ends more than ``MAX_HORIZON_DAYS`` after the call
+      window_starts_before_as_of  a return or drawdown window that opens before the call:
+                                  it counts closes already known when the call is made
+      expiry_too_far             ends more than ``MAX_HORIZON_DAYS`` after the call
       window_outside_calendar     a window dated before 1998 (the calendar's first year)
       window_has_no_session       no trading session inside the window, so the outcome is
                                   already decided: (start, end] for a return or a drawdown,

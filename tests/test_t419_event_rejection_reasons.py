@@ -40,13 +40,15 @@ def _reply(statement: str, resolver: dict) -> str:
                                         "horizon": "5 trading days", "resolver": resolver}]})
 
 
-def _rr(sym: str, op: str, margin: float, end: str = "2026-12-01") -> dict:
+def _rr(sym: str, op: str, margin: float, end: str = "2026-12-01",
+        start: str = AS_OF) -> dict:
+    """A window that opens on the call date (the filing is the day before)."""
     return {"type": "relative_return", "symbol_a": sym, "symbol_b": "SPY",
-            "start_date": "2026-11-24", "end_date": end, "op": op, "margin_bps": margin}
+            "start_date": start, "end_date": end, "op": op, "margin_bps": margin}
 
 
 def _good(sym: str) -> str:
-    return _reply(f"{sym} underperforms SPY by more than 100 bps from 2026-11-24 to "
+    return _reply(f"{sym} underperforms SPY by more than 100 bps from 2026-11-25 to "
                   f"2026-12-01.", _rr(sym, "lt", -100))
 
 
@@ -58,12 +60,13 @@ REPLIES = {
     "CCC": lambda s: _reply(f"{s} stock will close within ±2% of SPY by 2026-12-01.",
                             _rr(s, "gt", -200)),                      # the band defect, again
     "DDD": lambda s: _reply(f"{s} will not outperform SPY by more than 100 bps from "
-                            f"2026-11-24 to 2026-12-01.", _rr(s, "gt", 100)),   # a negation
+                            f"2026-11-25 to 2026-12-01.", _rr(s, "gt", 100)),   # a negation
     "EEE": lambda s: "Here is my analysis of the filing, in prose.",  # not JSON at all
     "FFF": lambda s: _reply("The merger closes by year end.",
                             {"type": "event_occurrence", "event": "deal closes"}),
     "GGG": lambda s: _reply(f"{s} underperforms SPY by more than 100 bps from 2026-11-24 "
-                            f"to 2026-11-25.", _rr(s, "lt", -100, end=AS_OF)),   # expired
+                            f"to 2026-11-25.", _rr(s, "lt", -100, end=AS_OF,
+                                                   start="2026-11-24")),         # expired
 }
 
 
