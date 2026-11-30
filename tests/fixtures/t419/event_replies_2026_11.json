@@ -1,8 +1,8 @@
 {
- "_about": "T-419. Three replies of the live event interpreter (claude-haiku-4-5, prompt event_interpreter/v1), copied from the cloud raw-reply archive (paper_state/data/intel/llm_raw/raw_event_calls_2026-11.jsonl). `response` is byte-for-byte what the model returned, markdown fence included. `symbol`, `file_date` and `item_code` come from the forward 8-K panel row of the same document. The filing text itself is NOT stored: the tests use a synthetic body.",
+ "_about": "T-419. Three replies of the live event interpreter (claude-haiku-4-5, prompt event_interpreter/v1), copied from the cloud raw-reply archive (paper_state/data/intel/llm_raw/raw_event_calls_2026-11.jsonl). `response` is byte-for-byte what the model returned, markdown fence included. `symbol`, `file_date` and `item_code` come from the forward 8-K panel row of the same document. The filing text itself is NOT stored: the tests use a synthetic body. Each is a reply event_call/v2 must refuse: a two-sided statement (\"within ±3%\") on a one-sided resolver, an invented resolver type, and a null price level.",
  "replies": [
   {
-   "case": "valid_once_unfenced",
+   "case": "band_on_one_sided_resolver",
    "document_ref": "0000006281-26-000087#2.02",
    "as_of": "2026-11-25",
    "symbol": "ADI",

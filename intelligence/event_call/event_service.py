@@ -7,7 +7,9 @@ Clones the ordered seam of `analyst_service.run_daily_note`, scoped to a single 
 
 The ledger record is written in the shape A's `eval_harness.run()` consumes (a `note`-like dict
 with `note_id`, `note_date`, `model_id`, `prompt_version`, and a `predictions:[...]` array whose
-each element carries a resolver/v1 `resolver`), so A scores event calls with ZERO harness changes.
+each element carries a `resolver`), so A's harness scores event calls as it scores notes. Since
+event_call/v2 (T-419) a resolver may use the four resolver/v2 relative_return ops, which the harness
+resolves from the same price series, and each ledger prediction carries the rendered `claim`.
 
 FORWARD-ONLY, machine-scoreable, `[NN-AI-GATE]`. Live model calls await the shared adapter; this
 runs today against the injected `ModelCall` seam (tests pass a closure).
@@ -22,6 +24,7 @@ from typing import Any, Callable, Dict, List, Optional, Set
 
 from intelligence.analyst.analyst_service import _strip_json_fence
 from intelligence.analyst.cost_governor import CostGovernor
+from intelligence.analyst.eval_harness import render_claim
 from intelligence.event_call.eightk_feed import EventDocument
 from intelligence.event_call.event_schema import sha256_text, validate_event_call
 
@@ -89,14 +92,19 @@ def _parse_reply(text: str) -> Any:
 
 def _to_ledger_record(call: dict, doc: EventDocument) -> dict:
     """Project a validated event call into A's eval_harness.run() note-shape (zero harness change):
-    a `note_id`/`note_date`, `model_id`, `prompt_version`, and a `predictions` array of resolver/v1
-    predictions. The event-specific fields ride alongside for the per-event-type Brier breakdown."""
+    a `note_id`/`note_date`, `model_id`, `prompt_version`, and a `predictions` array of resolver
+    predictions. The event-specific fields ride alongside for the per-event-type Brier breakdown.
+
+    T-419: each prediction also carries ``claim`` — what its resolver scores, in words, rendered
+    by the harness from the resolver alone. ``statement`` is the model's own sentence; ``claim``
+    is what is scored. The model cannot supply it (the schema forbids the key)."""
     return {
         "note_id": f"eventcall:{doc.document_ref}",
         "note_date": call["as_of"],
         "model_id": call["provenance"]["model_id_served"],
         "prompt_version": call["provenance"]["prompt_version"],
-        "predictions": call["predictions"],           # already resolver/v1-valid (schema-gated)
+        "predictions": [{**p, "claim": render_claim(p["resolver"], call["as_of"])}
+                        for p in call["predictions"]],     # each resolver schema-gated
         # event-call context (for per-type scoring; ignored by the generic harness):
         "event_call": {
             "schema_version": call["schema_version"], "source": call["source"],
@@ -179,7 +187,7 @@ def run_event_call(doc: EventDocument, *, as_of: str, prompt_path: str,
         "output_tokens": int(usage.get("output_tokens", 0) or 0),
         "cost_usd": float(usage.get("cost_usd", 0.0) or 0.0),
     }
-    call, err = validate_event_call(payload)
+    call, err = validate_event_call(payload, document_text=bundle["document_text"])
     if call is None:
         return EventCallResult(None, f"invalid:{err}", document_ref=doc.document_ref, raw_path=raw_path)
 

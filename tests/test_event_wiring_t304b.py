@@ -12,16 +12,22 @@ from intelligence.event_call.eightk_feed import EventDocument
 from intelligence.event_call.run_forward import (ForwardRunResult, _attach_body,
                                                 pulse_step, run_forward)
 
-PROMPT = str(pathlib.Path(__file__).resolve().parents[1] / "config" / "prompts" / "event_interpreter" / "v1.txt")
+PROMPT = str(pathlib.Path(__file__).resolve().parents[1] / "config" / "prompts" / "event_interpreter" / "v2.txt")
 
 
 def _model_json():
+    # T-419 (event_call/v2): the statement is the resolver's own sentence, and
+    # underperformance is a NEGATIVE margin. The v1 fixture said "underperforms SPY ~15d"
+    # on `lt, +100` with no start date — exactly the shape v2 refuses.
     return json.dumps({
         "event_type": "earnings_result", "materiality": 0.6, "direction": "bearish",
         "rationale": "Synthetic: results below the company's prior guidance.",
-        "predictions": [{"statement": "underperforms SPY ~15d", "probability": 0.57, "horizon": "15d",
+        "predictions": [{"statement": "ZZZZ underperforms SPY by more than 100 bps from "
+                                      "2026-07-10 to 2026-07-25.",
+                         "probability": 0.57, "horizon": "15d",
                          "resolver": {"type": "relative_return", "symbol_a": "ZZZZ", "symbol_b": "SPY",
-                                      "end_date": "2026-07-25", "op": "lt", "margin_bps": 100}}],
+                                      "start_date": "2026-07-10", "end_date": "2026-07-25",
+                                      "op": "lt", "margin_bps": -100}}],
         "suspected_prompt_injection": False})
 
 

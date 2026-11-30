@@ -359,3 +359,107 @@ stands, and the book-comparison common window remains 2026-09-11. A note that
 now completes where it previously truncated is the same arm answering the same
 question with the same inputs — the counterfactual is "no note at all", not "a
 different note".
+
+---
+
+## Evolution #5 — 2026-11-30 (T-419): the `no_action_reason` cap, 300 → 2000 characters
+
+**Not a prompt change and not an information-set change.** Both analyst arms see
+what they saw yesterday. Only a VALIDATION bound moves
+(`note_schema.NO_ACTION_REASON_MAX_CHARS`), and it is logged here for the reason
+Evolution #4 was: it decides which notes exist after it.
+
+**Why.** No prompt states a length for `no_action_reason` (they ask for "one
+line"), and a breach voided the whole note — its predictions with it. Replaying
+all 150 archived replies through the real services (the replay matches the
+cloud's note files on all 150 days at the old cap), nine notes were lost to it:
+
+| arm | dates | characters |
+|---|---|---:|
+| agentic | 09-21, 10-05, 10-09, 10-20, 11-03, 11-16, 11-27, 11-30 | 309–461 |
+| constrained | 11-10 | 333 |
+
+Nine of the agentic arm's 18 stated reasons are 300 characters or more. The text
+is stored exactly as written; past 2000 the note is still refused whole.
+
+**Pre-stated outcome measure:** over the next 20 sessions, zero notes in either
+arm rejected for `no_action_reason`. A rejection at the new bound means the
+replies have changed character, and the question is then why, not a higher bound.
+
+**Revert ID:** set `NO_ACTION_REASON_MAX_CHARS = 300` in
+`intelligence/analyst/note_schema.py` (one line; readers and writer share it).
+
+**Cohort impact: no new cohort, but a visible coverage step.** A no-view day whose
+reason runs past 300 characters now leaves a note where it used to leave none, in
+both arms alike. The nine voided notes stay missing; they are not backfilled.
+Readers re-validate with their own copy of the schema, so the readers' images
+(the shadow books, account 3's constructor) must carry the bound no later than
+the writer's.
+
+---
+
+## `event_interpreter/v2` — the resolver is the claim (evidence 2026-11-30, bumped 2026-11-30, T-419)
+
+**Version + file:** `event_interpreter/v2` — `config/prompts/event_interpreter/v2.txt`,
+SHA-256 `a01ae6c2e3f93c4877a7104eed4382fcc2bc348291bfb7ca82ac4ef45e371f09`.
+`v1.txt` stays on disk unmodified (`ecd3cbda…9b1b`). A test pins both hashes.
+
+**Scope of change** (by `diff v1.txt v2.txt`). Byte-identical to v1: the role
+lines, the SECURITY paragraph, the output-object header, the event taxonomy,
+`materiality` and `direction` (lines 2–4 and 6–22). Changed: the version line;
+the output-format sentence (still "JSON only", reworded); `rationale` gains
+"Your reasoning goes here."; and from the `predictions` block to the end —
+resolvers and the closing rules — the file is rewritten. v1 showed two resolver
+examples and one `op`; v2 states the three resolver types an event call may use,
+every field, the six `relative_return` ops with their exact comparison, and ONE
+sentence per resolver that the statement must be. It also forbids negation, a
+price level from memory, and any claim the three resolvers cannot express. It
+ships with `event_call/v2` (`event_schema.EventPrediction`), which refuses a
+statement that is not its resolver's sentence, and with four new ops in the
+eval harness (`gte`, `lte`, `within`, `outside`).
+
+**Trigger.** The first 109 live replies under v1 (2026-11-25 .. 11-30), replayed
+offline. None was ever accepted (a parsing defect, fixed in the same task), so
+this is what the ledger WOULD have held:
+
+| of the 134 predictions v1's schema accepts | count |
+|---|---:|
+| a two-sided band ("within ±3 %") on a one-sided resolver | 33 |
+| "underperforms by more than X" with the margin's sign reversed | 9 |
+| already expired on the day they were made | 8 |
+
+A stock that fell 20 % would have scored a "within ±3 %" claim TRUE. Beyond
+those, 42 predictions used a resolver type or op the harness does not have, and
+negated statements were scored as their opposite ("will not outperform by more
+than 150 bps" on a resolver that scores outperforming by more than 150 bps).
+
+**Pre-stated outcome measure** (written 2026-11-30, before any forward v2 record):
+
+1. **Primary — nothing is scored on a claim nobody made.** In a hand read of the
+   first 50 accepted predictions, the model's `statement` and the rendered
+   `claim` beside it say the same thing in all 50. One disagreement is a defect
+   in `prediction_problem`, to be fixed there — not in the prompt.
+2. **The desk still gets through.** At least 70 % of replies are accepted over
+   the first 100 forward calls. The live smoke was 10 of 10, which with ten calls
+   supports no figure tighter than that. Below 50 % the daily line's
+   `invalid_reasons` names the rule that is biting; read it before editing anything.
+3. **Guardrail — no price from memory.** `price_above` appears only where the
+   document states the level (the service refuses any other).
+4. **Honest null.** Acceptance is not skill. Whether the calls are any good is
+   the forward bar pre-registered in
+   `docs/Audit/event_interpreter_design_t304_2026_07_10.md`, which this bump does
+   not touch.
+
+**Revert ID.** Not one edit. `event_call/v2` refuses every v1-shaped reply (0 of
+the 109 archived ones pass), so restoring `v1.txt` in
+`paper_trader/intel_pulse.py` alone would leave a desk that keeps nothing. A
+revert is the whole T-419 event-contract commit.
+
+**Cohort note: there is no v1 cohort.** The event ledger was empty at the bump,
+so every forward event record is v2 from its first row. The analyst arms are
+untouched: their notes are still validated against resolver/v1, which refuses
+the four new ops, and a test locks that.
+
+**The smoke is not a forward record.** Ten paid calls on 2026-11-30 (ten documents
+filed 11-25 and 11-27, $0.06) went to a scratch directory, never the ledger. Two
+of the replies are vendored as test fixtures.

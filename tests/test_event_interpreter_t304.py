@@ -13,7 +13,7 @@ from intelligence.event_call.eightk_feed import EventDocument, ITEM_ALLOWLIST, I
 from intelligence.event_call.event_schema import EVENT_TYPES, validate_event_call
 from intelligence.event_call.event_service import (load_seen, run_event_call)
 
-PROMPT = str(pathlib.Path(__file__).resolve().parents[1] / "config" / "prompts" / "event_interpreter" / "v1.txt")
+PROMPT = str(pathlib.Path(__file__).resolve().parents[1] / "config" / "prompts" / "event_interpreter" / "v2.txt")
 
 
 # ---- fixtures: synthetic documents + a ModelCall closure (zero network, zero key) ----
@@ -26,11 +26,15 @@ def _doc(source="8k", ref="0000000000-24-000001#2.02", sym="ZZZZ", fd="2024-03-0
 def _model_json(event_type="earnings_result", materiality=0.6, direction="bearish",
                 resolver=None, extra=None):
     if resolver is None:
+        # T-419 (event_call/v2): underperformance is a NEGATIVE margin and the statement is
+        # the resolver's own sentence. v1's fixture ("underperforms SPY over ~15 sessions"
+        # on `lt, +100`) is the shape v2 refuses.
         resolver = {"type": "relative_return", "symbol_a": "ZZZZ", "symbol_b": "SPY",
-                    "start_date": "2024-03-01", "end_date": "2024-03-22", "op": "lt", "margin_bps": 100}
+                    "start_date": "2024-03-01", "end_date": "2024-03-22", "op": "lt", "margin_bps": -100}
     body = {"event_type": event_type, "materiality": materiality, "direction": direction,
             "rationale": "Synthetic: results came in below the company's prior guidance.",
-            "predictions": [{"statement": "underperforms SPY over ~15 sessions", "probability": 0.58,
+            "predictions": [{"statement": "ZZZZ underperforms SPY by more than 100 bps from "
+                                          "2024-03-01 to 2024-03-22.", "probability": 0.58,
                              "horizon": "15 trading days", "resolver": resolver}],
             "suspected_prompt_injection": False}
     if extra:

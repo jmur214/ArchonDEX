@@ -8,9 +8,11 @@ opened.
 The parse now accepts a bare JSON object or exactly ONE fenced one, and nothing looser. These
 tests drive the real entry points (`run_event_call`, `run_forward`) with the model stubbed:
 
-  * three REAL archived replies (tests/fixtures/t419/event_replies_2026_11.json): the one that
-    is valid inside its fence is accepted; the two that break the resolver contract are still
-    refused, for that reason and not for the fence — the schema gate did not move;
+  * three REAL archived replies (tests/fixtures/t419/event_replies_2026_11.json): each is
+    now PARSED (no longer `not_json`) and then refused for what it says — the schema gate
+    did not loosen. Since event_call/v2 (see test_t419_event_resolver_contract.py) all three
+    are refusals: a "within ±3%" statement on a one-sided resolver, an invented resolver
+    type, a null price level. An object that does meet v2, in the same wrapper, is accepted;
   * the strict edge of the parse: prose around the fence, two blocks, a half-open fence or a
     fenced non-object stay invalid;
   * the consequence a rejected reply had in the daily run: the document was paid for again
@@ -30,11 +32,12 @@ import pytest
 
 from intelligence.analyst.cost_governor import CostGovernor, GovernorConfig
 from intelligence.event_call.eightk_feed import EventDocument
+from intelligence.event_call.event_schema import rejection_code
 from intelligence.event_call.event_service import load_seen, run_event_call
 from intelligence.event_call.run_forward import run_forward
 
 CHECKOUT = pathlib.Path(__file__).resolve().parents[1]
-PROMPT = str(CHECKOUT / "config" / "prompts" / "event_interpreter" / "v1.txt")
+PROMPT = str(CHECKOUT / "config" / "prompts" / "event_interpreter" / "v2.txt")
 FIXTURE = CHECKOUT / "tests" / "fixtures" / "t419" / "event_replies_2026_11.json"
 REAL = {r["case"]: r for r in json.loads(FIXTURE.read_text())["replies"]}
 BODY = ("Synthetic paraphrase for a parser test: the company furnished a press release "
@@ -63,7 +66,7 @@ def _run(tmp_path: pathlib.Path, text: str, *, doc: EventDocument | None = None,
     return run_event_call(doc or _doc(), as_of=as_of, prompt_path=PROMPT,
                           model_call=_reply(text), governor=_gov(tmp_path),
                           model_id_requested="claude-haiku-4-5-20251001",
-                          prompt_version="event_interpreter/v1", projected_cost_usd=0.01,
+                          prompt_version="event_interpreter/v2", projected_cost_usd=0.01,
                           raw_dir=str(tmp_path / "raw"),
                           ledger_path=tmp_path / "event_calls.jsonl",
                           now_iso=f"{as_of}T21:00:00")
@@ -74,58 +77,65 @@ def _real_doc(case: str) -> EventDocument:
     return _doc(ref=r["document_ref"], sym=r["symbol"], fd=r["file_date"], item=r["item_code"])
 
 
+# An object that meets event_call/v2: the statement is its resolver's own sentence.
 OBJECT = json.dumps({
     "event_type": "earnings_result", "materiality": 0.6, "direction": "bearish",
     "rationale": "Synthetic: results came in below the company's prior guidance.",
-    "predictions": [{"statement": "underperforms SPY over ~15 sessions", "probability": 0.58,
+    "predictions": [{"statement": "ZZZZ underperforms SPY by more than 100 bps from "
+                                  "2026-11-24 to 2026-12-15.", "probability": 0.58,
                      "horizon": "15 trading days",
                      "resolver": {"type": "relative_return", "symbol_a": "ZZZZ",
                                   "symbol_b": "SPY", "start_date": "2026-11-24",
-                                  "end_date": "2026-12-15", "op": "lt", "margin_bps": 100}}],
+                                  "end_date": "2026-12-15", "op": "lt", "margin_bps": -100}}],
     "suspected_prompt_injection": False}, indent=2)
 
 
 # ── the real replies ───────────────────────────────────────────────────────────────────
 def test_the_fixture_is_what_the_model_really_sent():
     """Every archived reply had this exact wrapper; the fixture must keep it byte for byte."""
-    assert set(REAL) == {"valid_once_unfenced", "invented_resolver_type", "price_level_null"}
+    assert set(REAL) == {"band_on_one_sided_resolver", "invented_resolver_type",
+                         "price_level_null"}
     for r in REAL.values():
         assert r["response"].startswith("```json\n{") and r["response"].endswith("}\n```")
         with pytest.raises(json.JSONDecodeError):
             json.loads(r["response"])                     # what the old parse was handed
 
 
-def test_a_real_fenced_reply_is_accepted_and_opens_the_ledger(tmp_path):
-    r = REAL["valid_once_unfenced"]
-    res = _run(tmp_path, r["response"], doc=_real_doc("valid_once_unfenced"), as_of=r["as_of"])
-    assert res.status == "ok", res.status                 # was "invalid:not_json"
-    assert res.call["event_type"] == "earnings_result" and res.call["symbol"] == r["symbol"]
-    assert res.call["provenance"]["prompt_version"] == "event_interpreter/v1"
+def test_an_object_in_the_real_wrapper_is_accepted_and_opens_the_ledger(tmp_path):
+    """The exact wrapper every live reply had — ```json, newline, object, newline, ``` —
+    around an object that meets the contract. This was `invalid:not_json`."""
+    text = f"```json\n{OBJECT}\n```"
+    res = _run(tmp_path, text)
+    assert res.status == "ok", res.status
+    assert res.call["event_type"] == "earnings_result" and res.call["symbol"] == "ZZZZ"
+    assert res.call["provenance"]["prompt_version"] == "event_interpreter/v2"
     ledger = tmp_path / "event_calls.jsonl"
     rec = json.loads(ledger.read_text().splitlines()[0])
-    assert rec["note_id"] == f"eventcall:{r['document_ref']}" and rec["note_date"] == r["as_of"]
-    assert len(rec["predictions"]) == len(res.call["predictions"]) >= 1
-    assert load_seen(ledger) == {r["document_ref"]}       # never called again
+    assert rec["note_id"] == "eventcall:0000000000-26-000001#2.02"
+    assert rec["note_date"] == "2026-11-25" and len(rec["predictions"]) == 1
+    assert load_seen(ledger) == {"0000000000-26-000001#2.02"}     # never called again
     # the raw archive still holds the reply exactly as sent, fence and all
     raw = json.loads(pathlib.Path(res.raw_path).read_text().splitlines()[0])
-    assert raw["response"] == r["response"]
+    assert raw["response"] == text
 
 
-@pytest.mark.parametrize("case,why", [
-    ("invented_resolver_type", "type not in"),            # {"type": "event_occurrence", ...}
-    ("price_level_null", "price_above fields"),           # {"type": "price_above", "level": null}
+@pytest.mark.parametrize("case,first_reason", [
+    # the service records the FIRST failing prediction's reason; these are prediction 0's
+    ("band_on_one_sided_resolver", "band_statement_one_sided_resolver"),   # "within ±3%" on lt
+    ("invented_resolver_type", "statement_missing_date"),      # (its invented type is #1)
+    ("price_level_null", "band_statement_one_sided_resolver"),  # "within 3%" on gt (null is #1)
 ])
-def test_real_replies_that_break_the_resolver_contract_are_still_refused(tmp_path, case, why):
-    """The second defect behind the first: 34 of the 109 archived replies carry a prediction
-    the harness cannot resolve. Unfencing them must NOT let them in — and the recorded reason
-    must now be the real one, where it used to be `not_json` for everything."""
+def test_the_real_replies_are_parsed_then_refused_for_what_they_say(tmp_path, case,
+                                                                    first_reason):
+    """Unfencing must not let a bad reply in. Each real reply now reaches the schema and is
+    refused there, with a reason that names a prediction and a rule — where the record used
+    to say `not_json` for all 109 (and, once unfenced, "1 validation error for EventCall")."""
     r = REAL[case]
     res = _run(tmp_path, r["response"], doc=_real_doc(case), as_of=r["as_of"])
     assert res.call is None and res.status.startswith("invalid:")
     assert res.status not in ("invalid:not_json", "invalid:not_an_object")
-    # ... and it NAMES the field and the reason, not just "1 validation error for EventCall"
-    assert "[predictions." in res.status and ".resolver:" in res.status, res.status
-    assert why in res.status, res.status
+    assert "[predictions.0:" in res.status, res.status
+    assert rejection_code(res.status.split("invalid:", 1)[1]) == first_reason, res.status
     assert not (tmp_path / "event_calls.jsonl").exists()  # no suspect record
     assert pathlib.Path(res.raw_path).exists()            # kept for forensics
 
@@ -203,7 +213,7 @@ def test_a_fenced_reply_is_kept_by_the_forward_run_and_not_paid_for_twice(tmp_pa
     def go(day: str):
         return run_forward(day, model_call=model, governor=_gov(tmp_path), prompt_path=PROMPT,
                            model_id_requested="claude-haiku-4-5-20251001",
-                           prompt_version="event_interpreter/v1", projected_cost_usd=0.01,
+                           prompt_version="event_interpreter/v2", projected_cost_usd=0.01,
                            raw_dir=str(tmp_path / "raw"),
                            ledger_path=tmp_path / "event_calls.jsonl",
                            today=dt.date.fromisoformat(day), panel_path=panel,

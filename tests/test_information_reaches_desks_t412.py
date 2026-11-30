@@ -188,11 +188,13 @@ def _fake_body_get(url: str, *, json_: bool = False, session: Any = None):
 _EVENT_JSON = json.dumps({
     "event_type": "earnings_result", "materiality": 0.8, "direction": "bullish",
     "rationale": "Synthetic: results and guidance above the company's prior range.",
-    "predictions": [{"statement": "ACME outperforms SPY over 5 sessions", "probability": 0.6,
+    # T-419 (event_call/v2): the statement is the resolver's own sentence, margin stated.
+    "predictions": [{"statement": "ACME outperforms SPY by more than 0 bps from 2026-09-17 "
+                                  "to 2026-09-30.", "probability": 0.6,
                      "horizon": "5 trading days",
                      "resolver": {"type": "relative_return", "symbol_a": "ACME",
-                                  "symbol_b": "SPY", "op": "gt", "start_date": "2026-09-17",
-                                  "end_date": "2026-09-30"}}],
+                                  "symbol_b": "SPY", "op": "gt", "margin_bps": 0,
+                                  "start_date": "2026-09-17", "end_date": "2026-09-30"}}],
     "suspected_prompt_injection": False})
 
 
