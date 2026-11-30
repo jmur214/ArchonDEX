@@ -1895,6 +1895,23 @@ def pull_usaspending(days_back: int = 7) -> str:
 # forever: the live tail is appended daily onto the preserved deep history.
 OAS_SERIES = ["BAMLH0A0HYM2", "BAMLC0A4CBBB"]      # HY OAS, BBB OAS
 OAS_WAYBACK_SNAPSHOTS = ["20251104204105"]          # pre-truncation captures (CSV endpoint)
+# Where each series' DEEP history begins: what "the archive holds the deep history" is
+# tested against (T-419). The test used to be "the archive is not empty", which a single
+# night of live rows satisfies — a deep history that was never recovered stopped being
+# reported on night 2. "Earlier than the live feed's first date" is no better: the live
+# window rolls forward, so yesterday's live rows are before today's window within days.
+# The date is a fact about the series, so it is written down.
+#   BAMLH0A0HYM2  1996-12-31: the first row of the Wayback capture above and of the laptop's
+#                 archive (7,810 obs on 2026-11-30).
+#   BAMLC0A4CBBB  None — THERE IS NO DEEP HISTORY TO HOLD IT TO. The Wayback Machine has no
+#                 pre-truncation capture of this series' CSV: its index lists four, the
+#                 earliest 2026-04-22, and a request for the timestamp above is answered
+#                 with that one (2023-04-24..2026-04-20). The laptop's archive of it starts
+#                 2023-04-24 (944 obs on 2026-11-30) and has never held more. Read
+#                 2026-11-30; other URL spellings were not searched. The nightly line says
+#                 NO DEEP HISTORY for it every night rather than failing every night.
+# Every series in OAS_SERIES must have an entry (a missing one fails that series).
+OAS_DEEP_START: dict[str, str | None] = {"BAMLH0A0HYM2": "1996-12-31", "BAMLC0A4CBBB": None}
 
 
 def _oas_archive(sid: str) -> pd.DataFrame:
@@ -1923,10 +1940,15 @@ def _pull_one_oas(sid: str) -> tuple[bool, str]:
     from 2026-11-18 to 11-27 (FRED was not serving the archiver's client name — see FRED_UA)
     the nightly line read '<sid>: 7802 obs 1996-12-31..2026-11-16' — a success by every
     word in it, the only tell being a last date that had stopped moving. A live tail that was
-    not fetched is now a FAILED series, with the reason, beside what the archive still holds."""
+    not fetched is now a FAILED series, with the reason, beside what the archive still holds.
+
+    The deep history is judged on what the archive HOLDS after the run: its first date must
+    reach the series' own (``OAS_DEEP_START``). It was judged on whether a file existed
+    before the run, so a deep history that was never recovered was a failure on the first
+    night only — the live rows that night wrote made the archive "exist"."""
     import gzip
+    deep_start = OAS_DEEP_START[sid]              # an undeclared series raises: FAILED
     have = _oas_archive(sid)                      # an unreadable archive raises: FAILED
-    had_archive = not have.empty
     archived_dates = set(have["observation_date"].astype(str))
     frames, deep_err, live_err = [], None, None
     # (1) the DEEP history, from pre-truncation archived snapshots
@@ -1950,14 +1972,22 @@ def _pull_one_oas(sid: str) -> tuple[bool, str]:
     if frames:
         _append(pd.concat(frames, ignore_index=True),
                 OUT_DIR / "credit_spread_oas.parquet", ["series", "observation_date"])
-    held = _oas_held(_oas_archive(sid))
+    cur = _oas_archive(sid)
+    held = _oas_held(cur)
     if live_err is not None:
         return False, (f"{sid}: FAILED — the live FRED tail was not fetched ({live_err}); "
                        f"archive kept: {held}")
-    if deep_err is not None and not had_archive:
-        # No deep history on disk and none recovered: the series would start ~3 years back.
-        return False, (f"{sid}: FAILED — the deep history was not recovered ({deep_err}); "
-                       f"live rows written: {held}")
+    if deep_start is None:
+        return True, (f"{sid}: {held} — NO DEEP HISTORY (no pre-truncation capture of this "
+                      f"series exists; see OAS_DEEP_START)")
+    first = None if cur.empty else str(cur["observation_date"].astype(str).min())
+    if first is None or first > deep_start:
+        # The archive does not reach back to where the series begins. Tested on what is on
+        # disk after this run, every night — not on whether a file existed before it.
+        why = (f"was not recovered ({deep_err})" if deep_err is not None
+               else "is not in the Wayback capture either")
+        return False, (f"{sid}: FAILED — the deep history {why}: the archive starts {first}, "
+                       f"the series {deep_start}; live rows written: {held}")
     # A Wayback miss with the deep history already archived loses nothing: say so, not FAILED.
     return True, f"{sid}: {held}" + (" (wayback unreachable; archived history kept)"
                                      if deep_err is not None else "")

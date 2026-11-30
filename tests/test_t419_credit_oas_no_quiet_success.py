@@ -94,6 +94,9 @@ def wire(monkeypatch: pytest.MonkeyPatch, tmp_path):
     monkeypatch.setattr(socket, "getaddrinfo", _refuse)
     monkeypatch.setattr(m, "OUT_DIR", tmp_path)
     monkeypatch.setattr(m.time, "sleep", lambda s: None)
+    # Both series held to a deep start here, so every test below exercises the rule on both.
+    # The real declaration (BBB has no deep history to recover) is tested on its own, below.
+    monkeypatch.setattr(m, "OAS_DEEP_START", {HY: "1996-12-31", BBB: "1996-12-31"})
     return install
 
 
@@ -205,8 +208,9 @@ def test_wayback_down_with_no_archive_is_a_failure_and_the_live_rows_are_kept(wi
     wire(deep={HY: OSError("wayback down"), BBB: OSError("wayback down")})
     line = m.pull_credit_spread_oas()
     assert line.startswith("credit_oas: FAILED — ") and m._daily_rc([line]) == 1
-    assert (f"{HY}: FAILED — the deep history was not recovered (OSError: wayback down); "
-            f"live rows written: 3 obs 2026-11-13..2026-11-27") in line
+    assert (f"{HY}: FAILED — the deep history was not recovered (OSError: wayback down): the "
+            f"archive starts 2026-11-13, the series 1996-12-31; live rows written: 3 obs "
+            f"2026-11-13..2026-11-27") in line
     assert sorted(_rows(_archive(tmp_path), HY)) == ["2026-11-13", "2026-11-16", "2026-11-27"]
 
 
@@ -225,3 +229,117 @@ def test_an_unreadable_archive_is_a_failed_line_not_a_crash(wire, tmp_path):
     line = m.pull_credit_spread_oas()                          # never raises
     assert line.startswith("credit_oas: FAILED — ") and m._daily_rc([line]) == 1
     assert (tmp_path / "credit_spread_oas.parquet").read_bytes() == b"not a parquet file"
+
+
+# ── T-419 round 3 (N-5): the deep history is judged on what the archive HOLDS ──────────
+# It was judged on whether a file existed before the run (`had_archive = not have.empty`),
+# so a deep history that was never recovered was a failure on the first night only: the
+# live rows that night wrote made the archive "exist", and from night 2 the line read
+# "(wayback unreachable; archived history kept)" over an archive that held none.
+RECENT = [("2025-11-03", "3.02"), ("2026-11-25", "2.95"), ("2026-11-27", "2.97")]
+WAYBACK_DOWN = {HY: OSError("wayback down"), BBB: OSError("wayback down")}
+
+
+def _recent_live() -> dict:
+    return {s: _csv(s, RECENT) for s in m.OAS_SERIES}
+
+
+def test_a_deep_history_that_was_never_recovered_is_still_a_failure_on_night_two(wire, tmp_path):
+    """THE REGRESSION. No archive, Wayback down, FRED fine — three nights running."""
+    for night in (1, 2, 3):
+        wire(live=_recent_live(), deep=WAYBACK_DOWN)
+        line = m.pull_credit_spread_oas()
+        assert line.startswith("credit_oas: FAILED — "), (night, line)
+        assert m._daily_rc([line]) == 1, night
+        assert (f"{HY}: FAILED — the deep history was not recovered (OSError: wayback down): "
+                f"the archive starts 2025-11-03, the series 1996-12-31") in line, (night, line)
+        assert "archived history kept" not in line, night          # what night 2 used to say
+    assert sorted(_rows(_archive(tmp_path), HY)) == [d for d, _ in RECENT]   # live rows kept
+
+
+def test_the_failure_does_not_clear_when_the_live_window_rolls_forward(wire, tmp_path):
+    """Why the test is the series' own first date and not "earlier than the live feed's":
+    FRED serves a rolling window. A night later its first date has moved on, so yesterday's
+    live rows ARE earlier than today's live window — and are still not the deep history."""
+    wire(live=_recent_live(), deep=WAYBACK_DOWN)
+    assert m.pull_credit_spread_oas().startswith("credit_oas: FAILED — ")
+    rolled = {s: _csv(s, [("2025-11-04", "3.03"), ("2026-11-27", "2.97"), ("2026-11-30", "2.99")])
+              for s in m.OAS_SERIES}
+    wire(live=rolled, deep=WAYBACK_DOWN)
+    line = m.pull_credit_spread_oas()
+    got = sorted(_rows(_archive(tmp_path), HY))
+    assert got[0] == "2025-11-03" < "2025-11-04"                   # earlier than the live window
+    assert line.startswith("credit_oas: FAILED — ") and "the archive starts 2025-11-03" in line
+
+
+def test_an_archive_of_recent_rows_only_is_a_failure_while_wayback_is_down(wire, tmp_path):
+    pd.DataFrame([{"series": s, "observation_date": "2026-11-16", "value": 2.90}
+                  for s in m.OAS_SERIES]).to_parquet(tmp_path / "credit_spread_oas.parquet",
+                                                     index=False)
+    wire(live=_recent_live(), deep=WAYBACK_DOWN)
+    line = m.pull_credit_spread_oas()
+    assert line.startswith("credit_oas: FAILED — ") and m._daily_rc([line]) == 1
+    assert f"{HY}: FAILED — the deep history was not recovered" in line
+    assert "the archive starts 2025-11-03, the series 1996-12-31" in line
+
+
+def test_a_wayback_capture_that_does_not_reach_back_is_a_failure_too(wire, tmp_path):
+    """Wayback answers, with a capture taken after the truncation (what it serves for the
+    BBB series today): no error to report, and still no deep history."""
+    shallow = {s: gzip.compress(_csv(s, [("2023-04-24", "1.80"), ("2026-04-20", "1.01")]))
+               for s in m.OAS_SERIES}
+    wire(live=_recent_live(), deep=shallow)
+    line = m.pull_credit_spread_oas()
+    assert line.startswith("credit_oas: FAILED — ") and m._daily_rc([line]) == 1
+    assert (f"{HY}: FAILED — the deep history is not in the Wayback capture either: the "
+            f"archive starts 2023-04-24, the series 1996-12-31") in line
+
+
+def test_the_failure_clears_on_the_night_the_deep_history_arrives(wire, tmp_path):
+    wire(live=_recent_live(), deep=WAYBACK_DOWN)
+    assert m.pull_credit_spread_oas().startswith("credit_oas: FAILED — ")
+    wire(live=_recent_live())                                      # Wayback is back
+    line = m.pull_credit_spread_oas()
+    assert "FAILED" not in line and m._daily_rc([line]) == 0, line
+    assert f"{HY}: 6 obs 1996-12-31..2026-11-27" in line
+    assert _rows(_archive(tmp_path), HY)["2025-11-03"] == 3.02     # the live value was kept
+
+
+# ── the real declaration: HY is held to 1996-12-31; BBB has no deep history to recover ──
+def test_every_series_declares_where_its_history_begins():
+    """The module's own declaration (this test does not take the `wire` fixture, which
+    replaces it)."""
+    assert set(m.OAS_DEEP_START) == set(m.OAS_SERIES)
+    assert m.OAS_DEEP_START == {HY: "1996-12-31", BBB: None}
+
+
+def test_the_series_with_no_deep_history_says_so_every_night_and_is_not_a_failure(
+        wire, tmp_path, monkeypatch):
+    """BBB as it really is: the capture Wayback serves for it starts 2023-04-24. The line
+    states NO DEEP HISTORY for it; the run does not fail for it, night after night."""
+    monkeypatch.setattr(m, "OAS_DEEP_START", {HY: "1996-12-31", BBB: None})
+    bbb_capture = gzip.compress(_csv(BBB, [("2023-04-24", "1.80"), ("2026-04-20", "1.01")]))
+    for _night in (1, 2):
+        wire(live=_recent_live(), deep={BBB: bbb_capture})
+        line = m.pull_credit_spread_oas()
+        assert "FAILED" not in line and m._daily_rc([line]) == 0, line
+        assert (f"{BBB}: 5 obs 2023-04-24..2026-11-27 — NO DEEP HISTORY (no pre-truncation "
+                f"capture of this series exists; see OAS_DEEP_START)") in line
+        assert f"{HY}: 6 obs 1996-12-31..2026-11-27 | " in line     # HY: nothing to remark
+
+
+def test_the_series_with_no_deep_history_still_fails_on_its_live_tail(wire, tmp_path,
+                                                                      monkeypatch):
+    monkeypatch.setattr(m, "OAS_DEEP_START", {HY: "1996-12-31", BBB: None})
+    wire(live={BBB: REFUSED})
+    line = m.pull_credit_spread_oas()
+    assert line.startswith("credit_oas: FAILED — ") and m._daily_rc([line]) == 1
+    assert f"{BBB}: FAILED — the live FRED tail was not fetched" in line
+
+
+def test_a_series_with_no_declared_start_fails_instead_of_passing_unchecked(wire, tmp_path,
+                                                                           monkeypatch):
+    monkeypatch.setattr(m, "OAS_DEEP_START", {HY: "1996-12-31"})    # BBB forgotten
+    wire()
+    line = m.pull_credit_spread_oas()
+    assert line.startswith("credit_oas: FAILED — ") and f"{BBB}: FAILED (KeyError" in line
