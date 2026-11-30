@@ -227,7 +227,7 @@
 - **Function `pull_form4_index()`**: EDGAR Form 4 (insider transactions) DAILY-INDEX archive.
 - **Function `pull_8k_items()`**: The forward 8-K feed for the tracked universe (see the block comment above). Never
 - **Function `pull_usaspending()`**: USASpending.gov federal contract awards (free, structured, underexplored).
-- **Function `pull_credit_spread_oas()`**: Deep ICE BofA OAS history: recover from Wayback (once), then append the live
+- **Function `pull_credit_spread_oas()`**: Deep ICE BofA OAS history: recover from Wayback, then append the live rolling tail
 - **Function `main()`**: No docstring
 
 ### `archive_options_snapshots.py`
