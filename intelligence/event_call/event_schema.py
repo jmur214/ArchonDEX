@@ -106,6 +106,30 @@ EVENT_RESOLVER_FIELDS = {
 _SYMBOL_KEYS = ("symbol", "symbol_a", "symbol_b")
 _DATE_KEYS = ("start_date", "end_date", "by_date")
 
+# ---- what a resolver may be measured against, and how large its numbers may be (T-419) ----
+# Each of these refuses a claim that is CERTAIN BY CONSTRUCTION, or cannot fail, or cannot
+# hold. The sentence of such a resolver is exactly what it says, so the equality rule passes
+# it; what it says is not a forecast. The v2 prompt states every bound below, and
+# tests/test_t419_event_claim_bounds.py holds the prompt and these constants together.
+#
+# THE BENCHMARKS — the only symbols a relative return may be measured against: the S&P 500
+# and the eleven Select Sector SPDR funds ("SPY, or a sector ETF", as the prompt always
+# said). A closed list, in this one place. It is also what refuses a pair of share classes
+# of one issuer (GOOG against GOOGL, BRK-A against BRK-B — "within 200 bps" of each other
+# is as good as certain): no share class is a benchmark.
+EVENT_BENCHMARKS = ("SPY", "XLB", "XLC", "XLE", "XLF", "XLI", "XLK", "XLP", "XLRE", "XLU",
+                    "XLV", "XLY")
+# A MARGIN is at most 10,000 bps — 100 percentage points of relative return. Past that a
+# `within` cannot realistically fail and a `gt` cannot realistically hold.
+MAX_MARGIN_BPS = 10_000
+# A BAND (`within` / `outside`) is at least 1 bp wide each side: narrower, `within` cannot
+# realistically hold and `outside` cannot realistically fail.
+MIN_BAND_MARGIN_BPS = 1
+# A DRAWDOWN threshold is at least 1 % (a smaller fall from the high happens in almost any
+# window of a few sessions) and under 100 % (a close cannot be 100 % below a positive one).
+MIN_DD_THRESHOLD_PCT, MAX_DD_THRESHOLD_PCT_EXCLUSIVE = 1, 100
+# A PRICE LEVEL is greater than 0: every close is at or above 0, and none at or below it.
+
 _ISO_DATE = re.compile(r"\b\d{4}-\d{2}-\d{2}\b")
 # LABELS ONLY (see `_why_not_canonical`): two recognisable ways a refused statement differs
 # from its resolver's sentence. Neither pattern is ever a reason to accept a statement.
@@ -186,6 +210,29 @@ def _normalised(text: object) -> str:
     return s[:-1].rstrip() if s.endswith(".") else s
 
 
+def _bounds_problem(resolver: dict) -> Optional[str]:
+    """A number outside the stated bounds (see the constants above): a claim that cannot
+    fail or cannot hold. The resolver's numbers are already known to be finite."""
+    t = resolver["type"]
+    if t == "price_above" and not resolver["level"] > 0:
+        return (f"resolver_value_out_of_bounds: level {plain_number(resolver['level'])} — a "
+                f"price level is greater than 0")
+    if t == "dd_exceeds" and not (MIN_DD_THRESHOLD_PCT <= resolver["threshold_pct"]
+                                  < MAX_DD_THRESHOLD_PCT_EXCLUSIVE):
+        return (f"resolver_value_out_of_bounds: threshold_pct "
+                f"{plain_number(resolver['threshold_pct'])} — a drawdown threshold is at "
+                f"least {MIN_DD_THRESHOLD_PCT} and under {MAX_DD_THRESHOLD_PCT_EXCLUSIVE}")
+    if t == "relative_return":
+        size = abs(resolver["margin_bps"])
+        if size > MAX_MARGIN_BPS:
+            return (f"resolver_value_out_of_bounds: margin_bps {plain_number(size)} — a "
+                    f"margin is at most {MAX_MARGIN_BPS} bps")
+        if resolver["op"] in RELATIVE_RETURN_BAND_OPS and size < MIN_BAND_MARGIN_BPS:
+            return (f"resolver_value_out_of_bounds: margin_bps {plain_number(size)} — a "
+                    f"within / outside band is at least {MIN_BAND_MARGIN_BPS} bps")
+    return None
+
+
 def _resolver_problem(resolver: object, as_of: Optional[str], file_date: Optional[str],
                       symbol: Optional[str] = None) -> Optional[str]:
     if not isinstance(resolver, dict):
@@ -221,6 +268,12 @@ def _resolver_problem(resolver: object, as_of: Optional[str], file_date: Optiona
     if symbol is not None and resolver[subject] != symbol:
         return (f"resolver_symbol_not_the_issuer: {subject}={resolver[subject]!r}, but the "
                 f"document interpreted is {symbol}'s")
+    if t == "relative_return" and resolver["symbol_b"] not in EVENT_BENCHMARKS:
+        return (f"resolver_benchmark_not_allowed: symbol_b={resolver['symbol_b']!r} — a "
+                f"relative return is measured against one of {', '.join(EVENT_BENCHMARKS)}")
+    bound = _bounds_problem(resolver)
+    if bound:
+        return bound
     expiry, start = dates.get("by_date") or dates.get("end_date"), dates.get("start_date")
     if start is not None and expiry is not None and start >= expiry:
         return f"window_start_not_before_end: {start} .. {expiry}"
@@ -310,9 +363,13 @@ def prediction_problem(statement: str, resolver: object, *, as_of: Optional[str]
       resolver_same_symbol_both_sides    a relative return of a symbol against itself
       resolver_symbol_not_the_issuer     the claim is about another company than the one
                                   whose document this is (when ``symbol`` is given)
+      resolver_benchmark_not_allowed     symbol_b is not one of ``EVENT_BENCHMARKS``
+      resolver_value_out_of_bounds       a level ≤ 0, a drawdown threshold outside [1, 100),
+                                  a margin over 10,000 bps, a band under 1 bp
       window_start_not_before_end
       window_starts_before_file_date     (when ``file_date`` is given)
       expiry_not_after_as_of      already over when the call was made (when ``as_of`` is)
+      window_outside_calendar     a window dated before 1998 (the calendar's first year)
       window_has_no_session       no trading session inside the window, so the outcome is
                                   already decided: (start, end] for a return or a drawdown,
                                   (as_of, by_date] for a price level (when ``as_of`` is)

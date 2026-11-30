@@ -237,8 +237,10 @@ def test_a_claim_about_another_symbol_than_the_documents_is_refused(resolver):
     assert why and why.split(":")[0] in ("resolver_symbol_not_the_issuer",
                                          "symbol_not_a_ticker"), why
     call, reason = _call(statement, resolver)
-    assert call is None and rejection_code(reason) in ("resolver_symbol_not_the_issuer",
-                                                       "symbol_not_a_ticker")
+    # (through the whole schema the swapped pair is met first by the prediction's own
+    # validator, which knows no issuer: its "benchmark" is ZZZZ, and that is not one)
+    assert call is None and rejection_code(reason) in (
+        "resolver_symbol_not_the_issuer", "symbol_not_a_ticker", "resolver_benchmark_not_allowed")
     if resolver.get("symbol_a", resolver.get("symbol")) in ("TSLA",):
         assert _why(statement, resolver, symbol="TSLA") is None      # it IS fine in TSLA's filing
 

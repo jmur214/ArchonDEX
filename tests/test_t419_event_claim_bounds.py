@@ -5,9 +5,12 @@ is exactly what the resolver says, and what the resolver says is malformed, cert
 construction, or can never be resolved.
 
   N-5  a ticker is a ticker — no trailing '.' or '-', one class suffix at most.
+  N-3  a relative return is measured against a declared benchmark (which is also what
+       refuses two share classes of one issuer); a price level is positive; a drawdown
+       threshold is in [1, 100); a margin is at most 10,000 bps, a band at least 1 bp.
 
-(The benchmark list, the number bounds, the horizon cap and the window's opening date are
-added to this file by the commits that introduce them.)
+(The horizon cap and the window's opening date are added to this file by the commits that
+introduce them.)
 """
 from __future__ import annotations
 
@@ -71,6 +74,87 @@ def test_a_string_that_is_not_a_ticker_is_refused(symbol):
     assert not re.fullmatch(es._SYM, symbol)
     for resolver in (_px(symbol=symbol), _dd(symbol=symbol), _rr(a=symbol)):
         assert _code(_why(resolver, symbol=None)) == "symbol_not_a_ticker", symbol
+
+
+# ── N-3: the benchmark list ────────────────────────────────────────────────────────────
+def test_the_benchmarks_are_the_sp500_and_the_eleven_sector_funds():
+    assert es.EVENT_BENCHMARKS == ("SPY", "XLB", "XLC", "XLE", "XLF", "XLI", "XLK", "XLP",
+                                   "XLRE", "XLU", "XLV", "XLY")
+    assert len(set(es.EVENT_BENCHMARKS)) == 12
+    assert all(re.fullmatch(es._SYM, b) for b in es.EVENT_BENCHMARKS)
+
+
+@pytest.mark.parametrize("benchmark", es.EVENT_BENCHMARKS)
+def test_a_declared_benchmark_is_accepted(benchmark):
+    assert _why(_rr(b=benchmark)) is None
+    assert _why(_rr("within", 200, b=benchmark)) is None
+
+
+@pytest.mark.parametrize("benchmark", ["QQQQQ", "QQQ", "IWM", "DIA", "VOO", "SPX", "AAPL",
+                                       "TSLA", "XLZ", "SPYG", "BRK-B", "AGG", "GLD"])
+def test_any_other_symbol_is_not_a_benchmark(benchmark):
+    for op, margin in (("gt", 100), ("within", 200), ("lte", -50)):
+        why = _why(_rr(op, margin, b=benchmark))
+        assert _code(why) == "resolver_benchmark_not_allowed", why
+        assert _code(_why(_rr(op, margin, b=benchmark), symbol=None, as_of=None,
+                          filed=None)) == "resolver_benchmark_not_allowed"   # needs no call
+
+
+@pytest.mark.parametrize("issuer,other_class", [("GOOG", "GOOGL"), ("GOOGL", "GOOG"),
+                                                ("BRK-A", "BRK-B"), ("BF-A", "BF-B"),
+                                                ("FOX", "FOXA"), ("NWS", "NWSA")])
+def test_two_share_classes_of_one_issuer_are_not_a_claim(issuer, other_class):
+    """`within 200 bps` between two classes of the same shares is as good as certain. In the
+    issuer's own filing the pair is refused: the other class is not a benchmark."""
+    for op, margin in (("within", 200), ("outside", 200), ("gte", 0)):
+        why = _why(_rr(op, margin, a=issuer, b=other_class), symbol=issuer)
+        assert _code(why) == "resolver_benchmark_not_allowed", why
+
+
+# ── N-3: the numbers ───────────────────────────────────────────────────────────────────
+def test_the_bounds_are_these():
+    assert (es.MAX_MARGIN_BPS, es.MIN_BAND_MARGIN_BPS) == (10_000, 1)
+    assert (es.MIN_DD_THRESHOLD_PCT, es.MAX_DD_THRESHOLD_PCT_EXCLUSIVE) == (1, 100)
+
+
+@pytest.mark.parametrize("level", [0, 0.0, -0.0, -35, -0.01])
+@pytest.mark.parametrize("direction,mode", [("above", "terminal"), ("below", "terminal"),
+                                            ("above", "touch"), ("below", "touch")])
+def test_a_price_level_that_is_not_positive_is_refused(level, direction, mode):
+    """Every close is at or above 0, and none is at or below it."""
+    body = BODY + " 0, 0.0, -35 and -0.01 are also printed."
+    resolver = _px(level=level, direction=direction, mode=mode)
+    why = prediction_problem(canonical_statement(resolver), resolver, as_of=AS_OF,
+                             file_date=FILED, document_text=body, symbol="ZZZZ")
+    assert _code(why) == "resolver_value_out_of_bounds", why
+
+
+@pytest.mark.parametrize("threshold,ok", [
+    (0.0001, False), (0.5, False), (0.99, False), (0.999999, False),
+    (1, True), (1.0, True), (5, True), (7.5, True), (50, True), (99, True), (99.99, True),
+    (100, False), (100.0, False), (150, False), (1e9, False),
+])
+def test_a_drawdown_threshold_is_at_least_1_and_under_100(threshold, ok):
+    why = _why(_dd(threshold))
+    assert (why is None) is ok, why
+    if not ok:
+        assert _code(why) == "resolver_value_out_of_bounds", why
+
+
+@pytest.mark.parametrize("op,margin,ok", [
+    ("gt", 10_000, True), ("gt", 10_000.01, False), ("gt", 1e9, False), ("gte", 10_001, False),
+    ("lt", -10_000, True), ("lt", -10_001, False), ("lte", -1e9, False),
+    ("within", 10_000, True), ("within", 10_001, False), ("within", 1e9, False),
+    ("outside", 10_000, True), ("outside", 1e9, False),
+    ("within", 1, True), ("within", 0.99, False), ("within", 1e-9, False),
+    ("outside", 1, True), ("outside", 0.5, False),
+    ("gt", 0, True), ("gt", 0.5, True), ("lte", -1e-9, True),       # one-sided: no floor
+])
+def test_a_margin_is_at_most_10000_bps_and_a_band_at_least_1(op, margin, ok):
+    why = _why(_rr(op, margin))
+    assert (why is None) is ok, why
+    if not ok:
+        assert _code(why) == "resolver_value_out_of_bounds", why
 
 
 def test_the_calls_own_symbol_is_held_to_the_same_rule():
