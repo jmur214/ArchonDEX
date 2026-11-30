@@ -90,6 +90,17 @@ def _parse_reply(text: str) -> Any:
     return json.loads(_strip_json_fence(s))
 
 
+OVERRIDE_CODE = "reply_overrides_service_field"
+
+
+def service_owned_fields(doc: EventDocument, as_of: str) -> Dict[str, Any]:
+    """The five fields of an event call that say what was read and when. The service sets
+    them from the document it handed the model and the date it was called on; a reply may
+    repeat them, never change them."""
+    return {"as_of": as_of, "source": doc.source, "document_ref": doc.document_ref,
+            "symbol": doc.symbol, "file_date": doc.file_date}
+
+
 def _to_ledger_record(call: dict, doc: EventDocument) -> dict:
     """Project a validated event call into A's eval_harness.run() note-shape (zero harness change):
     a `note_id`/`note_date`, `model_id`, `prompt_version`, and a `predictions` array of resolver
@@ -169,12 +180,22 @@ def run_event_call(doc: EventDocument, *, as_of: str, prompt_path: str,
         return EventCallResult(None, "invalid:not_an_object", document_ref=doc.document_ref,
                                raw_path=raw_path)
 
-    # the service (not the model) fills provenance + the PIT document identity
-    payload.setdefault("as_of", as_of)
-    payload.setdefault("source", doc.source)
-    payload.setdefault("document_ref", doc.document_ref)
-    payload.setdefault("symbol", doc.symbol)
-    payload.setdefault("file_date", doc.file_date)
+    # The service (not the model) owns provenance and the PIT document identity: which
+    # document was read, whose it is, when it was filed and when the call was made.
+    # T-419: these five were `payload.setdefault(...)`, so a reply that carried its own
+    # value KEPT it. Its own as_of / file_date moved the dates the expiry and window rules
+    # are checked against (a window that closed ten days before the call was accepted and
+    # logged under the reply's date); its own symbol put the row under another company;
+    # its own document_ref went into the idempotency set in place of the real one, so the
+    # real document was called, paid for and recorded again on every run. They are now
+    # ASSIGNED, and a reply that states a different value for any of them is refused by
+    # name — a reply that contradicts what it was shown is not one to repair silently.
+    owned = service_owned_fields(doc, as_of)
+    clash = sorted(k for k, v in owned.items() if k in payload and payload[k] != v)
+    if clash:
+        return EventCallResult(None, f"invalid:{OVERRIDE_CODE}: {', '.join(clash)}",
+                               document_ref=doc.document_ref, raw_path=raw_path)
+    payload.update(owned)
     payload["input_document_sha256"] = doc_sha
     payload["provenance"] = {
         "model_id_requested": model_id_requested,
