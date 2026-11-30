@@ -176,6 +176,40 @@ def test_the_census_calls_an_unreadable_summary_a_MISS(tmp_path, text):
     assert _eval_clock(root)["status"] == MISS
 
 
+# T-419 round 3 (N-8): the clock advances on `status == "ok"` and `as_of == the run date`,
+# and on nothing else. Round 2 passed anything that was not marked failed.
+@pytest.mark.parametrize("summary,names", [
+    ({"as_of": "2026-03-10", "status": "FAILED"}, "has status 'FAILED', not 'ok'"),
+    ({"as_of": "2026-03-10", "status": "error"}, "has status 'error', not 'ok'"),
+    ({"as_of": "2026-03-10", "status": "OK"}, "has status 'OK', not 'ok'"),
+    ({"as_of": "2026-03-10", "status": True}, "has status True, not 'ok'"),
+    ({"as_of": "2026-03-10", "n_records": 1, "n_resolvable": 1},      # no status: not ours
+     "has status None, not 'ok'"),
+    ({"as_of": "2026-03-10", "status": "ok", "degraded": True}, "FAILED on 2026-03-10"),
+    ({"as_of": "2026-03-10T09:45:00", "status": "ok"},
+     "is as of 2026-03-10T09:45:00, not 2026-03-10"),
+    ({"as_of": "2026-03-11", "status": "ok"}, "is as of 2026-03-11, not 2026-03-10"),
+    ({"as_of": "2026-03-09", "status": "ok"}, "is as of 2026-03-09, not 2026-03-10"),
+    ({"status": "ok"}, "is as of None, not 2026-03-10"),
+    ({"as_of": "", "status": "ok"}, "is as of '', not 2026-03-10"),
+    ({"as_of": 20260310, "status": "ok"}, "is as of 20260310, not 2026-03-10"),
+    ({"as_of": ["2026-03-10"], "status": "ok"}, "is as of ['2026-03-10'], not 2026-03-10"),
+    ({}, "has status None, not 'ok' and is as of None, not 2026-03-10"),
+])
+def test_the_census_advances_only_on_status_ok_and_todays_date(tmp_path, summary, names):
+    d = _eval_clock(_census_root(tmp_path, summary))
+    assert d["status"] == MISS, d
+    assert names in d["detail"], d["detail"]
+
+
+def test_the_census_reads_what_the_harness_really_writes(tmp_path):
+    """Writer and reader held together: a real `run` leaves a summary the clock advances
+    on — for that day, and for no other."""
+    _run(tmp_path, "2026-03-10")                      # writes the log and the summary
+    assert _eval_clock(tmp_path, "2026-03-10")["status"] == ADVANCED
+    assert _eval_clock(tmp_path, "2026-03-11")["status"] == MISS
+
+
 def test_a_run_that_raises_is_a_named_MISS_in_the_same_days_census(tmp_path, monkeypatch):
     """End to end: the harness raises, and the census — which runs at the tail of the same
     daily run — reports the eval clock missed, by name, with the error."""

@@ -152,22 +152,34 @@ def _eval_summary_verdict(root: Path, as_of: str) -> Optional[ClockResult]:
     frozen at 2026-09-03 went unseen because nothing read its date: the step raised on a
     missing dependency after appending its rows, and the clock below never fires on a real
     log (it reads `resolve_by` / `brier` / `scored_at`; the harness writes `resolve_date` /
-    `resolved_at` / `resolvable`). A failed or stale summary is a MISS, never a pass."""
+    `resolved_at` / `resolvable`). A failed or stale summary is a MISS, never a pass.
+
+    The clock ADVANCES on exactly one thing: ``status == "ok"`` and ``as_of`` equal to the
+    run date, as the harness writes them. Round 2 passed anything that was not marked
+    failed — "FAILED" in capitals, "error", a file with no status at all (any writer but
+    today's harness), a date with a time on it. Whatever else is found is a MISS that says
+    what was found."""
     p = root / EVAL_SUMMARY_REL
     if not p.exists():
         return None
     summ = _read_json(p)
     if summ is None:
         return ClockResult("eval_scored_when_due", MISS, "eval summary unparseable")
-    from intelligence.analyst.eval_harness import summary_failure
+    from intelligence.analyst.eval_harness import SUMMARY_OK, summary_failure
     failed = summary_failure(summ)
     if failed:
         return ClockResult("eval_scored_when_due", MISS, failed)
-    written = str(summ.get("as_of") or "")[:10]
+    status, written = summ.get("status"), summ.get("as_of")
+    found = []
+    if status != SUMMARY_OK:
+        found.append(f"has status {status!r}, not {SUMMARY_OK!r}")
     if written != as_of:
+        shown = written if isinstance(written, str) and written else repr(written)
+        found.append(f"is as of {shown}, not {as_of}")
+    if found:
         return ClockResult("eval_scored_when_due", MISS,
-                           f"eval summary is as of {written or 'no date'}, not {as_of} — the "
-                           f"eval step did not complete today")
+                           f"eval summary {' and '.join(found)} — the eval step did not "
+                           f"complete today")
     return ClockResult("eval_scored_when_due", ADVANCED,
                        f"eval summary written for {as_of}: {summ.get('n_resolvable')} of "
                        f"{summ.get('n_records')} logged predictions resolved")
