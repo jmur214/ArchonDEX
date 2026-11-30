@@ -194,11 +194,54 @@ def event_fn_for_root(root: Optional[Path | str]) -> EventFn:
     return lambda source, event_id: _disk_event(source, event_id, alt_dir)
 
 
+# ── the relative_return comparisons ───────────────────────────────────────────
+# With d = return(symbol_a) − return(symbol_b) over the window and m = margin_bps / 10,000
+# (a SIGNED threshold; 0 when absent):
+#     gt   d >  m        gte  d >= m        lt   d <  m        lte  d <= m
+#     within   |d| <= m  (a two-sided band, m > 0 required)
+#     outside  |d| >  m  (its complement)
+# gt and lt are resolver/v1 and unchanged. The other four are T-419's (resolver/v2): the
+# event interpreter kept asking for them (lte / within / between in 15 of its first 203
+# predictions) and, where it could not, wrote a band ("within ±3 %") onto a one-sided
+# resolver — 33 predictions that would have been scored on a claim nobody made. They are
+# resolved from the same two price series, so nothing new has to be fetched.
+RELATIVE_RETURN_OPS_V1 = ("gt", "lt")
+RELATIVE_RETURN_OPS = ("gt", "gte", "lt", "lte", "within", "outside")
+RELATIVE_RETURN_BAND_OPS = ("within", "outside")
+
+
+def is_real_number(x: Any) -> bool:
+    """A finite int or float — not a bool, not None, not NaN, not a numeric string."""
+    return isinstance(x, (int, float)) and not isinstance(x, bool) and x == x and abs(x) != float("inf")
+
+
+def relative_return_holds(op: str, d: float, m: float) -> bool:
+    """Does ``d`` (a return difference) satisfy ``op`` against the threshold ``m``?"""
+    if op == "gt":
+        return d > m
+    if op == "gte":
+        return d >= m
+    if op == "lt":
+        return d < m
+    if op == "lte":
+        return d <= m
+    if op == "within":
+        return abs(d) <= m
+    if op == "outside":
+        return abs(d) > m
+    raise ValueError(f"unknown relative_return op {op!r}")
+
+
 # ── validity: the ONE definition E imports for note-validation ─────────────────
-def is_resolvable_spec(r: dict) -> tuple[bool, str]:
-    """True iff `r` is a fully-specified, resolvable-in-principle resolver/v1 spec.
+def is_resolvable_spec(r: dict, *, extended: bool = False) -> tuple[bool, str]:
+    """True iff `r` is a fully-specified, resolvable-in-principle resolver spec.
     E's note_schema calls this and REJECTS predictions that fail (the design
-    pressure that keeps every claim falsifiable)."""
+    pressure that keeps every claim falsifiable).
+
+    ``extended=False`` (the default) is resolver/v1, byte for byte what the analyst notes
+    and the thesis desk have always been validated against — their gate does not move.
+    ``extended=True`` also admits the four resolver/v2 relative_return ops (see above).
+    ``resolve()`` always reads the extended vocabulary: anything valid can be scored."""
     if not isinstance(r, dict) or r.get("type") not in RESOLVER_TYPES:
         return False, f"type not in {sorted(RESOLVER_TYPES)}"
     t = r["type"]
@@ -209,9 +252,16 @@ def is_resolvable_spec(r: dict) -> tuple[bool, str]:
                   and r.get("mode", "terminal") in ("terminal", "touch"))
             return (ok, "" if ok else "price_above fields")
         if t == "relative_return":
+            ops = RELATIVE_RETURN_OPS if extended else RELATIVE_RETURN_OPS_V1
             ok = (isinstance(r.get("symbol_a"), str) and isinstance(r.get("symbol_b"), str)
-                  and _is_date(r.get("end_date")) and r.get("op") in ("gt", "lt")
+                  and _is_date(r.get("end_date")) and r.get("op") in ops
                   and (r.get("start_date") is None or _is_date(r.get("start_date"))))
+            if ok and r["op"] not in RELATIVE_RETURN_OPS_V1:
+                # The v2 ops are new, so they are strict from the start: the margin is a
+                # real number, and a band must state a positive half-width.
+                m = r.get("margin_bps", 0)
+                ok = is_real_number(m) and (r["op"] not in RELATIVE_RETURN_BAND_OPS
+                                            or ("margin_bps" in r and m > 0))
             return (ok, "" if ok else "relative_return fields")
         if t == "dd_exceeds":
             ok = (isinstance(r.get("symbol"), str) and isinstance(r.get("threshold_pct"), (int, float))
@@ -261,7 +311,7 @@ def resolve(resolver: dict, note_date: str, as_of: str,
     """Resolve one prediction as-of `as_of`. Returns None if NOT YET EXPIRED (wait);
     a Resolution otherwise (resolvable True with outcome, or False with a reason —
     NEVER a fabricated outcome)."""
-    ok, why = is_resolvable_spec(resolver)
+    ok, why = is_resolvable_spec(resolver, extended=True)
     t = resolver.get("type")
     exp = resolver.get("by_date") or resolver.get("end_date") or ""
     if not ok:
@@ -303,7 +353,7 @@ def resolve(resolver: dict, note_date: str, as_of: str,
                 return Resolution(False, None, exp, "price", "insufficient_window_data")
             ra, rb = px[0] / px[1] - 1, px[2] / px[3] - 1
             m = resolver.get("margin_bps", 0) / 1e4
-            out = int((ra - rb) > m) if resolver["op"] == "gt" else int((ra - rb) < m)
+            out = int(relative_return_holds(resolver["op"], ra - rb, m))
             return Resolution(True, out, exp, "price", f"ra-rb={ra - rb:.4f}")
         # dd_exceeds
         s = price_fn(resolver["symbol"])
@@ -325,6 +375,50 @@ def resolve(resolver: dict, note_date: str, as_of: str,
         want = pred.get("settles") or pred.get("action")
         return Resolution(True, int(str(settled) == str(want)), exp, resolver["source"], f"settled={settled}")
     return Resolution(False, None, exp, "validator", "unhandled_type")
+
+
+def _bps(m: Any) -> str:
+    """A signed threshold in basis points: '+50', '-150', '0'."""
+    v = int(m) if float(m) == int(m) else float(m)
+    return "0" if v == 0 else f"{v:+g}"
+
+
+def render_claim(resolver: dict, note_date: Optional[str] = None) -> str:
+    """What a resolver SCORES, in words — derived from the resolver alone, in the terms
+    ``resolve()`` computes it. T-419: a model's ``statement`` is its own prose and nothing
+    checks it against the resolver in full; this text is stored beside it so a reader sees
+    the claim that is actually scored. Raises ValueError on a spec ``resolve()`` would not
+    score: there is no claim to render, and a made-up one would read like a real one."""
+    ok, why = is_resolvable_spec(resolver, extended=True)
+    if not ok:
+        raise ValueError(f"no claim to render: invalid resolver ({why})")
+    t = resolver["type"]
+    called = note_date or "the call date"
+    if t == "price_above":
+        side = "at or above" if resolver["direction"] == "above" else "at or below"
+        level, sym, by = f"{resolver['level']:g}", resolver["symbol"], resolver["by_date"]
+        if resolver.get("mode", "terminal") == "touch":
+            return (f"{sym} closes {side} {level} on at least one session after {called} "
+                    f"and on or before {by}")
+        return f"{sym} closes {side} {level} on {by} (the last close on or before that date)"
+    if t == "relative_return":
+        a, b, op = resolver["symbol_a"], resolver["symbol_b"], resolver["op"]
+        m = resolver.get("margin_bps", 0)
+        how = {"gt": f"greater than {_bps(m)} bps", "gte": f"at least {_bps(m)} bps",
+               "lt": f"less than {_bps(m)} bps", "lte": f"at most {_bps(m)} bps",
+               "within": f"within ±{abs(m):g} bps (inclusive)",
+               "outside": f"outside ±{abs(m):g} bps"}[op]
+        return (f"{a} return minus {b} return, from the close on or before "
+                f"{resolver.get('start_date') or called} to the close on or before "
+                f"{resolver['end_date']}, is {how}")
+    if t == "dd_exceeds":
+        return (f"{resolver['symbol']} closes {resolver['threshold_pct']:g}% or more below "
+                f"its highest close since {resolver['start_date']}, on at least one session "
+                f"on or before {resolver['end_date']}")
+    pred = resolver["predicate"]
+    want = pred.get("settles") or pred.get("action")
+    return (f"{resolver['source']} event {resolver['event_id']} settles as {want!r} "
+            f"(judged by {resolver['by_date']})")
 
 
 # ── G1 baselines (amended gate: beat market-implied + persistence per category) ──
