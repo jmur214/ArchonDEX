@@ -148,6 +148,51 @@ def test_a_ledger_record_under_any_other_schema_keeps_resolver_v1(tmp_path, sche
     assert got[("gt", 0)][:2] == [True, 1]
 
 
+# ── the mark: only `True`, and only from the record's own event_call block (round 4) ───
+V2_OPS = (("gte", 100), ("lte", -100), ("within", 300), ("outside", 300))
+
+
+@pytest.mark.parametrize("mark", [1, "yes", "true", "event_call/v2", [True], {"v": 2}, 1.0])
+def test_a_truthy_mark_that_is_not_true_extends_nothing(tmp_path, mark):
+    """Only the loader sets the mark, and it sets a bool. A note handed to `run` with any
+    other truthy value there is not the event ledger's."""
+    eh.run("2026-11-20", notes=[{"note_id": "eventcall:x#2.02", "note_date": "2026-11-02",
+                                 "event_call": {"schema_version": "event_call/v2"},
+                                 eh._LEDGER_V2: mark, "predictions": _predictions()}],
+           price_fn=_prices().get, event_fn=lambda s, e: None, root=tmp_path)
+    got = {(op, m): v for (_s, _n, op, m), v in _rows(tmp_path).items()}
+    assert [got[k] for k in V2_OPS] == [INVALID_AT_BASE] * 4
+    assert got[("gt", 0)][:2] == [True, 1]                      # resolver/v1 still resolves
+
+
+@pytest.mark.parametrize("block_version,top_level", [
+    ("event_call/v1", {"schema_version": "event_call/v2"}),     # the version, in the wrong place
+    (None, {"schema_version": "event_call/v2"}),                # ... and none in the right one
+    ("event_call/v1", {"_event_ledger_v2": True}),              # the mark, written into the row
+    (None, {"schema_version": "event_call/v2", "_event_ledger_v2": True}),
+])
+def test_the_mark_is_read_from_the_event_call_block_and_nowhere_else(tmp_path, block_version,
+                                                                     top_level):
+    """A ledger row whose own `event_call` block does not say v2, with v2 claimed at the
+    row's top level or the mark itself written into the row: still resolver/v1."""
+    ledger = tmp_path / eh.EVENT_LEDGER_REL
+    ledger.parent.mkdir(parents=True)
+    ledger.write_text(json.dumps({**_ledger_record(block_version), **top_level}) + "\n")
+    loaded = eh._load_event_ledger(ledger)
+    assert [r[eh._LEDGER_V2] for r in loaded] == [False]
+    eh.run("2026-11-20", price_fn=_prices().get, event_fn=lambda s, e: None, root=tmp_path)
+    got = {(op, m): v for (_s, _n, op, m), v in _rows(tmp_path).items()}
+    assert [got[k] for k in V2_OPS] == [INVALID_AT_BASE] * 4
+
+
+def test_the_loader_marks_a_v2_record_true_and_any_other_false(tmp_path):
+    ledger = tmp_path / eh.EVENT_LEDGER_REL
+    ledger.parent.mkdir(parents=True)
+    ledger.write_text("\n".join(json.dumps(_ledger_record(v)) for v in
+                                ("event_call/v2", "event_call/v1", None)) + "\n")
+    assert [r[eh._LEDGER_V2] for r in eh._load_event_ledger(ledger)] == [True, False, False]
+
+
 # ── resolve() itself, and the thesis desk ──────────────────────────────────────────────
 @pytest.mark.parametrize("op,m", [("gte", 100), ("lte", -100), ("within", 300), ("outside", 300)])
 def test_resolve_refuses_a_v2_op_unless_it_is_told_the_record_is_the_event_desks(op, m):

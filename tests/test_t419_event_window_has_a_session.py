@@ -77,6 +77,10 @@ def test_a_friday_to_saturday_return_is_zero_for_certain():
     (_rr("gt", 0, "2027-03-25", "2027-03-28"), "2027-03-25", "2027-03-25", "into Good Friday 2027"),
     (_dd("2026-11-27", "2026-11-29"), "2026-11-27", "2026-11-27", "a drawdown over a weekend"),
     (_dd("2026-11-25", "2026-11-26"), "2026-11-25", "2026-11-24", "a drawdown into a holiday"),
+    # the window is (start, end], not (call, end]: called Wednesday, the window itself
+    # runs Friday -> Saturday. Friday is after the call and is NOT inside the window.
+    (_dd("2026-11-27", "2026-11-28"), "2026-11-25", "2026-11-24", "a drawdown opening after the call"),
+    (_rr("gte", 0, "2026-11-27", "2026-11-28"), "2026-11-25", "2026-11-24", "a return opening after the call"),
     (_px("2026-11-26"), "2026-11-25", "2026-11-24", "a level by Thanksgiving, called Wednesday"),
     (_px("2026-11-26", "touch"), "2026-11-25", "2026-11-24", "a touch by Thanksgiving"),
     (_px("2026-11-29"), "2026-11-27", "2026-11-27", "a level by Sunday, called Friday"),
