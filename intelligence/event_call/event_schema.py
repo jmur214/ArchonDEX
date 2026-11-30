@@ -56,6 +56,7 @@ from typing import List, Literal, Optional
 from pydantic import (BaseModel, ConfigDict, Field, ValidationInfo, field_validator,
                       model_validator)
 
+from core.nyse_calendar import has_session
 from intelligence.analyst.eval_harness import (RELATIVE_RETURN_BAND_OPS, is_real_number,
                                                is_resolvable_spec, plain_number)
 from intelligence.analyst.note_schema import Provenance, Usage, _describe_validation_error
@@ -224,6 +225,15 @@ def _resolver_problem(resolver: object, as_of: Optional[str], file_date: Optiona
     called = _iso_date(as_of) if as_of else None
     if called is not None and expiry is not None and expiry <= called:
         return f"expiry_not_after_as_of: {expiry} <= {called}"
+    # A window that holds no trading session is decided by closes that already exist: a
+    # relative return from Friday to Saturday is 0 for certain (`gte 0` scores TRUE, `gt 0`
+    # FALSE), and a level "by" a day with no session after the call is the last close
+    # before it. The window is (start, end] for a return or a drawdown and (as_of, by_date]
+    # for a level. Sessions are core.nyse_calendar's: weekdays less the scheduled holidays.
+    opens = called if t == "price_above" else start
+    if opens is not None and expiry is not None and not has_session(opens, expiry):
+        return (f"window_has_no_session: no NYSE session after {opens} and on or before "
+                f"{expiry}")
     return None
 
 
@@ -293,6 +303,9 @@ def prediction_problem(statement: str, resolver: object, *, as_of: Optional[str]
       window_start_not_before_end
       window_starts_before_file_date     (when ``file_date`` is given)
       expiry_not_after_as_of      already over when the call was made (when ``as_of`` is)
+      window_has_no_session       no trading session inside the window, so the outcome is
+                                  already decided: (start, end] for a return or a drawdown,
+                                  (as_of, by_date] for a price level (when ``as_of`` is)
       price_level_not_in_document a price_above level the document does not state (when
                                   ``document_text`` is given): the model is shown no
                                   prices, so any other level is a guess from memory
