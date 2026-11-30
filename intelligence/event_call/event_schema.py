@@ -129,6 +129,10 @@ MIN_BAND_MARGIN_BPS = 1
 # window of a few sessions) and under 100 % (a close cannot be 100 % below a positive one).
 MIN_DD_THRESHOLD_PCT, MAX_DD_THRESHOLD_PCT_EXCLUSIVE = 1, 100
 # A PRICE LEVEL is greater than 0: every close is at or above 0, and none at or below it.
+# A claim ENDS (end_date / by_date) within 365 days of the call. An event call is about the
+# weeks after a filing; a claim that ends in 2099 is accepted, logged and never scored, and
+# one dated 9999 is past what the harness's timestamps can hold.
+MAX_HORIZON_DAYS = 365
 
 _ISO_DATE = re.compile(r"\b\d{4}-\d{2}-\d{2}\b")
 # LABELS ONLY (see `_why_not_canonical`): two recognisable ways a refused statement differs
@@ -283,6 +287,9 @@ def _resolver_problem(resolver: object, as_of: Optional[str], file_date: Optiona
     called = _iso_date(as_of) if as_of else None
     if called is not None and expiry is not None and expiry <= called:
         return f"expiry_not_after_as_of: {expiry} <= {called}"
+    if called is not None and expiry is not None and (expiry - called).days > MAX_HORIZON_DAYS:
+        return (f"expiry_too_far: {expiry} is {(expiry - called).days} days after the call "
+                f"({called}); a claim ends within {MAX_HORIZON_DAYS} days of it")
     # A window that holds no trading session is decided by closes that already exist: a
     # relative return from Friday to Saturday is 0 for certain (`gte 0` scores TRUE, `gt 0`
     # FALSE), and a level "by" a day with no session after the call is the last close
@@ -369,6 +376,7 @@ def prediction_problem(statement: str, resolver: object, *, as_of: Optional[str]
       window_start_not_before_end
       window_starts_before_file_date     (when ``file_date`` is given)
       expiry_not_after_as_of      already over when the call was made (when ``as_of`` is)
+      expiry_too_far              ends more than ``MAX_HORIZON_DAYS`` after the call
       window_outside_calendar     a window dated before 1998 (the calendar's first year)
       window_has_no_session       no trading session inside the window, so the outcome is
                                   already decided: (start, end] for a return or a drawdown,

@@ -157,6 +157,37 @@ def test_a_margin_is_at_most_10000_bps_and_a_band_at_least_1(op, margin, ok):
         assert _code(why) == "resolver_value_out_of_bounds", why
 
 
+# ── N-4: a claim ends within a year of the call ────────────────────────────────────────
+def test_the_horizon_cap_is_365_days():
+    assert es.MAX_HORIZON_DAYS == 365
+
+
+@pytest.mark.parametrize("end,ok", [
+    ("2026-12-01", True), ("2027-06-30", True),
+    ("2027-11-24", True),                    # exactly 365 days after the call (2026-11-24)
+    ("2027-11-25", False),                   # 366
+    ("2028-01-03", False), ("2099-12-31", False), ("2262-04-11", False), ("2262-04-12", False),
+    ("9999-12-31", False),
+])
+def test_an_end_date_more_than_365_days_after_the_call_is_refused(end, ok):
+    for resolver in (_rr(end=end), _rr("within", 200, end=end), _dd(end=end), _px(by=end),
+                     _px(by=end, mode="touch")):
+        why = _why(resolver)
+        assert (why is None) is ok, (end, why)
+        if not ok:
+            assert _code(why) == "expiry_too_far", why
+
+
+def test_the_cap_is_counted_from_the_call_and_needs_one():
+    """Called 2026-11-24, a claim to 2027-11-25 is 366 days out; called a day later it is
+    365. Without a call date there is nothing to count from: the whole call's validation
+    (which always has one) is where a far-future date is refused."""
+    resolver = _rr(end="2027-11-25")
+    assert _code(_why(resolver, as_of="2026-11-24")) == "expiry_too_far"
+    assert _why({**resolver, "start_date": "2026-11-25"}, as_of="2026-11-25", filed="2026-11-20") is None
+    assert _why(_rr(end="2099-12-31"), as_of=None) is None
+
+
 def test_the_calls_own_symbol_is_held_to_the_same_rule():
     """`EventCall.symbol` (the document's issuer, from the feed) uses the same pattern."""
     payload = {"event_type": "earnings_result", "materiality": 0.6, "direction": "bearish",
