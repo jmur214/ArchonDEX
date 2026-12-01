@@ -563,3 +563,149 @@ shapes were `within` ×10, `gt` ×2, `lt` ×2, `gte` ×1: no `price_above` and n
 live reply. All ten replies were fenced, as before. Two are vendored as
 `tests/fixtures/t419/event_replies_v2_revised_2026_11_30.json`; the first text's
 two stay beside them.
+
+---
+
+## `event_interpreter/v3` — the filing's press release is read (evidence 2026-12-01, bumped 2026-12-01, T-422)
+
+**Version + file:** `event_interpreter/v3` — `config/prompts/event_interpreter/v3.txt`,
+SHA-256 `7b254ea4b5193dcabbf660ca60bafbe982d8345186450b1e2e230e37651d0290`. `v2.txt` is
+frozen and unmodified (`b6be18892cb4bd631f1c88c3f37e04cc21b97062e1f6cdb31e7eda965fd3ec2a`, the
+text the forward ledger uses from 2026-12-02); a test pins both. New with it: the INPUT
+VERSION `8k_main+ex99/v1` (v1 and v2 are `8k_main/v1`), set by
+`event_service.INPUT_VERSION_BY_PROMPT` from the prompt version, never by a separate switch.
+Approved by the owner 2026-12-01.
+
+**Scope of change** (by `diff v2.txt v3.txt`). Line 1 (the version) and ONE inserted
+paragraph of 13 lines after the opening paragraph: an 8-K document is the whole filing — the
+main document (`document_text`) and its EX-99 exhibits (`exhibits`, each with `type`,
+`description`, `status`, `truncated`, `text`) — and `exhibits_status` is `read`, `none`,
+`partial` or `failed`, with "never conclude from its absence that the filing has none" after
+`partial` / `failed`. Everything else is byte-identical: the role lines, the SECURITY
+paragraph, the output object, the taxonomy, the resolver contract, the eleven sentences, the
+closing rules (`tests/test_t422_event_exhibits.py` compares the lines). The OUTPUT contract is
+unchanged: replies are validated against `event_call/v2` and the harness scores the same ops.
+What changes is the input: the bundle gains `exhibits_status` and `exhibits`; the price-level
+rule and `input_document_sha256` cover the main text and the exhibit text (joined by blank
+lines, no label — a label "EX-99.1" would put a number into the text the level is looked for
+in).
+
+**Trigger — what the reader read until now.** By code: `run_forward._attach_body` →
+`eightk_body.fetch_8k_text` → the filing's PRIMARY document only (the 8-K cover form), first
+60,000 characters; every allowlisted item of a filing is handed that same text. By one filing:
+ADI `0000006281-26-000087` (items 2.02, 9.01, filed 2026-11-24): 4,086 characters of cover
+boilerplate and "the full text of the press release ... is furnished herewith as Exhibit 99.1"
+— not one number. The release, `adiq426exhibit991.htm` (462,476 bytes), was never fetched. On
+the smoke below, the v2 reply on MAA said it in its own words: "the 8-K itself contains no
+substantive financial, operational, or strategic information — only a notice that a
+presentation exhibit will be available". The read-only replay (EDGAR daily form index
+2026-10-20 .. 11-30, S&P 500 members, 943 8-Ks; the laptop restart at 14:33 CST killed it after
+905 filings, 26 of 28 index days, the last two being the low-volume 11-27 and 11-30): 99.8 % of
+the 429 filings carrying item 2.02 attach an EX-99 (median exhibit text 38,306 characters, p90
+79,610), and 51 % of the 445 allowlisted filings without 2.02 (median 7,198). Over all filings
+with an EX-99: p50 29,986, p90 72,663, p95 101,341, max 235,934 characters; 509 attach one
+EX-99, 128 two, 19 three or more.
+
+**The fetch.** The filing's document list from `{accession}-index-headers.html` (~5 KB), then
+each EX-99.* document in filing order, through `eightk_body._get` — the body fetch's own
+User-Agent, SEC-only transport and 0.13 s rate sleep (≤ 7.7 req/s, serial) — and the body's own
+`_html_to_text`. Replay: 0 index fetch failures, 0 parse failures, 1.92 SEC GETs and 1.37 s per
+filing (p95 2.83 s). The replay found one trap, fixed before any use: two filings (DOC, UDR)
+attach a PDF beside every HTML EX-99 under the same type; they now count as unofficial copies
+(listed, not read, no failure) — re-read live, both are `read`.
+
+**The cap: `EXHIBIT_MAX_CHARS` = 30,000 characters per filing, shared in filing order;
+`EXHIBIT_MAX_DOCS` = 4.** Measured on the replay (888 allowlisted filings, 1,191 item
+documents; tokens at the smoke's measured 3.43 characters a token on exhibit text, and at a
+conservative 3.0; Haiku 4.5 input $1 per million tokens):
+
+| cap (chars) | + chars per document | + $ per document | filings cut (of 661 with an EX-99) | + $/month at 802 docs (12-month mean) |
+|---:|---:|---:|---:|---:|
+| 10,000 | 6,522 | 0.0022 – 0.0024 | 519 | 1.73 – 1.94 |
+| 20,000 | 11,721 | 0.0037 – 0.0042 | 426 | 2.94 – 3.33 |
+| **30,000** | **15,939** | **0.0049 – 0.0056** | **331** | **3.93 – 4.46** |
+| 40,000 | 18,979 | 0.0058 – 0.0066 | 218 | 4.64 – 5.27 |
+| 60,000 | 22,301 | 0.0068 – 0.0077 | 92 | 5.41 – 6.16 |
+
+Where the 30,000 cut falls, on 20 long earnings releases (2.02, exhibit text over 30,000): the
+headline revenue / earnings wording appears in the first 3,500 characters in 19 of the 19
+where it was found; outlook / guidance wording appears before 30,000 in 20 of 20; the
+financial statements begin at a median 20,522 characters (p25 18,956, p75 28,822). The cap
+keeps the narrative, the reported numbers, the outlook and the head of the statements and
+cuts the back half of the tables; going to 60,000 buys mostly tables for about $1.50 a month
+more. Every exhibit records its full length, the length read and `truncated`.
+
+**Cost and the governor.** Volume: 802 allowlisted 8-K item documents a month on the 12-month
+research-panel mean (Jun 2025 – May 2026), 1,125 in the peak month (Feb 2026), 1,260 at the
+pulse's own ceiling (60 a run × 21 runs); the replay window ran 45.8 a day. A v2 call costs
+about $0.005 – 0.006 (smoke; live event calls 2026-11-25 .. 12-01: $0.005 – 0.010). The event
+desk at v3: about $9 a month at the mean volume, $12 – 13 in a peak month, $14 – 15 at the
+ceiling; with the analyst, agentic arm, watchdog and scan (about $2.2 – 2.6 a month, Sep – Nov)
+the total stays at $11 – 17 a month. The governor still caps it: the event desk runs on the
+shared ledger with a $20 line ($30 less the $10 reserve) and each call is checked BEFORE it is
+made at a projected $0.10, which exceeds the worst-case v3 call (60,000 main + 30,000 exhibit
+characters at 3 characters a token + the prompt + 1,500 output tokens ≈ $0.040). So the event
+desk's calls are the first refused (`skipped:budget_breach`; the batch stops and the rest
+defer), the analyst steps continue to $30, and no step can pass $30. A test holds the refusal
+under v3. Time: +1.4 s per new filing before its first call (cached for its other items), about
++45 s of the 240 s run budget on a mean replay day.
+
+**Pre-stated outcome measure** (written 2026-12-01, before any forward v3 record):
+
+1. **Primary — the exhibits are read.** Over the first 100 forward v3 8-K documents,
+   `exhibits_status` is `read` or `none` for at least 95; `failed` + `partial` at most 5 (the
+   replay: 0 of 905 after the PDF-twin fix). Above that, read `exhibit_failed_reasons` in the
+   EVENT-FEED line before changing anything.
+2. **The record still gets through.** At least 70 % of replies accepted over the first 100
+   forward v3 calls (v2's measure 2, unchanged). The smoke: 3 of 3.
+3. **Cost.** The event desk's spend in any calendar month at most $15; no
+   `skipped:budget_breach` on the event desk in the first full v3 month. Above it, lower the
+   cap — which is a new input version and a new prompt version, never an edit under v3.
+4. **Guardrail.** A `price_above` level is accepted only where the main document or an
+   exhibit states it; hand-read the first 10 such predictions against the exhibit text.
+5. **Honest null.** Reading the release is information, not skill. Whether v3 calls are better
+   than v2 calls is NOT tested by this bump: the v2 segment runs from 2026-12-02 to the first
+   T-422 run, a few days, too short for any comparison. Each segment is scored by
+   `prompt_version` against the forward bar pre-registered in
+   `docs/Audit/event_interpreter_design_t304_2026_07_10.md`, which this bump does not touch.
+
+**Revert ID.** `paper_trader/intel_pulse.py`: `config/prompts/event_interpreter/v3.txt` →
+`v2.txt` and `event_interpreter/v3` → `event_interpreter/v2`. Because the input follows the
+prompt, that one edit also stops the exhibit fetch, and the bundle is again the pre-T-422 one
+key for key (a test locks it). No data change.
+
+**Cohort note.** Two segments of one ledger. v2 rows (from 2026-12-02 until the first run on
+the T-422 image) read the main document only; v3 rows read main + EX-99. Every row written by
+T-422 code carries `input_version` and `event_call.inputs` (refs, `chars`, `chars_read`,
+`truncated`, `exhibits_status`, `exhibits_reason`, `exhibit_fetch_failed`,
+`unofficial_copies_skipped`); a row with no `input_version` is a v2 row written before T-422.
+The eval summary's `by_prompt_version` already separates the segments; a finer cut (rows whose
+exhibits could not be read) joins the prediction log to the ledger on `note_id`. A v3 call on
+an 8-K without its exhibits attached, or exhibits under v2, is refused before any spend, so
+neither segment can hold the other's input. The analyst arms' code and prompts are
+byte-identical, but the agentic arm's `query_events` returns event calls that are
+exhibit-informed from the first v3 row: the `rates_and_events_fed` treatment caveat in
+`config/information_cohorts.json` ("the press release is a separate exhibit it does not
+read") goes stale then. Whether that is a new analyst cohort is the analyst owner's call; it
+is not edited here.
+
+**The smoke is not a forward record.** Five paid calls on 2026-12-01 (the brief's maximum),
+`claude-haiku-4-5-20251001`, through the real `run_forward`, the real SEC body and exhibit
+fetch and the real model adapter, into a scratch directory outside the repository (lost in the
+14:33 restart; the figures below were read before it). Three 8-Ks filed 2026-11-30 under v3,
+then two of them under v2, so the exhibits' token cost is measured on the same documents.
+$0.0468 by the governor's own rows. No prompt caching occurred (both prompts are under the
+model's cacheable minimum).
+
+| document | prompt | exhibits read | input tokens | output | $ | result |
+|---|---|---|---:|---:|---:|---|
+| MAA `…26-482059#7.01` | v3 | EX-99.1, 63,811 → 30,000 chars (truncated) | 12,672 | 295 | 0.0141 | accepted |
+| PRU `…26-480753#7.01` | v3 | EX-99.1 – 99.4, 27,522 chars | 10,002 | 622 | 0.0131 | accepted |
+| DUK `…26-132820#8.01` | v3 | EX-99.1, 4,436 chars | 5,361 | 604 | 0.0084 | accepted |
+| MAA | v2 | — (`not_read`) | 3,514 | 297 | 0.0050 | accepted |
+| DUK | v2 | — (`not_read`) | 3,841 | 462 | 0.0062 | accepted |
+
+MAA under v2 was "routine, no substantive information"; under v3 the model read the
+conference deck (still routine, 0.22). PRU under v3 read the exhibits on the Japanese
+regulator's orders and called it `legal_regulatory`, bearish, 0.65. DUK's cover form already
+summarised its rate case, and both versions read it the same way.
