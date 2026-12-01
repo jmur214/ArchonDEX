@@ -565,6 +565,27 @@ def test_under_v2_the_runner_never_looks_for_exhibits(tmp_path):
     assert all("exhibits" not in b for b in model.bundles)
 
 
+def test_the_governor_still_refuses_a_v3_call_at_the_cap_and_stops_the_batch(tmp_path):
+    """The exhibits make a call dearer, never ungoverned: with the month spent to the event
+    desk's line, the first v3 call is refused before the model is asked and the rest of the
+    batch is deferred — the same path as before T-422."""
+    import datetime as dt
+    gov = CostGovernor(GovernorConfig(monthly_budget_usd=20.0), str(tmp_path / "spend.jsonl"))
+    gov.record_spend(f"{AS_OF}T09:00:00", 19.95)
+    model = _Model()
+    out = pulse_step(AS_OF, model_call=model, governor=gov,
+                     prompt_path=str(PROMPTS / "v3.txt"), model_id_requested="m",
+                     prompt_version="event_interpreter/v3", projected_cost_usd=0.10,
+                     raw_dir=str(tmp_path / "raw"), ledger_path=tmp_path / "ledger.jsonl",
+                     panel_path=_panel(tmp_path), today=dt.date(2026, 11, 24),
+                     body_fetch=lambda cik, acc, **kw: _doc().text,
+                     exhibit_fetch=lambda cik, acc, **kw: _ex("Revenue rose 18%."))
+    assert model.bundles == [] and out["n_ok"] == 0
+    assert out["n_skipped"] == 1 and out["n_deferred"] == 1
+    assert list(out["skipped_reasons"]) == ["budget_breach"]
+    assert gov.month_to_date_usd(AS_OF[:7]) == pytest.approx(19.95)     # nothing more spent
+
+
 def test_the_run_result_carries_the_input_version_even_with_no_documents(tmp_path):
     import datetime as dt
     r = run_forward(AS_OF, model_call=_Model(), governor=_gov(tmp_path),
