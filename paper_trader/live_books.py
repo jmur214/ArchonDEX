@@ -3,15 +3,17 @@
 
 Performance testing scales through BOOKS, not accounts. This is the NAV-tracking shape of
 the shadow machinery (as in the BTC/DBMF shadows), parameterized so a new stream is a
-`BookSpec`, not a module. Four instances ship here:
+`BookSpec`, not a module. Four instances shipped here at T-328 (MOMENTUM_SAT was added at
+T-350; book 2 was retired at T-425):
 
   1. SPY_NULL        — plain buy-hold SPY. The explicit DOLLAR-DENOMINATED null every other
                        stream reads against; its twin is itself, so "vs just buying SPY" is
                        a first-class row in the digest rather than an implied comparison.
-  2. DAMPED_OFFENSE  — the T-298 asymmetric-damping config whose backtest edge STRADDLED at
-                       depth. A live forward record is the ONLY evidence that can revive or
-                       bury it. Twin = SPY.
-  3. QUALITY_SAT     — 80/20 SPY/quality: the gentle, non-decayed, CI-straddling tilt from
+  2. (RETIRED)       — DAMPED_OFFENSE, the T-298 damped-offense book, retired 2026-12-01
+                       (T-425). It never recorded a clean day: its stance feed could not be
+                       reached from the account-1 run, so all 88 rows parked. The spec and
+                       the reason are in Archive/paper_trader_damped_offense_t425/.
+  3. QUALITY_SAT    — 80/20 SPY/quality: the gentle, non-decayed, CI-straddling tilt from
                        T-320. Twin = SPY.
   4. SLEEVE_TIER50K  — the validated sleeve at $50K notional. Twin = the SAME sleeve at
                        $10K, scaled — THE DIVERGENCE IS THE TIER LESSON (whole-share
@@ -190,15 +192,6 @@ def _sleeve_weights(closes: Dict[str, float], equity: float) -> Dict[str, float]
     return out
 
 
-def _offense_weights(closes: Dict[str, float], equity: float) -> Dict[str, float]:
-    """T-298 damped offense: SSO at the damped ensemble fraction, remainder in cash.
-    Same fail-closed contract as the sleeve."""
-    e = closes.get("_offense_expo_SSO")
-    if e is None:
-        return {}
-    return {"SSO": float(e)}
-
-
 SPY_NULL = BookSpec(
     name="spy_null", state_path="data/state/book_spy_null.json", symbols=("SPY",),
     weights_fn=_static({"SPY": 1.0}), twin_weights_fn=_static({"SPY": 1.0}),
@@ -208,18 +201,23 @@ SPY_NULL = BookSpec(
     can_evidence="the realized dollar path of plain buy-hold SPY over the accrual window.",
     cannot_evidence="anything about any other stream — it is the yardstick, not a contender.")
 
-DAMPED_OFFENSE = BookSpec(
-    name="damped_offense_t298", state_path="data/state/book_damped_offense.json",
-    symbols=("SSO", "SPY"), weights_fn=_offense_weights, twin_weights_fn=_static({"SPY": 1.0}),
-    gate="T-298 carried forward: Δwealth vs SPY must be POSITIVE at block-bootstrap CI over "
-         "the accrual AND realized MaxDD must stay within the backtest's −30.6% bound. "
-         "Neither is evaluable until the record is long enough to bootstrap — days-accrued "
-         "is displayed so a short record is never mistaken for a verdict.",
-    can_evidence="that the damped config RUNS live at the measured slippage, its realized "
-                 "exposure path (~1.1× mean), turnover, and drawdown behavior.",
-    cannot_evidence="a revival of the straddling backtest edge on a short horizon. T-298's "
-                    "Δwealth CI straddled at depth; only a long forward record can move that, "
-                    "and this book cannot shorten the wait.")
+# DAMPED_OFFENSE (`damped_offense_t298`) — RETIRED 2026-12-01 (T-425), on the owner's
+# approval, after 88 sessions that recorded nothing.
+#
+# The book needed a live stance (`_offense_expo_SSO`). The daily driver evaluates the
+# books only inside its `trend_sleeve` branch, and set that stance behind an
+# `args.strategy == "offense_sso"` check in the same block, which can never be true
+# there. So the feed was unreachable from the book's first session (T-328, 2026-07-28),
+# not only after account 2 moved to `deploy_candidate` (T-350). Every row in its state
+# file `book_damped_offense.json` reads "strategy stance unavailable → parked"; no share
+# was ever held. Meanwhile the clock census counted each parked row as the clock
+# advancing, and fleet_health failed every night on the parked streak.
+#
+# The research thread it served is closed (T-298 straddled; the gated-offense family was
+# refuted at T-312), so feeding it would be new live-path wiring for a dead question.
+# Retired, not fed. The spec, its weight function and the driver's unreachable feed are
+# kept verbatim in Archive/paper_trader_damped_offense_t425/README.md. The state object
+# in S3 is left alone (out of DURABLE_PATHS, so it stays frozen as the record).
 
 QUALITY_SAT = BookSpec(
     name="quality_satellite", state_path="data/state/book_quality_satellite.json",
@@ -272,7 +270,7 @@ MOMENTUM_SAT = BookSpec(
                     "the short leg (−37.6%, never recovered) that a long-only holder never "
                     "touches, so this book is silent about that risk by construction.")
 
-ALL_BOOKS: tuple = (SPY_NULL, DAMPED_OFFENSE, QUALITY_SAT, SLEEVE_TIER50K, MOMENTUM_SAT)
+ALL_BOOKS: tuple = (SPY_NULL, QUALITY_SAT, SLEEVE_TIER50K, MOMENTUM_SAT)   # T-425: no DAMPED_OFFENSE
 
 
 @dataclass

@@ -1446,6 +1446,9 @@ def main(argv=None, *, now=None, client=None, cloud=None, root=None,
             # Performance testing scales through BOOKS, not accounts. The sleeve + offense
             # books need a live STANCE, supplied from this run's own plan signals — absent
             # it they park (never a fabricated exposure). Report-only, zero order effect. -- #
+            # T-425 (2026-12-01): the damped-offense book is retired; ALL_BOOKS is now SPY
+            # null / quality satellite / sleeve-at-$50K / momentum satellite (T-350), and
+            # only the sleeve-tier book takes a stance. ---------------------------------- #
             try:
                 from paper_trader.live_books import (ALL_BOOKS, CASH_RATE_TICKER,
                                                      LiveBook)
@@ -1464,9 +1467,10 @@ def main(argv=None, *, now=None, client=None, cloud=None, root=None,
                 # the live stances this run already computed (never re-derived)
                 for _t, _e in (getattr(plan, "signals", {}) or {}).items():
                     _bpx[f"_sleeve_expo_{_t}"] = float(_e)
-                if args.strategy == "offense_sso":
-                    for _t, _e in (getattr(plan, "signals", {}) or {}).items():
-                        _bpx[f"_offense_expo_{_t}"] = float(_e)
+                # T-425: the `_offense_expo_*` stance feed is archived with the retired
+                # damped-offense book. It sat here behind `args.strategy == "offense_sso"`,
+                # inside the trend_sleeve branch, so it never ran
+                # (Archive/paper_trader_damped_offense_t425/).
                 # 2026-11-10: the books hold SHARES and are marked at split-ADJUSTED
                 # closes, so they need the split feed too (MTUM's 4-for-1 printed
                 # momentum_satellite at −76%, degraded: False). 30 days back, so a

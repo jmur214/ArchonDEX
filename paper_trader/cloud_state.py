@@ -111,7 +111,12 @@ DURABLE_PATHS: List[str] = [
     # ephemeral disk would reset every book to its notional daily and no record could
     # ever accrue.
     "data/state/book_spy_null.json",
-    "data/state/book_damped_offense.json",
+    # T-425: the damped-offense book is RETIRED and deliberately NOT here any more — 88
+    # durable sessions (2026-07-29 .. 2026-12-01), every one parked "strategy stance
+    # unavailable", because its stance feed could never be reached from the account-1
+    # run. Dropping it from the sync FREEZES `book_damped_offense.json` in S3 as the
+    # historical record ([NN-ARCHIVE]: archived by being left alone, as T-355 did for
+    # the analyst desk) and stops the census counting a phantom.
     "data/state/book_quality_satellite.json",
     "data/state/book_sleeve_tier50k.json",
     # T-288 fleet Accounts 2/3 forward trackers (per-strategy; each account runs

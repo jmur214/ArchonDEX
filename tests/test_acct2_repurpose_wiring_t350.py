@@ -51,6 +51,10 @@ def test_account_2_keeps_its_key_secret_and_alarm_names():
 
 def test_the_offense_science_is_annotated_as_preserved_not_deleted():
     assert "damped_offense_t298" in PROV
+    # T-425: the "keeps accruing" note was never true and the book is retired. The note
+    # stays as written; the correction must travel with it, in both files.
+    assert "CORRECTION (T-425" in PROV and "RETIRED" in PROV
+    assert "CORRECTION (T-425" in TRANS
 
 
 def test_account_2_was_armed_DELIBERATELY_and_the_protocol_is_recorded():

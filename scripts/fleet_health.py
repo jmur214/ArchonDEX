@@ -30,8 +30,11 @@ ACCOUNTS: Dict[str, str] = {
 }
 #: live_book/v1 state files (all written under account-1's prefix). Locked equal to
 #: `paper_trader.live_books`' registered state paths by the test file.
+#: T-425 (2026-12-01): `book_damped_offense.json` is no longer read. The book is retired
+#: and its S3 object is frozen as the record; reading it would report its frozen parked
+#: streak as a fault every night.
 BOOKS: Tuple[str, ...] = (
-    "book_spy_null.json", "book_damped_offense.json", "book_quality_satellite.json",
+    "book_spy_null.json", "book_quality_satellite.json",
     "book_sleeve_tier50k.json", "book_momentum_satellite.json",
 )
 BOOK_PREFIX = "paper_state"

@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from paper_trader.live_books import (  # noqa: E402
-    ALL_BOOKS, DAMPED_OFFENSE, QUALITY_SAT, SLEEVE_TIER50K, SPY_NULL, LiveBook)
+    ALL_BOOKS, QUALITY_SAT, SLEEVE_TIER50K, SPY_NULL, LiveBook)
 
 
 def _sleeve_px(spy=100.0, agg=100.0, gld=100.0, expo=1.0):
@@ -60,8 +60,10 @@ def test_fail_closed_parking_on_missing_price(tmp_path):
 
 
 def test_fail_closed_when_strategy_stance_unavailable(tmp_path):
-    b = LiveBook(DAMPED_OFFENSE, root=str(tmp_path))
-    b.record("2026-07-28", {"SSO": 100.0, "SPY": 600.0})   # no _offense_expo_SSO
+    # T-425: ran on DAMPED_OFFENSE until that book was retired; the sleeve-tier book is
+    # the remaining stance-driven book, so the same park is asserted on it.
+    b = LiveBook(SLEEVE_TIER50K, root=str(tmp_path))
+    b.record("2026-07-28", {"SPY": 600.0, "AGG": 98.0, "GLD": 420.0})  # no _sleeve_expo_*
     d = b._state()["days"][-1]
     assert d["degraded"] is True and "stance unavailable" in d["reason"]
 
