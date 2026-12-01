@@ -161,8 +161,10 @@ def test_the_v2_prompt_prints_the_sentences_the_validator_accepts():
             assert f'"{field}"' in prompt, field
 
 
-def test_the_pulse_hands_the_event_step_the_v2_prompt(tmp_path, monkeypatch):
-    """Through the real pulse entry point: the event interpreter is called with v2."""
+def test_the_pulse_hands_the_event_step_the_current_prompt(tmp_path, monkeypatch):
+    """Through the real pulse entry point: the event interpreter is called with the current
+    prompt — v2 from T-419, v3 from T-422 (same contract; the filing's EX-99 exhibits are read
+    with the main document). The v2 text stays pinned below as the revert target."""
     import intelligence.event_call.run_forward as rf
     import paper_trader.intel_pulse as ip
     seen: dict = {}
@@ -177,7 +179,7 @@ def test_the_pulse_hands_the_event_step_the_v2_prompt(tmp_path, monkeypatch):
                        root=str(tmp_path), now_iso="2026-11-25T13:00:00",
                        load_panel=lambda *a, **k: pd.DataFrame(
                            columns=["created_at", "symbols", "headline", "content"]))
-    assert seen["prompt_version"] == "event_interpreter/v2"
+    assert seen["prompt_version"] == "event_interpreter/v3"
     assert (CHECKOUT / seen["prompt_path"]).read_text().splitlines()[0] == seen["prompt_version"]
 
 

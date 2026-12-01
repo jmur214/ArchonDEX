@@ -368,10 +368,17 @@ def run_intel_pulse(as_of, *, portfolios: Dict[str, Dict[str, float]],
         # resolver vocabulary and the one sentence per resolver; event_schema refuses the
         # rest). The ledger was empty at the bump, so no record crosses it. Stamped in
         # docs/Core/prompt_evolution_log.md; v1.txt stays on disk as the revert target.
+        # T-422: event_interpreter/v3 — the same contract, and the filing's EX-99 press-
+        # release exhibits are read with the main document (input version 8k_main+ex99/v1,
+        # which follows from the prompt version: run_forward reads the exhibits because v3
+        # is named here, and only then). v2 rows (from 2026-12-02 to this deploy) read the
+        # main document only; every row carries prompt_version and input_version, so the two
+        # segments score apart. Stamped in docs/Core/prompt_evolution_log.md; v2.txt stays
+        # on disk, unmodified, as the revert target (revert = these two strings).
         ev = pulse_step(
             as_of, model_call=model_call, governor=ev_gov,
-            prompt_path="config/prompts/event_interpreter/v2.txt",
-            model_id_requested=model_id, prompt_version="event_interpreter/v2",
+            prompt_path="config/prompts/event_interpreter/v3.txt",
+            model_id_requested=model_id, prompt_version="event_interpreter/v3",
             projected_cost_usd=_PROJ_EVENT, raw_dir=raw_dir,
             ledger_path=base / EVENT_LEDGER_REL,
             panel_path=base / FORWARD_PANEL_REL,

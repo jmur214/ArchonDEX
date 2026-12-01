@@ -20,11 +20,13 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set
 
 from intelligence.analyst.cost_governor import CostGovernor
-from intelligence.event_call.eightk_body import fetch_8k_text
+from intelligence.event_call.eightk_body import (EX_FAILED, EX_NONE, EX_READ, ExhibitRead,
+                                                 fetch_8k_exhibits, fetch_8k_text)
 from intelligence.event_call.eightk_feed import EventDocument, new_documents, panel_status
 from intelligence.event_call.event_schema import rejection_code
 from intelligence.event_call.event_service import (EVENT_CALLS_LEDGER, ModelCall,
-                                                  load_seen, run_event_call)
+                                                  input_version_for, load_seen,
+                                                  reads_exhibits, run_event_call)
 
 DEFAULT_MAX_LAG_DAYS = 3          # as_of must be within this many days of `today` — no historical firing
 
@@ -48,6 +50,15 @@ class ForwardRunResult:
     # T-419: WHY the invalid and skipped ones were — counts by cause (``reason_counts``).
     invalid_reasons: Dict[str, int] = field(default_factory=dict)
     skipped_reasons: Dict[str, int] = field(default_factory=dict)
+    # T-422: what the run's prompt version is handed, and — when that includes the EX-99
+    # exhibits — what reading them came to, per document whose exhibits were looked for:
+    # read, the filing has none, or could not be read (failed or partial; by cause).
+    input_version: Optional[str] = None
+    reads_exhibits: bool = False
+    n_exhibits_read: int = 0
+    n_exhibits_none: int = 0
+    n_exhibits_failed: int = 0
+    exhibit_failed_reasons: Dict[str, int] = field(default_factory=dict)
 
 
 REASONS_SHOWN = 5        # causes named in a day's line; the rest are summed as "(other)"
@@ -126,6 +137,31 @@ def _attach_body(doc: EventDocument, fetch=fetch_8k_text,
     return False
 
 
+def _attach_exhibits(doc: EventDocument, fetch=fetch_8k_exhibits,
+                     cache: Optional[Dict[str, ExhibitRead]] = None) -> ExhibitRead:
+    """T-422 — read and attach the filing's EX-99 exhibits; returns what that came to.
+
+    Always attaches an outcome, a failure included: a failed read is an ``ExhibitRead`` that
+    says so (it reaches the bundle, the row and the run's counts), never a missing one that
+    would read as "no press release". ``cache`` is per run, keyed by accession — the items of
+    one filing share its exhibits, which are fetched once."""
+    meta = doc.meta or {}
+    cik, acc = meta.get("cik"), meta.get("accession")
+    if cache is not None and acc in cache:
+        ex = cache[acc]
+    else:
+        try:
+            ex = fetch(cik, acc, primary_document=meta.get("primary_document"))
+        except Exception as e:   # noqa: BLE001 — an injected fetch that raises is a failure
+            ex = ExhibitRead(EX_FAILED, f"error: {type(e).__name__}")
+        if not isinstance(ex, ExhibitRead):
+            ex = ExhibitRead(EX_FAILED, "error: the exhibit fetch returned no outcome")
+        if cache is not None and acc:
+            cache[acc] = ex
+    doc.exhibits = ex
+    return ex
+
+
 def _within_date_floor(doc: EventDocument, floor: Optional[str]) -> bool:
     """T-331 item 6 — file_date LOWER BOUND: a document older than the floor is stale
     context, not news; skip it rather than pay to interpret it. A doc with no parseable
@@ -168,7 +204,8 @@ def run_forward(as_of, *, model_call: ModelCall, governor: CostGovernor,
                 body_fetch=fetch_8k_text, panel_path: Optional[Path] = None,
                 max_documents: Optional[int] = None,
                 time_budget_s: Optional[float] = None,
-                prev_session: Optional[str] = None) -> ForwardRunResult:
+                prev_session: Optional[str] = None,
+                exhibit_fetch=fetch_8k_exhibits) -> ForwardRunResult:
     """Fire one event call per NEW document dated on/around `as_of`. Forward-only (hard PIT guard).
 
     T-412 — ``panel_path`` names the 8-K panel this run reads (the daily pulse passes the
@@ -186,7 +223,11 @@ def run_forward(as_of, *, model_call: ModelCall, governor: CostGovernor,
     before a long weekend first appear in this run. Three calendar days alone dropped a
     Friday's filings on the Tuesday after a Monday holiday, and a Thursday's on the Monday
     after Good Friday or Christmas. It widens only which documents are read; the
-    forward-only guard on ``as_of`` below is unchanged."""
+    forward-only guard on ``as_of`` below is unchanged.
+    T-422 — when ``prompt_version``'s input version reads the EX-99 exhibits
+    (``event_service.reads_exhibits``), each 8-K document with a body also gets its filing's
+    exhibits (``exhibit_fetch``, once per accession); the outcome is counted, and a document
+    whose exhibits could not be read is still called — on what was read, flagged on its row."""
     import time as _time
     t0 = _time.monotonic()
     as_of_s = _dt.date.fromisoformat(str(as_of)[:10]).isoformat()
@@ -205,10 +246,14 @@ def run_forward(as_of, *, model_call: ModelCall, governor: CostGovernor,
     seen: Set[str] = load_seen(ledger_path)
     docs = new_documents(as_of_s, universe=universe, since=since or date_floor, seen=seen,
                          panel_path=Path(panel_path) if panel_path is not None else None)
-    res = ForwardRunResult(as_of_s, n_documents=len(docs), feed=feed)
+    res = ForwardRunResult(as_of_s, n_documents=len(docs), feed=feed,
+                           input_version=input_version_for(prompt_version),
+                           reads_exhibits=reads_exhibits(prompt_version))
     if feed is not None and not feed["ok"]:
         res.degraded, res.reason = True, feed["reason"]
     bodies: Dict[str, Optional[str]] = {}
+    exhibits: Dict[str, ExhibitRead] = {}
+    exhibit_causes: List[str] = []
     for i, doc in enumerate(docs):
         if ((max_documents is not None and res.n_called >= max_documents)
                 or (time_budget_s is not None and _time.monotonic() - t0 > time_budget_s)):
@@ -224,6 +269,15 @@ def run_forward(as_of, *, model_call: ModelCall, governor: CostGovernor,
                 res.n_no_body += 1
                 res.statuses.append(f"no_body:{doc.document_ref}")
                 continue                         # no interpretable/NON-TRIVIAL body → no call
+            if res.reads_exhibits and doc.source == "8k":
+                ex = _attach_exhibits(doc, fetch=exhibit_fetch, cache=exhibits)
+                if ex.status == EX_READ:
+                    res.n_exhibits_read += 1
+                elif ex.status == EX_NONE:
+                    res.n_exhibits_none += 1
+                else:                            # failed / partial / anything unrecognised
+                    res.n_exhibits_failed += 1
+                    exhibit_causes.append(f"{ex.status}:{ex.reason_code()}")
             r = run_event_call(doc, as_of=as_of_s, prompt_path=prompt_path,
                                model_call=model_call, governor=governor,
                                model_id_requested=model_id_requested,
@@ -249,7 +303,23 @@ def run_forward(as_of, *, model_call: ModelCall, governor: CostGovernor,
             break                                # rest were not looked at, and say so
     res.invalid_reasons = reason_counts(res.statuses, "invalid")
     res.skipped_reasons = reason_counts(res.statuses, "skipped")
+    res.exhibit_failed_reasons = _exhibit_reason_counts(exhibit_causes)
     return res
+
+
+def _exhibit_reason_counts(causes: List[str]) -> Dict[str, int]:
+    """"failed:index_fetch_failed" ×2 → {"index_fetch_failed (failed)": 2}, ranked and
+    capped like ``reason_counts``."""
+    counts: Dict[str, int] = {}
+    for c in causes:
+        status, _, code = c.partition(":")
+        key = f"{code or 'unknown'} ({status})"
+        counts[key] = counts.get(key, 0) + 1
+    ranked = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
+    out = dict(ranked[:REASONS_SHOWN])
+    if len(ranked) > REASONS_SHOWN:
+        out["(other)"] = sum(n for _, n in ranked[REASONS_SHOWN:])
+    return out
 
 
 def pulse_step(as_of, *, model_call: Optional[ModelCall], governor: CostGovernor,
@@ -279,7 +349,13 @@ def pulse_step(as_of, *, model_call: Optional[ModelCall], governor: CostGovernor
                "n_documents": r.n_documents, "n_ok": r.n_ok, "n_skipped": r.n_skipped,
                "n_invalid": r.n_invalid, "n_no_body": r.n_no_body,
                # T-419: a count of refusals explains nothing; these say why
-               "invalid_reasons": r.invalid_reasons, "skipped_reasons": r.skipped_reasons}
+               "invalid_reasons": r.invalid_reasons, "skipped_reasons": r.skipped_reasons,
+               "input_version": r.input_version}
+        if r.reads_exhibits:
+            # T-422: what reading the press-release exhibits came to, by document
+            out.update(n_exhibits_read=r.n_exhibits_read, n_exhibits_none=r.n_exhibits_none,
+                       n_exhibits_failed=r.n_exhibits_failed,
+                       exhibit_failed_reasons=r.exhibit_failed_reasons)
         if r.feed is not None:
             out.update(feed=r.feed, n_called=r.n_called, n_deferred=r.n_deferred)
         return out

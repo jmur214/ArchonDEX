@@ -21,9 +21,12 @@ from __future__ import annotations
 import datetime as _dt
 import pathlib
 from dataclasses import dataclass, field
-from typing import Callable, Dict, List, Optional, Set
+from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Set
 
 import pandas as pd
+
+if TYPE_CHECKING:                       # annotation only; eightk_body imports nothing from here
+    from intelligence.event_call.eightk_body import ExhibitRead
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 # The batch-built RESEARCH panel (T-137): in no image and no sync, frozen at 2026-06-10.
@@ -119,6 +122,9 @@ class EventDocument:
     event_class_hint: Optional[str] = None     # 8-K item label, or special-sit event_class
     text: str = ""               # interpretable body available on disk NOW
     meta: Dict = field(default_factory=dict)
+    # T-422: the filing's EX-99 press-release exhibits (eightk_body.ExhibitRead), attached
+    # by the runner only under a prompt whose input version reads them. None = not read.
+    exhibits: Optional["ExhibitRead"] = None
 
 
 def _iso(x) -> str:
