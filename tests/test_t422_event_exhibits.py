@@ -213,6 +213,24 @@ def test_an_exhibit_that_is_not_text_or_has_an_unsafe_name_is_unread_not_absent(
     assert len(fake.urls) == 1                                  # neither was requested
 
 
+def test_a_pdf_twin_of_a_text_exhibit_is_an_unofficial_copy_not_a_failure(monkeypatch):
+    """Seen in the replay (2026-10-20 .. 11-30): two filings attached a PDF beside every HTML
+    EX-99, under the same type. The HTML is the exhibit; the PDF is listed, not read, and
+    neither makes the read partial nor uses up the document limit."""
+    page = _page(_block("8-K", 1, MAIN),
+                 *[_block(f"EX-99.{i}", i + 1, f"ex{i}.htm") for i in range(1, 5)],
+                 *[_block(f"EX-99.{i}", None, f"ex{i}.pdf") for i in range(1, 5)])
+    fake = _Sec({IDX: page, **{f"ex{i}.htm": _html(f"exhibit {i}") for i in range(1, 5)}})
+    monkeypatch.setattr(eb, "_get", fake)
+    got = eb.fetch_8k_exhibits(CIK, ACC, primary_document=MAIN, max_docs=4)
+    assert got.status == eb.EX_READ and not got.fetch_failed and not got.truncated
+    assert [d.ref for d in got.documents] == ["ex1.htm", "ex2.htm", "ex3.htm", "ex4.htm"]
+    assert got.copies == ["ex1.pdf", "ex2.pdf", "ex3.pdf", "ex4.pdf"]
+    assert not any(u.endswith(".pdf") for u in fake.urls)
+    rec = es.inputs_record(_doc(exhibits=got))
+    assert rec["unofficial_copies_skipped"] == got.copies and rec["exhibits_status"] == "read"
+
+
 def test_the_fetch_never_raises(monkeypatch):
     def boom(url, **kw):
         raise RuntimeError("transport bug")
@@ -306,6 +324,16 @@ def test_v2_is_frozen_and_v3_differs_only_by_its_version_line_and_the_exhibit_pa
     assert l3[start].startswith("AN 8-K DOCUMENT IS THE WHOLE FILING")
     end = l3.index("", start)
     assert l3[1:start] == l2[1:start] and l3[end + 1:] == l2[start:]    # all else byte-equal
+
+
+def test_the_prompt_log_stamps_v3_with_its_hash_and_every_required_field():
+    log = (CHECKOUT / "docs" / "Core" / "prompt_evolution_log.md").read_text()
+    v3 = log[log.index("## `event_interpreter/v3`"):]
+    for name in ("Scope of change", "Trigger", "Pre-stated outcome measure", "Revert ID",
+                 "Cohort note"):
+        assert name in v3, f"stamp missing required field: {name}"
+    assert hashlib.sha256((PROMPTS / "v3.txt").read_bytes()).hexdigest() in v3
+    assert V2_TEXT_SHA in v3 and es.INPUT_MAIN_AND_EX99 in v3
 
 
 def test_the_v3_prompt_names_every_status_the_module_emits():

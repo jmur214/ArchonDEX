@@ -105,7 +105,8 @@ def inputs_record(doc: EventDocument) -> Dict[str, Any]:
     return {"documents": [main] + [e.record() for e in ex.documents],
             "exhibits_status": ex.status, "exhibits_reason": ex.reason,
             "exhibit_fetch_failed": ex.fetch_failed,
-            "truncated": bool(at_cap or ex.truncated), "chars_read": len(text) + ex.chars_read}
+            "truncated": bool(at_cap or ex.truncated), "chars_read": len(text) + ex.chars_read,
+            "unofficial_copies_skipped": list(ex.copies)}
 
 
 @dataclass

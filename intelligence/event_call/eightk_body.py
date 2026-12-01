@@ -198,6 +198,9 @@ class ExhibitRead:
     status: str                                   # EX_READ | EX_NONE | EX_PARTIAL | EX_FAILED
     reason: str = ""                              # why, for PARTIAL / FAILED
     documents: List[ExhibitDoc] = field(default_factory=list)
+    # Unofficial copies (a PDF filed beside the HTML exhibit of the SAME type): not read,
+    # not a failure — the text twin is the exhibit. Listed so the row says they were seen.
+    copies: List[str] = field(default_factory=list)
 
     @property
     def fetch_failed(self) -> bool:
@@ -261,6 +264,14 @@ def _fetch_8k_exhibits(cik, accession: str, *, primary_document: Optional[str],
                 key=lambda d: (d["sequence"] is None, d["sequence"] or 0))
     if not ex:
         return ExhibitRead(EX_NONE)
+    # An unofficial copy — a non-text file (a PDF) of an exhibit TYPE that a text document of
+    # the filing also carries — is the same exhibit twice. In the replay of 2026-10-20 .. 11-30
+    # two filings attached PDF twins of every EX-99; read as "not text" they made a complete
+    # read look partial. A non-text EX-99 with NO text twin is still an unread exhibit.
+    text_types = {d["type"] for d in ex if d["filename"].lower().endswith(_TEXT_SUFFIXES)}
+    copies = [d["filename"] for d in ex
+              if not d["filename"].lower().endswith(_TEXT_SUFFIXES) and d["type"] in text_types]
+    ex = [d for d in ex if d["filename"] not in copies]
     base = f"https://www.sec.gov/Archives/edgar/data/{int(cik)}/{str(accession).replace('-', '')}/"
     left = max(int(max_chars), 0)
     out: List[ExhibitDoc] = []
@@ -290,8 +301,8 @@ def _fetch_8k_exhibits(cik, accession: str, *, primary_document: Optional[str],
         out.append(e)
     unread = [e for e in out if e.status in _DOC_UNREAD_FAILURES]
     if not unread:
-        return ExhibitRead(EX_READ, "", out)
+        return ExhibitRead(EX_READ, "", out, copies)
     reason = "; ".join(sorted({f"exhibit_{e.status}: " + ", ".join(
         x.ref for x in unread if x.status == e.status) for e in unread}))
     got_any = any(e.status in (DOC_READ, DOC_EMPTY) for e in out)
-    return ExhibitRead(EX_PARTIAL if got_any else EX_FAILED, reason, out)
+    return ExhibitRead(EX_PARTIAL if got_any else EX_FAILED, reason, out, copies)

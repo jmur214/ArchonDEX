@@ -1491,7 +1491,15 @@ with the share of today's judged predictions that resolved, and the reasons and 
 that did not (if the eval step raises, the line is `EVAL warn: <error>` and
 `data/intel/analyst_eval_summary.json` is rewritten with `status: failed` and no metrics — the
 census clock `eval_scored_when_due` then reads MISS; it advances only on a summary with
-`status: ok` and today's `as_of`, and says what it found otherwise). On EVERY account, at the tail:
+`status: ok` and today's `as_of`, and says what it found otherwise).
+Since T-422 (event_interpreter/v3) the `EVENT-FEED` line also carries
+`exhibits=read:<n>/none:<n>/failed:<n>` — per document called, whether the filing's EX-99
+press-release exhibits were read, the filing has none, or they could not be read (failed or
+partial) — and, when any failed, `exhibit_failed_reasons={cause (status): count}`; a failed
+read is a register problem by name, and its ledger row carries `exhibit_fetch_failed: true`.
+Each row of `data/intel/event_calls.jsonl` carries `input_version` and
+`event_call.inputs` (the documents read, their character counts, `truncated`).
+`python -m pytest tests/test_t422_event_exhibits.py -q` holds it. On EVERY account, at the tail:
 `12. SOURCES` — the
 source register (`paper_trader/source_register.py`), also written to the heartbeat as
 `source_register`. Read it as: each declared source, each reader, a verdict (fresh / absent /
