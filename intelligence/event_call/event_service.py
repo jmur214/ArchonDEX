@@ -2,11 +2,14 @@
 
 Clones the ordered seam of `analyst_service.run_daily_note`, scoped to a single document:
     governor.check → build per-document bundle → ONE model_call (no tools/loop) → archive raw →
-    governor.record_spend → json.loads + validate_event_call → append to the forward ledger.
+    governor.record_spend → strict parse (bare JSON, or one fenced object) + validate_event_call →
+    append to the forward ledger.
 
 The ledger record is written in the shape A's `eval_harness.run()` consumes (a `note`-like dict
 with `note_id`, `note_date`, `model_id`, `prompt_version`, and a `predictions:[...]` array whose
-each element carries a resolver/v1 `resolver`), so A scores event calls with ZERO harness changes.
+each element carries a `resolver`), so A's harness scores event calls as it scores notes. Since
+event_call/v2 (T-419) a resolver may use the four resolver/v2 relative_return ops, which the harness
+resolves from the same price series, and each ledger prediction carries the rendered `claim`.
 
 FORWARD-ONLY, machine-scoreable, `[NN-AI-GATE]`. Live model calls await the shared adapter; this
 runs today against the injected `ModelCall` seam (tests pass a closure).
@@ -19,7 +22,9 @@ import pathlib
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Set
 
+from intelligence.analyst.analyst_service import _strip_json_fence
 from intelligence.analyst.cost_governor import CostGovernor
+from intelligence.analyst.eval_harness import render_claim
 from intelligence.event_call.eightk_feed import EventDocument
 from intelligence.event_call.event_schema import sha256_text, validate_event_call
 
@@ -67,16 +72,50 @@ def _prompt_text(prompt_path: str) -> "tuple[str, str]":
     return t, _sha(t)
 
 
+def _parse_reply(text: str) -> Any:
+    """The JSON value of one model reply: bare, or inside exactly ONE complete markdown fence.
+
+    T-419: the prompt says "no markdown fences", and every one of the first 109 live replies
+    (2026-11-25 .. 11-30, claude-haiku-4-5) arrived as ```json … ``` anyway, so a bare
+    ``json.loads`` kept none of them. A fence is formatting, not content: the object inside
+    still passes ``validate_event_call`` in full or the call is discarded.
+
+    The fence is removed by the analyst path's own helper (one definition), and nothing else
+    is tolerated — this is NOT ``_loads_lenient``. Prose before or after the fence, a second
+    fenced block, or a fence that is opened and never closed all raise here (→ ``not_json``);
+    a fence around anything but an object is caught by the caller (→ ``not_an_object``)."""
+    s = (text or "").strip()
+    if s.startswith("```") and not (len(s) >= 6 and s.endswith("```")):
+        raise ValueError("a fence is opened and never closed")
+    return json.loads(_strip_json_fence(s))
+
+
+OVERRIDE_CODE = "reply_overrides_service_field"
+
+
+def service_owned_fields(doc: EventDocument, as_of: str) -> Dict[str, Any]:
+    """The five fields of an event call that say what was read and when. The service sets
+    them from the document it handed the model and the date it was called on; a reply may
+    repeat them, never change them."""
+    return {"as_of": as_of, "source": doc.source, "document_ref": doc.document_ref,
+            "symbol": doc.symbol, "file_date": doc.file_date}
+
+
 def _to_ledger_record(call: dict, doc: EventDocument) -> dict:
     """Project a validated event call into A's eval_harness.run() note-shape (zero harness change):
-    a `note_id`/`note_date`, `model_id`, `prompt_version`, and a `predictions` array of resolver/v1
-    predictions. The event-specific fields ride alongside for the per-event-type Brier breakdown."""
+    a `note_id`/`note_date`, `model_id`, `prompt_version`, and a `predictions` array of resolver
+    predictions. The event-specific fields ride alongside for the per-event-type Brier breakdown.
+
+    T-419: each prediction also carries ``claim`` — what its resolver scores, in words, rendered
+    by the harness from the resolver alone. ``statement`` is the model's own sentence; ``claim``
+    is what is scored. The model cannot supply it (the schema forbids the key)."""
     return {
         "note_id": f"eventcall:{doc.document_ref}",
         "note_date": call["as_of"],
         "model_id": call["provenance"]["model_id_served"],
         "prompt_version": call["provenance"]["prompt_version"],
-        "predictions": call["predictions"],           # already resolver/v1-valid (schema-gated)
+        "predictions": [{**p, "claim": render_claim(p["resolver"], call["as_of"])}
+                        for p in call["predictions"]],     # each resolver schema-gated
         # event-call context (for per-type scoring; ignored by the generic harness):
         "event_call": {
             "schema_version": call["schema_version"], "source": call["source"],
@@ -134,19 +173,29 @@ def run_event_call(doc: EventDocument, *, as_of: str, prompt_path: str,
 
     # 4. parse + independent local re-validation → bad ⇒ NO call
     try:
-        payload = json.loads(resp.get("text", ""))
+        payload = _parse_reply(resp.get("text", ""))
     except Exception:
         return EventCallResult(None, "invalid:not_json", document_ref=doc.document_ref, raw_path=raw_path)
     if not isinstance(payload, dict):      # valid JSON, wrong shape — one bad reply, not a crash
         return EventCallResult(None, "invalid:not_an_object", document_ref=doc.document_ref,
                                raw_path=raw_path)
 
-    # the service (not the model) fills provenance + the PIT document identity
-    payload.setdefault("as_of", as_of)
-    payload.setdefault("source", doc.source)
-    payload.setdefault("document_ref", doc.document_ref)
-    payload.setdefault("symbol", doc.symbol)
-    payload.setdefault("file_date", doc.file_date)
+    # The service (not the model) owns provenance and the PIT document identity: which
+    # document was read, whose it is, when it was filed and when the call was made.
+    # T-419: these five were `payload.setdefault(...)`, so a reply that carried its own
+    # value KEPT it. Its own as_of / file_date moved the dates the expiry and window rules
+    # are checked against (a window that closed ten days before the call was accepted and
+    # logged under the reply's date); its own symbol put the row under another company;
+    # its own document_ref went into the idempotency set in place of the real one, so the
+    # real document was called, paid for and recorded again on every run. They are now
+    # ASSIGNED, and a reply that states a different value for any of them is refused by
+    # name — a reply that contradicts what it was shown is not one to repair silently.
+    owned = service_owned_fields(doc, as_of)
+    clash = sorted(k for k, v in owned.items() if k in payload and payload[k] != v)
+    if clash:
+        return EventCallResult(None, f"invalid:{OVERRIDE_CODE}: {', '.join(clash)}",
+                               document_ref=doc.document_ref, raw_path=raw_path)
+    payload.update(owned)
     payload["input_document_sha256"] = doc_sha
     payload["provenance"] = {
         "model_id_requested": model_id_requested,
@@ -159,7 +208,7 @@ def run_event_call(doc: EventDocument, *, as_of: str, prompt_path: str,
         "output_tokens": int(usage.get("output_tokens", 0) or 0),
         "cost_usd": float(usage.get("cost_usd", 0.0) or 0.0),
     }
-    call, err = validate_event_call(payload)
+    call, err = validate_event_call(payload, document_text=bundle["document_text"])
     if call is None:
         return EventCallResult(None, f"invalid:{err}", document_ref=doc.document_ref, raw_path=raw_path)
 

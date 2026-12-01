@@ -359,3 +359,207 @@ stands, and the book-comparison common window remains 2026-09-11. A note that
 now completes where it previously truncated is the same arm answering the same
 question with the same inputs — the counterfactual is "no note at all", not "a
 different note".
+
+---
+
+## Evolution #5 — 2026-11-30 (T-419): the `no_action_reason` cap, 300 → 2000 characters
+
+**Not a prompt change and not an information-set change.** Both analyst arms see
+what they saw yesterday. Only a VALIDATION bound moves
+(`note_schema.NO_ACTION_REASON_MAX_CHARS`), and it is logged here for the reason
+Evolution #4 was: it decides which notes exist after it.
+
+**Why.** No prompt states a length for `no_action_reason` (they ask for "one
+line"), and a breach voided the whole note — its predictions with it. Replaying
+all 150 archived replies through the real services (the replay matches the
+cloud's note files on all 150 days at the old cap), nine notes were lost to it:
+
+| arm | dates | characters |
+|---|---|---:|
+| agentic | 09-21, 10-05, 10-09, 10-20, 11-03, 11-16, 11-27, 11-30 | 309–461 |
+| constrained | 11-10 | 333 |
+
+Nine of the agentic arm's 18 stated reasons are 300 characters or more. The text
+is stored exactly as written; past 2000 the note is still refused whole.
+
+**Pre-stated outcome measure:** over the next 20 sessions, zero notes in either
+arm rejected for `no_action_reason`. A rejection at the new bound means the
+replies have changed character, and the question is then why, not a higher bound.
+
+**Revert ID:** set `NO_ACTION_REASON_MAX_CHARS = 300` in
+`intelligence/analyst/note_schema.py` (one line; readers and writer share it).
+
+**Cohort impact: no new cohort, but a visible coverage step.** A no-view day whose
+reason runs past 300 characters now leaves a note where it used to leave none, in
+both arms alike. The nine voided notes stay missing; they are not backfilled.
+Readers re-validate with their own copy of the schema, so the readers' images
+(the shadow books, account 3's constructor) must carry the bound no later than
+the writer's.
+
+---
+
+## `event_interpreter/v2` — the resolver is the claim (evidence 2026-11-30, bumped 2026-11-30, T-419)
+
+**Version + file:** `event_interpreter/v2` — `config/prompts/event_interpreter/v2.txt`,
+SHA-256 `a01ae6c2e3f93c4877a7104eed4382fcc2bc348291bfb7ca82ac4ef45e371f09`.
+`v1.txt` stays on disk unmodified (`ecd3cbda…9b1b`). A test pins both hashes.
+
+> **[2026-11-30, added the same day] THE TEXT OF v2 WAS REVISED ONCE BEFORE ITS FIRST
+> USE.** The hash above is the FIRST text's. The file on disk is now
+> `b6be18892cb4bd631f1c88c3f37e04cc21b97062e1f6cdb31e7eda965fd3ec2a`. No forward
+> record carries the first hash: the event ledger was empty when the text changed.
+> What changed, why, and what it was tested on are in **"Revision before first
+> use"** at the end of this entry. Everything between here and that note describes
+> the first text and is left as it was written.
+
+**Scope of change** (by `diff v1.txt v2.txt`). Byte-identical to v1: the role
+lines, the SECURITY paragraph, the output-object header, the event taxonomy,
+`materiality` and `direction` (lines 2–4 and 6–22). Changed: the version line;
+the output-format sentence (still "JSON only", reworded); `rationale` gains
+"Your reasoning goes here."; and from the `predictions` block to the end —
+resolvers and the closing rules — the file is rewritten. v1 showed two resolver
+examples and one `op`; v2 states the three resolver types an event call may use,
+every field, the six `relative_return` ops with their exact comparison, and ONE
+sentence per resolver that the statement must be. It also forbids negation, a
+price level from memory, and any claim the three resolvers cannot express. It
+ships with `event_call/v2` (`event_schema.EventPrediction`), which refuses a
+statement that is not its resolver's sentence, and with four new ops in the
+eval harness (`gte`, `lte`, `within`, `outside`).
+
+**Trigger.** The first 109 live replies under v1 (2026-11-25 .. 11-30), replayed
+offline. None was ever accepted (a parsing defect, fixed in the same task), so
+this is what the ledger WOULD have held:
+
+| of the 134 predictions v1's schema accepts | count |
+|---|---:|
+| a two-sided band ("within ±3 %") on a one-sided resolver | 33 |
+| "underperforms by more than X" with the margin's sign reversed | 9 |
+| already expired on the day they were made | 8 |
+
+A stock that fell 20 % would have scored a "within ±3 %" claim TRUE. Beyond
+those, 42 predictions used a resolver type or op the harness does not have, and
+negated statements were scored as their opposite ("will not outperform by more
+than 150 bps" on a resolver that scores outperforming by more than 150 bps).
+
+**Pre-stated outcome measure** (written 2026-11-30, before any forward v2 record):
+
+1. **Primary — nothing is scored on a claim nobody made.** In a hand read of the
+   first 50 accepted predictions, the model's `statement` and the rendered
+   `claim` beside it say the same thing in all 50. One disagreement is a defect
+   in `prediction_problem`, to be fixed there — not in the prompt.
+2. **The desk still gets through.** At least 70 % of replies are accepted over
+   the first 100 forward calls. The live smoke was 10 of 10, which with ten calls
+   supports no figure tighter than that. Below 50 % the daily line's
+   `invalid_reasons` names the rule that is biting; read it before editing anything.
+3. **Guardrail — no price from memory.** `price_above` appears only where the
+   document states the level (the service refuses any other).
+4. **Honest null.** Acceptance is not skill. Whether the calls are any good is
+   the forward bar pre-registered in
+   `docs/Audit/event_interpreter_design_t304_2026_07_10.md`, which this bump does
+   not touch.
+
+**Revert ID.** Not one edit. `event_call/v2` refuses every v1-shaped reply (0 of
+the 109 archived ones pass), so restoring `v1.txt` in
+`paper_trader/intel_pulse.py` alone would leave a desk that keeps nothing. A
+revert is the whole T-419 event-contract commit.
+
+**Cohort note: there is no v1 cohort.** The event ledger was empty at the bump,
+so every forward event record is v2 from its first row. The analyst arms are
+untouched: their notes are still validated against resolver/v1, which refuses
+the four new ops, and a test locks that.
+
+**The smoke is not a forward record.** Ten paid calls on 2026-11-30 (ten documents
+filed 11-25 and 11-27, $0.06) went to a scratch directory, never the ledger. Two
+of the replies are vendored as test fixtures.
+
+**Addendum, 2026-11-30 (review round 3) — the prompt is unchanged; what accepts
+its replies is stricter.** Same file, same SHA-256, no version bump: no record
+exists yet, and the prompt already says "copy the sentence and fill in the
+values". An independent review got 37 of 106 adversarial statement/resolver
+pairs through the first cut of `event_call/v2`, which checked a statement by
+rules over its words, and scored as a different claim. The schema now requires:
+
+- the statement to EQUAL the resolver's sentence (whitespace, case and one final
+  period aside). Measure 1 above is therefore mechanical for the statement; the
+  hand read still checks the rendered `claim`;
+- the resolver's subject (`symbol` / `symbol_a`) to be the document's own
+  issuer, and `symbol_a != symbol_b`;
+- a trading session inside the window (`core/nyse_calendar.py`);
+- the five fields the service owns (`as_of`, `source`, `document_ref`, `symbol`,
+  `file_date`) to be the service's: a reply that states another value is refused.
+
+Re-run on the final code: the reviewer's 106 pairs — 15 accepted, each of them
+the resolver's own sentence, none scored as another claim; the 109 archived v1
+replies — 0 accepted; the 10 smoke replies — 10 accepted, all 19 statements
+byte-equal to the sentence and about the issuer. Known cost, to watch under
+measure 2: a statement that writes a level as `35.00` or `$35` where the
+resolver holds `35` is refused (`statement_not_canonical`); no `price_above`
+prediction has been observed yet.
+
+**Revision before first use, 2026-11-30 (review round 4) — the text of v2 was
+edited in place, once, and this is why that was allowed.** A prompt is edited by
+bumping its version, never in place: a record's `prompt_version` must name one
+text. That rule protects records. On 2026-11-30 there were none — the event
+ledger was empty, the interpreter had never had a reply accepted, and the first
+text had been sent to the model exactly ten times, in a smoke that wrote to a
+scratch directory. So the director ruled the text be corrected under the same
+version rather than leave a `v2` that was never used and start the record at
+`v3`. From the first forward record on, the rule holds without exception.
+
+- **Hashes.** First text `a01ae6c2e3f93c4877a7104eed4382fcc2bc348291bfb7ca82ac4ef45e371f09`;
+  revised text `b6be18892cb4bd631f1c88c3f37e04cc21b97062e1f6cdb31e7eda965fd3ec2a`
+  (pinned by `tests/test_t419_event_resolver_contract.py`). `v1.txt` unchanged.
+- **Why.** The first text said "start_date is file_date or later". A document is
+  called up to three days after it is filed, so a window that opens at the filing
+  date counts closes already known when the model is asked: a drawdown that has
+  happened, a relative move already made. 18 of the 19 windows of the first smoke
+  opened at the filing date. For a forward record that decides a prediction
+  before it is written.
+- **Scope of change** (by `diff`, 18 lines added and 9 removed, in seven places;
+  the role lines, the SECURITY paragraph, the taxonomy, the eleven sentences and
+  the closing rules are byte-identical):
+  1. `start_date` is `as_of` or later, never earlier — said for `relative_return`,
+     for `dd_exceeds` and in the dates paragraph; the worked example now says
+     which `as_of` it was written for;
+  2. `symbol_b` is exactly one of twelve named funds (SPY and the eleven sector
+     SPDRs) where the first text said "SPY, or a sector ETF";
+  3. the bounds the schema enforces: a margin at most 10000 bps and a band at
+     least 1 (the table's `M (> 0)` became `M (≥ 1)`), a drawdown threshold from 1
+     to under 100, a level above 0, an end date within 365 days of `as_of`;
+  4. a window must hold a trading day; `symbol` / `symbol_a` is the bundle's own
+     symbol; the five fields the service fills are to be omitted, or equal the
+     bundle's.
+- **What it ships with** (`event_schema`, same commits): `window_starts_before_as_of`,
+  `resolver_benchmark_not_allowed`, `resolver_value_out_of_bounds`,
+  `expiry_too_far`, a tighter ticker pattern, and exact arithmetic for a move that
+  lands on its threshold (`eval_harness`, event-ledger records only).
+- **The first text's ten replies against the revised rules:** recorded below with
+  the revised text's own smoke.
+- **Pre-stated outcome measures: unchanged** (1–4 above). Measure 2's floor for
+  the bounded smoke of the revised text was set before it ran: at least 7 of 10
+  replies accepted, or stop and report before changing anything else.
+
+**The smoke of the revised text, 2026-11-30 (not a forward record).** Ten paid
+calls through the real `run_forward`, the real SEC body fetch and the real model
+adapter into a scratch directory — the same ten documents as the first smoke
+(three filed 11-27, seven filed 11-25; called 11-30), `claude-haiku-4-5-20251001`,
+$0.0599 by the cost governor's own rows (41,361 input / 3,702 output tokens).
+
+| | first text | revised text |
+|---|---:|---:|
+| replies accepted when written | 10 of 10 | 10 of 10 |
+| the same replies against the final rules | 1 of 10 | 10 of 10 |
+| predictions | 19 | 15 |
+| statements byte-equal to the resolver's sentence | 19 | 15 |
+| windows opening before the call date | 18 | 0 |
+| windows opening on the call date | 1 | 15 |
+| benchmark | SPY ×18 | SPY ×14, XLU ×1 |
+
+Nine of the first text's ten replies are refused under the final rules, each for
+`window_starts_before_as_of` and for nothing else. The tenth (one prediction,
+its window on the call date) is accepted. Under the revised text the resolver
+shapes were `within` ×10, `gt` ×2, `lt` ×2, `gte` ×1: no `price_above` and no
+`dd_exceeds`, so the level rules and the drawdown bounds have still not met a
+live reply. All ten replies were fenced, as before. Two are vendored as
+`tests/fixtures/t419/event_replies_v2_revised_2026_11_30.json`; the first text's
+two stay beside them.

@@ -22,6 +22,7 @@ from typing import Any, Callable, Dict, List, Optional, Set
 from intelligence.analyst.cost_governor import CostGovernor
 from intelligence.event_call.eightk_body import fetch_8k_text
 from intelligence.event_call.eightk_feed import EventDocument, new_documents, panel_status
+from intelligence.event_call.event_schema import rejection_code
 from intelligence.event_call.event_service import (EVENT_CALLS_LEDGER, ModelCall,
                                                   load_seen, run_event_call)
 
@@ -44,6 +45,44 @@ class ForwardRunResult:
     feed: Optional[Dict[str, Any]] = None
     n_called: int = 0
     n_deferred: int = 0
+    # T-419: WHY the invalid and skipped ones were — counts by cause (``reason_counts``).
+    invalid_reasons: Dict[str, int] = field(default_factory=dict)
+    skipped_reasons: Dict[str, int] = field(default_factory=dict)
+
+
+REASONS_SHOWN = 5        # causes named in a day's line; the rest are summed as "(other)"
+
+
+def _cause(status: str) -> str:
+    """One per-document status → a short, countable cause.
+    "invalid:1 validation error for EventCall [predictions.1: Value error,
+    band_statement_one_sided_resolver: …]" → "band_statement_one_sided_resolver";
+    "invalid:error:ValueError:<document>" → "error:ValueError";
+    "skipped:budget_breach(spent=…)" → "budget_breach"."""
+    kind, _, why = status.partition(":")
+    if kind == "invalid" and why.startswith("error:"):
+        return ":".join(why.split(":")[:2])
+    if kind == "invalid":
+        return rejection_code(why)
+    return why.split("(", 1)[0].strip() or "unknown"
+
+
+def reason_counts(statuses: List[str], kind: str) -> Dict[str, int]:
+    """How many ``kind`` ("invalid" | "skipped") statuses there were, by cause: largest
+    first, the top ``REASONS_SHOWN`` named and any others summed under "(other)".
+
+    T-419: the run reported "invalid 55" for a week and the only way to learn why was to
+    fetch the raw archive and replay it. The cause was computed per document all along
+    (``ForwardRunResult.statuses``) and dropped before the daily line."""
+    counts: Dict[str, int] = {}
+    for s in statuses:
+        if s.startswith(kind + ":"):
+            counts[_cause(s)] = counts.get(_cause(s), 0) + 1
+    ranked = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
+    out = dict(ranked[:REASONS_SHOWN])
+    if len(ranked) > REASONS_SHOWN:
+        out["(other)"] = sum(n for _, n in ranked[REASONS_SHOWN:])
+    return out
 
 
 # T-331 item 6 — a body must be NON-TRIVIAL to justify a paid model call. Today
@@ -208,6 +247,8 @@ def run_forward(as_of, *, model_call: ModelCall, governor: CostGovernor,
         if r.status.startswith("skipped:") and "budget" in r.status:
             res.n_deferred = len(docs) - i - 1   # governor exhausted → stop the batch; the
             break                                # rest were not looked at, and say so
+    res.invalid_reasons = reason_counts(res.statuses, "invalid")
+    res.skipped_reasons = reason_counts(res.statuses, "skipped")
     return res
 
 
@@ -236,7 +277,9 @@ def pulse_step(as_of, *, model_call: Optional[ModelCall], governor: CostGovernor
                         projected_cost_usd=projected_cost_usd, raw_dir=raw_dir, **kw)
         out = {"status": "degraded" if r.degraded else "ok", "reason": r.reason,
                "n_documents": r.n_documents, "n_ok": r.n_ok, "n_skipped": r.n_skipped,
-               "n_invalid": r.n_invalid, "n_no_body": r.n_no_body}
+               "n_invalid": r.n_invalid, "n_no_body": r.n_no_body,
+               # T-419: a count of refusals explains nothing; these say why
+               "invalid_reasons": r.invalid_reasons, "skipped_reasons": r.skipped_reasons}
         if r.feed is not None:
             out.update(feed=r.feed, n_called=r.n_called, n_deferred=r.n_deferred)
         return out

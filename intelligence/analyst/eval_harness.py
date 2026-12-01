@@ -25,10 +25,15 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
+from decimal import Decimal
+from fractions import Fraction
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+import numpy as np
 import pandas as pd
+
+from core.nyse_calendar import is_session
 
 ROOT = Path(__file__).resolve().parents[2]
 # 2026-11-19: the run's files as paths RELATIVE to a state root. The module constants
@@ -193,11 +198,76 @@ def event_fn_for_root(root: Optional[Path | str]) -> EventFn:
     return lambda source, event_id: _disk_event(source, event_id, alt_dir)
 
 
+# ── the relative_return comparisons ───────────────────────────────────────────
+# With d = return(symbol_a) − return(symbol_b) over the window and m = margin_bps / 10,000
+# (a SIGNED threshold; 0 when absent):
+#     gt   d >  m        gte  d >= m        lt   d <  m        lte  d <= m
+#     within   |d| <= m  (a two-sided band, m > 0 required)
+#     outside  |d| >  m  (its complement)
+# gt and lt are resolver/v1 and unchanged. The other four are T-419's (resolver/v2): the
+# event interpreter kept asking for them (lte / within / between in 15 of its first 203
+# predictions) and, where it could not, wrote a band ("within ±3 %") onto a one-sided
+# resolver — 33 predictions that would have been scored on a claim nobody made. They are
+# resolved from the same two price series, so nothing new has to be fetched.
+RELATIVE_RETURN_OPS_V1 = ("gt", "lt")
+RELATIVE_RETURN_OPS = ("gt", "gte", "lt", "lte", "within", "outside")
+RELATIVE_RETURN_BAND_OPS = ("within", "outside")
+
+
+def is_real_number(x: Any) -> bool:
+    """A finite int or float — not a bool, not None, not NaN, not a numeric string."""
+    return isinstance(x, (int, float)) and not isinstance(x, bool) and x == x and abs(x) != float("inf")
+
+
+def _exact(x: Any) -> Fraction:
+    """A close or a threshold as the exact decimal it is QUOTED as: 102.0 is 102, 0.1 is
+    1/10 (``str`` of a float is the shortest decimal that reads back as that float).
+
+    T-419: why the event desk's record is resolved with these and not with floats. A stock
+    that goes 100.00 -> 102.00 against a flat benchmark has moved exactly 200 bps, and
+    "within 200 bps" is TRUE. In floats 102.0 / 100.0 - 1 is 0.020000000000000018, which is
+    more than 200 / 1e4, so the claim scored FALSE — and `gt 200` scored TRUE. Any move that
+    lands exactly on its threshold was decided by the last bit of a division; a 10 % fall
+    (100 -> 90) read 9.999999999999998 % and missed "10% or more".
+
+    Used only where ``resolve`` is told ``extended=True`` (a record read from the event
+    ledger). The analysts' record is resolved with the float expressions it always was,
+    byte for byte: changing them would re-score a record that already exists. A
+    `price_above` needs no such care on either path — it compares one close with one level,
+    and two floats compare exactly."""
+    if not is_real_number(x):
+        raise ValueError(f"not a finite number: {x!r}")
+    return Fraction(str(x)) if isinstance(x, float) else Fraction(x)
+
+
+def relative_return_holds(op: str, d: Any, m: Any) -> bool:
+    """Does ``d`` (a return difference) satisfy ``op`` against the threshold ``m``? Both
+    are floats on the analysts' path and exact ``Fraction``s on the event desk's."""
+    if op == "gt":
+        return d > m
+    if op == "gte":
+        return d >= m
+    if op == "lt":
+        return d < m
+    if op == "lte":
+        return d <= m
+    if op == "within":
+        return abs(d) <= m
+    if op == "outside":
+        return abs(d) > m
+    raise ValueError(f"unknown relative_return op {op!r}")
+
+
 # ── validity: the ONE definition E imports for note-validation ─────────────────
-def is_resolvable_spec(r: dict) -> tuple[bool, str]:
-    """True iff `r` is a fully-specified, resolvable-in-principle resolver/v1 spec.
+def is_resolvable_spec(r: dict, *, extended: bool = False) -> tuple[bool, str]:
+    """True iff `r` is a fully-specified, resolvable-in-principle resolver spec.
     E's note_schema calls this and REJECTS predictions that fail (the design
-    pressure that keeps every claim falsifiable)."""
+    pressure that keeps every claim falsifiable).
+
+    ``extended=False`` (the default) is resolver/v1, byte for byte what the analyst notes
+    and the thesis desk have always been validated against — their gate does not move.
+    ``extended=True`` also admits the four resolver/v2 relative_return ops (see above);
+    ``resolve()`` is handed it only for a record read from the event ledger."""
     if not isinstance(r, dict) or r.get("type") not in RESOLVER_TYPES:
         return False, f"type not in {sorted(RESOLVER_TYPES)}"
     t = r["type"]
@@ -208,9 +278,16 @@ def is_resolvable_spec(r: dict) -> tuple[bool, str]:
                   and r.get("mode", "terminal") in ("terminal", "touch"))
             return (ok, "" if ok else "price_above fields")
         if t == "relative_return":
+            ops = RELATIVE_RETURN_OPS if extended else RELATIVE_RETURN_OPS_V1
             ok = (isinstance(r.get("symbol_a"), str) and isinstance(r.get("symbol_b"), str)
-                  and _is_date(r.get("end_date")) and r.get("op") in ("gt", "lt")
+                  and _is_date(r.get("end_date")) and r.get("op") in ops
                   and (r.get("start_date") is None or _is_date(r.get("start_date"))))
+            if ok and r["op"] not in RELATIVE_RETURN_OPS_V1:
+                # The v2 ops are new, so they are strict from the start: the margin is a
+                # real number, and a band must state a positive half-width.
+                m = r.get("margin_bps", 0)
+                ok = is_real_number(m) and (r["op"] not in RELATIVE_RETURN_BAND_OPS
+                                            or ("margin_bps" in r and m > 0))
             return (ok, "" if ok else "relative_return fields")
         if t == "dd_exceeds":
             ok = (isinstance(r.get("symbol"), str) and isinstance(r.get("threshold_pct"), (int, float))
@@ -256,11 +333,18 @@ def _has_thru(s: pd.Series, d: pd.Timestamp) -> bool:
 
 
 def resolve(resolver: dict, note_date: str, as_of: str,
-            price_fn: PriceFn = _disk_price, event_fn: EventFn = _disk_event) -> Optional[Resolution]:
+            price_fn: PriceFn = _disk_price, event_fn: EventFn = _disk_event, *,
+            extended: bool = False) -> Optional[Resolution]:
     """Resolve one prediction as-of `as_of`. Returns None if NOT YET EXPIRED (wait);
     a Resolution otherwise (resolvable True with outcome, or False with a reason —
-    NEVER a fabricated outcome)."""
-    ok, why = is_resolvable_spec(resolver)
+    NEVER a fabricated outcome).
+
+    ``extended`` chooses the vocabulary (see ``is_resolvable_spec``). The default is
+    resolver/v1: an analyst note or a thesis falsifier that carries gte / lte / within /
+    outside is ``invalid_resolver``, exactly as before those ops existed. ``_run`` passes
+    ``extended=True`` only for a record ``_load_event_ledger`` read from the event ledger
+    under event_call/v2 — the one desk whose schema defines the four ops."""
+    ok, why = is_resolvable_spec(resolver, extended=extended)
     t = resolver.get("type")
     exp = resolver.get("by_date") or resolver.get("end_date") or ""
     if not ok:
@@ -300,9 +384,18 @@ def resolve(resolver: dict, note_date: str, as_of: str,
                 # a spin-off or a new listing: no price on the start date. It used to raise
                 # TypeError and take the whole day's eval with it.
                 return Resolution(False, None, exp, "price", "insufficient_window_data")
+            if extended:
+                # The event desk's record: exact arithmetic (see `_exact`).
+                if not all(is_real_number(v) for v in px):
+                    return Resolution(False, None, exp, "price", "insufficient_window_data")
+                a1, a0, b1, b0 = (_exact(v) for v in px)
+                d = (a1 / a0 - 1) - (b1 / b0 - 1)
+                out = int(relative_return_holds(
+                    resolver["op"], d, _exact(resolver.get("margin_bps", 0)) / 10000))
+                return Resolution(True, out, exp, "price", f"ra-rb={float(d):.4f}")
             ra, rb = px[0] / px[1] - 1, px[2] / px[3] - 1
             m = resolver.get("margin_bps", 0) / 1e4
-            out = int((ra - rb) > m) if resolver["op"] == "gt" else int((ra - rb) < m)
+            out = int(relative_return_holds(resolver["op"], ra - rb, m))
             return Resolution(True, out, exp, "price", f"ra-rb={ra - rb:.4f}")
         # dd_exceeds
         s = price_fn(resolver["symbol"])
@@ -311,6 +404,16 @@ def resolve(resolver: dict, note_date: str, as_of: str,
         win = s[(s.index >= pd.Timestamp(resolver["start_date"])) & (s.index <= exp_ts)]
         if len(win) < 2:
             return Resolution(False, None, exp, "price", "insufficient_window_data")
+        if extended:
+            closes = win.tolist()
+            if not all(is_real_number(v) and v > 0 for v in closes):
+                return Resolution(False, None, exp, "price", "insufficient_window_data")
+            peak, worst = _exact(closes[0]), Fraction(0)
+            for close in map(_exact, closes):
+                peak = max(peak, close)
+                worst = max(worst, 1 - close / peak)
+            out = int(worst * 100 >= _exact(resolver["threshold_pct"]))
+            return Resolution(True, out, exp, "price", f"maxdd={float(worst * 100):.2f}%")
         dd = float((win / win.cummax() - 1).min()) * -100.0
         return Resolution(True, int(dd >= resolver["threshold_pct"]), exp, "price", f"maxdd={dd:.2f}%")
 
@@ -324,6 +427,67 @@ def resolve(resolver: dict, note_date: str, as_of: str,
         want = pred.get("settles") or pred.get("action")
         return Resolution(True, int(str(settled) == str(want)), exp, resolver["source"], f"settled={settled}")
     return Resolution(False, None, exp, "validator", "unhandled_type")
+
+
+def plain_number(x: Any) -> str:
+    """A resolver's number in plain decimal digits, EXACTLY the value the harness compares
+    against: no rounding and no exponent (100, 35.5, 0.0001, 1000000000). ``f"{x:g}"`` keeps
+    six significant digits — it writes 1234.5678 as 1234.57 — so a sentence built with it
+    could state a different number from the one that is scored. Raises on anything that is
+    not a finite number."""
+    if not is_real_number(x):
+        raise ValueError(f"not a finite number: {x!r}")
+    if isinstance(x, int):
+        return str(x)
+    s = format(Decimal(repr(x)), "f")      # repr: the shortest text that round-trips x
+    if "." in s:
+        s = s.rstrip("0").rstrip(".")
+    return "0" if s in ("", "-0") else s
+
+
+def _bps(m: Any) -> str:
+    """A signed threshold in basis points: '+50', '-150', '0'."""
+    if not is_real_number(m):
+        raise ValueError(f"margin_bps is not a finite number: {m!r}")
+    return "0" if m == 0 else ("+" if m > 0 else "-") + plain_number(abs(m))
+
+
+def render_claim(resolver: dict, note_date: Optional[str] = None) -> str:
+    """What a resolver SCORES, in words — derived from the resolver alone, in the terms
+    ``resolve()`` computes it. T-419: a model's ``statement`` is its own prose and nothing
+    checks it against the resolver in full; this text is stored beside it so a reader sees
+    the claim that is actually scored. Raises ValueError on a spec ``resolve()`` would not
+    score: there is no claim to render, and a made-up one would read like a real one."""
+    ok, why = is_resolvable_spec(resolver, extended=True)
+    if not ok:
+        raise ValueError(f"no claim to render: invalid resolver ({why})")
+    t = resolver["type"]
+    called = note_date or "the call date"
+    if t == "price_above":
+        side = "at or above" if resolver["direction"] == "above" else "at or below"
+        level, sym, by = plain_number(resolver["level"]), resolver["symbol"], resolver["by_date"]
+        if resolver.get("mode", "terminal") == "touch":
+            return (f"{sym} closes {side} {level} on at least one session after {called} "
+                    f"and on or before {by}")
+        return f"{sym} closes {side} {level} on {by} (the last close on or before that date)"
+    if t == "relative_return":
+        a, b, op = resolver["symbol_a"], resolver["symbol_b"], resolver["op"]
+        m = resolver.get("margin_bps", 0)
+        how = {"gt": f"greater than {_bps(m)} bps", "gte": f"at least {_bps(m)} bps",
+               "lt": f"less than {_bps(m)} bps", "lte": f"at most {_bps(m)} bps",
+               "within": f"within ±{plain_number(abs(m))} bps (inclusive)",
+               "outside": f"outside ±{plain_number(abs(m))} bps"}[op]
+        return (f"{a} return minus {b} return, from the close on or before "
+                f"{resolver.get('start_date') or called} to the close on or before "
+                f"{resolver['end_date']}, is {how}")
+    if t == "dd_exceeds":
+        return (f"{resolver['symbol']} closes {plain_number(resolver['threshold_pct'])}% or "
+                f"more below its highest close since {resolver['start_date']}, on at least one session "
+                f"on or before {resolver['end_date']}")
+    pred = resolver["predicate"]
+    want = pred.get("settles") or pred.get("action")
+    return (f"{resolver['source']} event {resolver['event_id']} settles as {want!r} "
+            f"(judged by {resolver['by_date']})")
 
 
 # ── G1 baselines (amended gate: beat market-implied + persistence per category) ──
@@ -416,6 +580,17 @@ try:
 except Exception:                      # off-tree: keep the harness runnable standalone
     NOTE_GLOBS = ("note_*.json", "analyst_note_*.json")
 
+# WHICH RECORDS MAY USE THE resolver/v2 OPS (T-419). The four new relative_return ops are
+# the event desk's: its schema (event_call/v2) defines them and ties the statement to the
+# resolver. Nothing does that for an analyst note, so on an analyst's record they must stay
+# what they were before the ops existed — `invalid_resolver`, never a score. The vocabulary
+# is therefore decided by WHERE a record was read from, not by anything the record says:
+# `_load_event_ledger` sets this key (True only under a schema listed below) and
+# `_project_note` — every analyst note, live or backfilled — sets it False, over whatever
+# the note's own JSON carries. A note that dresses as an event call gains nothing.
+_LEDGER_V2 = "_event_ledger_v2"
+V2_OPS_EVENT_SCHEMAS = ("event_call/v2",)
+
 
 def _project_note(raw: dict, path: Optional[Path] = None, source: str = "analyst_constrained") -> dict:
     """Project an analyst_note/v1 into the note shape run() consumes — the same
@@ -429,7 +604,9 @@ def _project_note(raw: dict, path: Optional[Path] = None, source: str = "analyst
             "model_id": raw.get("model_id") or prov.get("model_id_served")
                         or prov.get("model_id_requested", ""),
             "prompt_version": raw.get("prompt_version") or prov.get("prompt_version", ""),
-            "source": raw.get("source") or source}
+            "source": raw.get("source") or source,
+            # An analyst note is resolver/v1 whatever its own text says (see _LEDGER_V2).
+            _LEDGER_V2: False}
 
 
 def _load_notes(notes_dir: Path, source: str = "analyst_constrained") -> list[dict]:
@@ -513,14 +690,19 @@ def _load_event_ledger(path: Path) -> list[dict]:
     (note_id / note_date / model_id / prompt_version / predictions[resolver/v1]) →
     CONSUMED UNCHANGED, zero harness or ledger change (claim holds, no drift). We only
     tag each prediction's `category` with `event:<event_type>` (from the `event_call`
-    block that rides alongside) so the summary segments per event type, as D intended."""
+    block that rides alongside) so the summary segments per event type, as D intended.
+
+    T-419: a record written under event_call/v2 may carry the four resolver/v2 ops, and is
+    marked so here (``_LEDGER_V2``) — the only place the mark is ever set True."""
     out = []
     for rec in _load_log(path):
-        et = (rec.get("event_call") or {}).get("event_type")
+        block = rec.get("event_call") if isinstance(rec.get("event_call"), dict) else {}
+        et = block.get("event_type")
         if et:
             for p in rec.get("predictions", []):
                 if isinstance(p, dict):
                     p.setdefault("category", f"event:{et}")
+        rec[_LEDGER_V2] = block.get("schema_version") in V2_OPS_EVENT_SCHEMAS
         out.append(rec)
     return out
 
@@ -534,6 +716,51 @@ def _under_root(explicit: Optional[Path | str], root: Optional[Path | str], rel:
     return Path(root) / rel if root is not None else checkout_default
 
 
+SUMMARY_OK, SUMMARY_FAILED = "ok", "failed"
+
+
+def summary_failure(summ: Any) -> Optional[str]:
+    """Why a summary must NOT be read as a result, or None when it is one. A summary is a
+    failure when it says so (``status: failed`` / ``degraded``) or is not a summary at all.
+    Every reader of the file asks this first: a failed run's summary carries no metrics, and
+    an older summary's numbers are not today's."""
+    if not isinstance(summ, dict):
+        return "the summary is not a JSON object"
+    if summ.get("status") == SUMMARY_FAILED or summ.get("degraded"):
+        return (f"the eval step FAILED on {summ.get('as_of')} "
+                f"({summ.get('error') or 'no error recorded'}); it holds no metrics")
+    return None
+
+
+def _write_failed_summary(summary: Path, as_of: str, exc: BaseException) -> None:
+    """Replace the summary with one that says the run failed. Best effort: this is called
+    while an exception is already on its way out and must never hide it.
+
+    T-419: before this, a run that raised left the PREVIOUS summary in place — and the
+    durable push re-uploaded it every day with a fresh timestamp. The cloud's read "as_of
+    2026-09-03, 0 of 59 resolvable" for twelve weeks while the eval raised on every run that
+    reached it. A failed summary names the date, the error class and the last date a real
+    one was written, and carries NO metric."""
+    try:
+        try:
+            prev = json.loads(summary.read_text())
+        except Exception:                               # noqa: BLE001 — absent or unreadable
+            prev = {}
+        prev = prev if isinstance(prev, dict) else {}
+        last_ok = (prev.get("last_ok_as_of") if summary_failure(prev)
+                   else prev.get("as_of"))
+        summary.parent.mkdir(parents=True, exist_ok=True)
+        summary.write_text(json.dumps({
+            "as_of": as_of, "status": SUMMARY_FAILED, "degraded": True,
+            "error": type(exc).__name__, "error_detail": str(exc)[:200],
+            "last_ok_as_of": last_ok,
+            "note": ("the eval step raised on this date and computed nothing; this file "
+                     "carries no metric. Rows already resolved are in the prediction log."),
+        }, indent=2))
+    except Exception:                                   # noqa: BLE001 — never mask `exc`
+        pass
+
+
 def run(as_of: str, notes: Optional[list[dict]] = None, *, price_fn: PriceFn = _disk_price,
         event_fn: EventFn = _disk_event, root: Optional[Path | str] = None,
         pred_log: Optional[Path] = None, summary: Optional[Path] = None,
@@ -544,7 +771,7 @@ def run(as_of: str, notes: Optional[list[dict]] = None, *, price_fn: PriceFn = _
     """Resolve every EXPIRED, not-yet-logged prediction as-of `as_of`; append records
     (idempotent — a prediction_id already in the log is never re-resolved); rewrite
     the summary. Returns the summary dict. Consumes BOTH the analyst notes and D's
-    event-call ledger (event_call/v1, note-shaped → unchanged). `directional` (the
+    event-call ledger (note-shaped → unchanged). `directional` (the
     LLM-shadow-book twin comparison — Δwealth vs the 60/40 twin) rides into the summary
     so the dashboard has the FULL G1 picture (prediction skill + directional) in one JSON.
 
@@ -555,7 +782,31 @@ def run(as_of: str, notes: Optional[list[dict]] = None, *, price_fn: PriceFn = _
 
     T-412: the Kalshi/FRED settlement data is read under ``root`` too (when ``event_fn`` is
     the default) — the run's alt-data pull lands it there, and the harness used to read
-    the checkout's copy, which in a fresh cloud container did not exist when it ran."""
+    the checkout's copy, which in a fresh cloud container did not exist when it ran.
+
+    T-419: if anything here RAISES, the summary is first rewritten as a failed one
+    (``status: failed``, the error class, no metrics) and the exception then propagates
+    as before — the caller still sees the failure, and the file no longer shows an older
+    run's numbers. A summary that was written normally carries ``status: ok``."""
+    summary_path = _under_root(summary, root, SUMMARY_REL, SUMMARY)
+    try:
+        return _run(as_of, notes, price_fn=price_fn, event_fn=event_fn, root=root,
+                    pred_log=pred_log, summary=summary, notes_dir=notes_dir,
+                    event_ledger=event_ledger, agentic_notes_dir=agentic_notes_dir,
+                    backfill_raw_dir=backfill_raw_dir, directional=directional)
+    except Exception as exc:
+        _write_failed_summary(summary_path, as_of, exc)
+        raise
+
+
+def _run(as_of: str, notes: Optional[list[dict]] = None, *, price_fn: PriceFn = _disk_price,
+         event_fn: EventFn = _disk_event, root: Optional[Path | str] = None,
+         pred_log: Optional[Path] = None, summary: Optional[Path] = None,
+         notes_dir: Optional[Path] = None, event_ledger: Optional[Path] = None,
+         agentic_notes_dir: Optional[Path] = None,
+         backfill_raw_dir: Optional[Path] = None,
+         directional: Optional[dict] = None) -> dict:
+    """The body of ``run`` (see there)."""
     alt_dir = Path(root) / ALT_REL if root is not None else None
     if event_fn is _disk_event and root is not None:
         event_fn = event_fn_for_root(root)
@@ -604,7 +855,8 @@ def run(as_of: str, notes: Optional[list[dict]] = None, *, price_fn: PriceFn = _
             # One bad prediction must not cost the rest: before this guard a single
             # raising resolver left the whole day's log and summary unwritten, every day.
             try:
-                res = resolve(spec, note.get("note_date", ""), as_of, price_fn, event_fn)
+                res = resolve(spec, note.get("note_date", ""), as_of, price_fn, event_fn,
+                              extended=note.get(_LEDGER_V2) is True)
             except Exception as exc:              # noqa: BLE001 — recorded, never fabricated
                 res = Resolution(False, None, _expiry(spec), "resolver",
                                  f"error:{type(exc).__name__}")
@@ -644,6 +896,7 @@ def run(as_of: str, notes: Optional[list[dict]] = None, *, price_fn: PriceFn = _
                 fh.write(json.dumps(r) + "\n")
     summ = summarize(_load_log(pred_log))
     summ["as_of"] = as_of
+    summ["status"] = SUMMARY_OK
     # T-348: make a VOIDED/missing note VISIBLE. A note that was never written leaves
     # no trace in the prediction log — the harness just sees fewer rows. This reports
     # note-days present vs business days expected, per source, and names the gaps.
@@ -710,24 +963,97 @@ def _block_boot_ci_low(d: list[float], seed: int = 0, n_iter: int = 1000) -> flo
     return means[int(0.025 * len(means))]
 
 
+# Two x values closer than this are ONE point (scikit-learn's own rule, `_make_unique`:
+# float64 resolution). 0.1 + 0.2 and 0.3 differ in the last bit and must pool together.
+_ISOTONIC_TIE_EPS = float(np.finfo(np.float64).resolution)
+
+
+def _finite_1d(values: Any, what: str) -> np.ndarray:
+    """``values`` as a 1-d float64 array. A missing or non-finite entry RAISES: a probability
+    that is not a number has no recalibrated value, and inventing one is not an option."""
+    a = np.asarray(values, dtype=np.float64).reshape(-1)
+    if not np.isfinite(a).all():
+        raise ValueError(f"isotonic: {what} holds a non-finite value")
+    return a
+
+
+def _isotonic_fit(x: Any, y: Any, *, y_min: float = 0.0,
+                  y_max: float = 1.0) -> tuple[np.ndarray, np.ndarray]:
+    """Increasing isotonic regression of ``y`` on ``x`` by pooling adjacent violators.
+    Returns ``(thresholds, fitted)``: strictly increasing x, non-decreasing fitted y.
+
+    The steps are scikit-learn's ``IsotonicRegression.fit``, in its order:
+      1. TIES FIRST — every group of equal x becomes one point carrying the MEAN of its y,
+         weighted by how many observations it holds. (Pooling without this step gives a
+         different answer: tied x have no order, so their y cannot "violate" each other.)
+      2. pool adjacent violators over those weighted points;
+      3. clip the fitted values to ``[y_min, y_max]``."""
+    xs, ys = _finite_1d(x, "x"), _finite_1d(y, "y")
+    if xs.size == 0 or xs.size != ys.size:
+        raise ValueError(f"isotonic: {xs.size} x value(s) for {ys.size} y value(s)")
+    ux, inverse = np.unique(xs, return_inverse=True)
+    weight = np.bincount(inverse, minlength=ux.size).astype(np.float64)
+    total = np.bincount(inverse, weights=ys, minlength=ux.size)
+    if ux.size > 1 and bool((np.diff(ux) < _ISOTONIC_TIE_EPS).any()):
+        # Near-ties: a point joins the group whose FIRST x is within the tolerance.
+        gx, gt, gw = [float(ux[0])], [float(total[0])], [float(weight[0])]
+        for xv, tv, wv in zip(ux[1:].tolist(), total[1:].tolist(), weight[1:].tolist()):
+            if xv - gx[-1] >= _ISOTONIC_TIE_EPS:
+                gx.append(xv)
+                gt.append(tv)
+                gw.append(wv)
+            else:
+                gt[-1] += tv
+                gw[-1] += wv
+        ux, total, weight = np.array(gx), np.array(gt), np.array(gw)
+    # Pool adjacent violators. A block is (sum of y, weight, points); its value is sum/weight.
+    sums: list[float] = []
+    weights: list[float] = []
+    counts: list[int] = []
+    for tv, wv in zip(total.tolist(), weight.tolist()):
+        n = 1
+        while sums and sums[-1] / weights[-1] >= tv / wv:   # the block before is not below
+            tv += sums.pop()
+            wv += weights.pop()
+            n += counts.pop()
+        sums.append(tv)
+        weights.append(wv)
+        counts.append(n)
+    fitted = np.repeat(np.array(sums) / np.array(weights), counts)
+    return ux, np.clip(fitted, y_min, y_max)
+
+
+def _isotonic_fit_predict(x: Any, y: Any, x_new: Any, *, y_min: float = 0.0,
+                          y_max: float = 1.0) -> np.ndarray:
+    """Fit on ``(x, y)`` and evaluate at ``x_new``: linear between fitted points, and the
+    end value outside them. Pure NumPy.
+
+    Reproduces ``sklearn.isotonic.IsotonicRegression(out_of_bounds="clip", y_min=y_min,
+    y_max=y_max).fit(x, y).predict(x_new)`` (tests/test_t419_isotonic_recalibration.py
+    holds it to 1e-9 against scikit-learn wherever scikit-learn is installed). Raises
+    ValueError on an empty or non-finite input; it never returns a made-up number."""
+    thresholds, fitted = _isotonic_fit(x, y, y_min=y_min, y_max=y_max)
+    return np.interp(_finite_1d(x_new, "x_new"), thresholds, fitted)
+
+
 def _recalibrate_inplace(ordered: list[dict]) -> None:
     """WALK-FORWARD isotonic recalibration: each prediction's recalibrated prob is the
     isotonic map fit on ALL EARLIER resolved predictions applied to it (never in-sample).
     RLHF models hedge to 0.5; recalibrated Brier is the honest discrimination read. Stores
     `_recal_prob` per record (= raw prob until ≥ MIN_RECAL_HISTORY history exists).
 
-    T-310: the sklearn import is LAZY — inside the ≥MIN_RECAL_HISTORY branch — so the
-    eval harness runs on the lean paper image (no scikit-learn) until enough resolved
-    predictions accumulate to actually recalibrate. Before then there is nothing to fit,
-    so an eager import only added a heavy ML dep to crash the whole EVAL step with
-    ModuleNotFoundError while zero predictions existed (caught in the T-310 verify)."""
+    T-419: the fit is ``_isotonic_fit_predict`` (NumPy). It used to be a scikit-learn
+    import made lazily inside this branch (T-310), which only DEFERRED the failure: the lean
+    paper image has no scikit-learn, so from the first run with more than MIN_RECAL_HISTORY
+    resolved predictions — 2026-09-04, when 61 resolved — every run that reached the
+    summary raised ModuleNotFoundError after appending its log rows. The cloud summary
+    stayed at "as_of 2026-09-03, 0 of 59" while the log grew to 289 resolved rows."""
     for i, r in enumerate(ordered):
         hist = ordered[:i]
         if len(hist) >= MIN_RECAL_HISTORY:
-            from sklearn.isotonic import IsotonicRegression
-            iso = IsotonicRegression(out_of_bounds="clip", y_min=0.0, y_max=1.0)
-            iso.fit([h["probability"] for h in hist], [h["outcome"] for h in hist])
-            r["_recal_prob"] = float(iso.predict([r["probability"]])[0])
+            r["_recal_prob"] = float(_isotonic_fit_predict(
+                [h["probability"] for h in hist], [h["outcome"] for h in hist],
+                [r["probability"]])[0])
         else:
             r["_recal_prob"] = r["probability"]
 
@@ -780,18 +1106,6 @@ def _g1_block(recs: list[dict]) -> dict:
     }
 
 
-def _market_holidays() -> frozenset:
-    """NYSE closed days — reused from the feature foundry's published list (T-353)."""
-    try:
-        from core.feature_foundry.features.calendar import US_MARKET_HOLIDAYS
-        return US_MARKET_HOLIDAYS
-    except Exception:              # noqa: BLE001 — absent list => weekday-only fallback
-        return frozenset()
-
-
-_MARKET_HOLIDAYS = _market_holidays()
-
-
 def note_coverage(notes: list[dict], as_of: str, until: Optional[str] = None) -> dict:
     """T-348: a VOIDED note surfaces NOWHERE today.
 
@@ -822,11 +1136,14 @@ def note_coverage(notes: list[dict], as_of: str, until: Optional[str] = None) ->
             # NYSE holiday as a "missing note" — on 2026-09-07 (Labor Day) it flagged
             # BOTH arms for a day the market was shut and the pulse correctly never ran.
             # A coverage alarm that fires on closed days trains its reader to ignore it,
-            # which is exactly what a missing-note alarm cannot afford. Reuses the
-            # in-repo NYSE list rather than adding a calendar dependency.
+            # which is exactly what a missing-note alarm cannot afford.
+            # T-419: the holidays come from core.nyse_calendar (rules, standard library
+            # only). They used to be the feature foundry's list behind a broad `except`,
+            # and that import needs PyYAML, which the lean paper image does not have: in
+            # the cloud the list was EMPTY and this subtraction did nothing, silently.
             expected = {d.date().isoformat()
                         for d in pd.bdate_range(first, last)
-                        if d.date() not in _MARKET_HOLIDAYS}
+                        if is_session(d.date())}
         except Exception:
             expected = set(days)
         missing = sorted(expected - days)
@@ -953,10 +1270,11 @@ MAX_CHRONIC = 5                 # this many chronically unresolvable predictions
 
 
 def last_completed_session(as_of: str) -> pd.Timestamp:
-    """The last NYSE session strictly before ``as_of`` (weekdays less the published
-    holidays) — the newest bar a pre-close run can legitimately have."""
+    """The last NYSE session strictly before ``as_of`` (weekdays less the scheduled
+    holidays, ``core.nyse_calendar``) — the newest bar a pre-close run can legitimately
+    have."""
     d = pd.Timestamp(str(as_of)[:10]) - pd.Timedelta(days=1)
-    while d.weekday() >= 5 or d.date() in _MARKET_HOLIDAYS:
+    while not is_session(d.date()):
         d -= pd.Timedelta(days=1)
     return d
 

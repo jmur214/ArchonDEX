@@ -364,10 +364,14 @@ def run_intel_pulse(as_of, *, portfolios: Dict[str, Dict[str, float]],
         # archive beside it. pulse_step's default is the module's own checkout, so a
         # pulse rooted elsewhere appended to (and de-duplicated against) a ledger the
         # cloud sync never moves. Identical where the root is the checkout.
+        # T-419: event_interpreter/v2 — the resolver is the claim (the prompt states the
+        # resolver vocabulary and the one sentence per resolver; event_schema refuses the
+        # rest). The ledger was empty at the bump, so no record crosses it. Stamped in
+        # docs/Core/prompt_evolution_log.md; v1.txt stays on disk as the revert target.
         ev = pulse_step(
             as_of, model_call=model_call, governor=ev_gov,
-            prompt_path="config/prompts/event_interpreter/v1.txt",
-            model_id_requested=model_id, prompt_version="event_interpreter/v1",
+            prompt_path="config/prompts/event_interpreter/v2.txt",
+            model_id_requested=model_id, prompt_version="event_interpreter/v2",
             projected_cost_usd=_PROJ_EVENT, raw_dir=raw_dir,
             ledger_path=base / EVENT_LEDGER_REL,
             panel_path=base / FORWARD_PANEL_REL,
