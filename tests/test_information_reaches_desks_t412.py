@@ -531,7 +531,8 @@ def test_the_interpreter_read_the_filings_press_release(drives):
         (ACME_DOC, "main"), (ACME_EX991, "exhibit")]
     assert inputs["documents"][1]["chars"] == inputs["documents"][1]["chars_read"] == len(_RELEASE)
     assert inputs["truncated"] is False
-    assert "exhibits=read:1/none:0/failed:0" in drives["d1"]["out"], drives["d1"]["out"][-3000:]
+    assert "exhibits=read:1/none:0/partial:0/failed:0 exhibits_empty=0" in drives["d1"]["out"], \
+        drives["d1"]["out"][-3000:]
     event = _reg(drives["d1"])["readers"]["intel_pulse"]["outcome"]["event"]
     assert (event["input_version"], event["n_exhibits_read"], event["n_exhibits_failed"]) == (
         "8k_main+ex99/v1", 1, 0)

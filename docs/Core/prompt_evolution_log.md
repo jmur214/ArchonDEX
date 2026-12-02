@@ -709,3 +709,32 @@ MAA under v2 was "routine, no substantive information"; under v3 the model read 
 conference deck (still routine, 0.22). PRU under v3 read the exhibits on the Japanese
 regulator's orders and called it `legal_regulatory`, bearish, 0.65. DUK's cover form already
 summarised its rate case, and both versions read it the same way.
+
+**Revision before first use, 2026-12-01 (review by execution) — the v3 text was edited in
+place, once.** No forward v3 row exists (the T-422 image is not deployed), so the director's
+T-419 rule applies: a text is corrected under its version only while nothing carries it. The
+hash above is the FIRST text's; the file is now
+`86d63fe348468c73926234d25e2d1603657b5510f296f551a9e8d5ffac2990c5` (pinned by
+`tests/test_t422_event_exhibits.py`). `v2.txt` is unchanged.
+
+- **Why.** EDGAR serves every document inside an SGML wrapper (`<DOCUMENT>`, `<TYPE>`,
+  `<SEQUENCE>`, `<FILENAME>`, `<DESCRIPTION>`, `<TEXT>`), which converts to 45–51 characters,
+  so an exhibit of nothing but images measured as a READ exhibit. Live: UDR
+  `0000074208-26-000090` (7.01; its only exhibit, 43 images) came back read at 45 characters,
+  and a real v3 call called the slide deck it never saw "routine_non_material … no substantive
+  developments". The fetch now strips the wrapper before measuring, and an exhibit with images
+  and under 200 characters of text is `empty`: its text is not handed on, the row records its
+  `images`, and the EVENT-FEED line counts `exhibits_empty`.
+- **Scope of change** (by `diff`): the `"read"` bullet of the inserted paragraph only — it now
+  names `over_char_cap` beside `over_doc_limit` (MINOR 4 of the same review: once the cap is
+  spent no further exhibit is fetched) and says that an exhibit with `"status": "empty"` is
+  images the model cannot see, never to be judged or read as "routine". Everything else is as
+  stamped above.
+- **Same review, code only:** a prompt file whose first line is not the call's
+  `prompt_version` is refused before any fetch (a v3 label on the v2 text ran and labelled its
+  rows v3); the run's time budget is checked before every exhibit GET, and a read it cuts short
+  defers the document instead of calling it on half a filing; a partial read is reported with
+  the exhibits read and not read; the $20 event line is locked through the real
+  `run_intel_pulse`.
+- **Pre-stated outcome measures: unchanged**, with `empty` counted as read for measure 1 —
+  the exhibit was fetched; what it shows is not text.

@@ -10,7 +10,10 @@ EX-99 document of the filing in filing order, with its "type", "description", "s
 "text"). Read them together as the one document; the exhibit text is document text like the rest.
 "exhibits_status" says what you were given:
   "read"     every EX-99 exhibit of the filing is in "exhibits". An exhibit with "truncated": true was cut
-             at a length cap, or not fetched at all ("status": "over_doc_limit"): never guess what followed.
+             at a length cap, or not fetched at all ("status": "over_doc_limit" or "over_char_cap"): never
+             guess what followed. An exhibit with "status": "empty" has no readable text — it is images (a
+             slide deck, a scanned page) that you cannot see: never judge what it shows, and never call the
+             filing routine or immaterial because that exhibit looks blank.
   "none"     the filing has no EX-99 exhibit: the main document is the whole filing.
   "partial"  some of the filing's exhibits could not be retrieved (their "status" says which).
   "failed"   the filing's exhibits could not be retrieved at all.

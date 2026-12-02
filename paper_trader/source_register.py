@@ -448,14 +448,26 @@ def event_interpreter_problems(ev: Any) -> List[str]:
     if n("n_deferred"):
         out.append(f"event interpreter: {n('n_deferred')} of {docs} document(s) deferred to "
                    f"the next run")
-    # T-422: a document whose press-release exhibits could not be read is still interpreted,
-    # on its main document alone, and its row says so (exhibit_fetch_failed). Every such
-    # document is named here: that row is not "a filing without a press release".
+    # T-422: a document whose press-release exhibits could not all be read is still
+    # interpreted, on what was read, and its row says so (exhibit_fetch_failed). Every such
+    # document is counted here: that row is not "a filing without a press release". Review
+    # 2026-12-01: a PARTIAL read is not "interpreted without them" — it says which were read.
+    looked_ex = (n("n_exhibits_read") + n("n_exhibits_none") + n("n_exhibits_partial")
+                 + n("n_exhibits_failed"))
     if n("n_exhibits_failed"):
-        looked_ex = n("n_exhibits_read") + n("n_exhibits_none") + n("n_exhibits_failed")
-        out.append(f"event interpreter: the EX-99 exhibits of {n('n_exhibits_failed')} of "
-                   f"{looked_ex} document(s) could not be read — interpreted without them, "
-                   f"flagged exhibit_fetch_failed on their rows" + why("exhibit_failed_reasons"))
+        out.append(f"event interpreter: no EX-99 exhibit could be read for "
+                   f"{n('n_exhibits_failed')} of {looked_ex} document(s) — interpreted on the "
+                   f"main document alone, flagged exhibit_fetch_failed on their rows"
+                   + why("exhibit_failed_reasons"))
+    if n("n_exhibits_partial"):
+        detail = "; ".join(
+            f"{x.get('document_ref')}: read {', '.join(x.get('read') or []) or 'none'}, "
+            f"not read {', '.join(x.get('not_read') or [])}"
+            for x in (ev.get("exhibit_incomplete") or []) if x.get("status") == "partial")
+        out.append(f"event interpreter: the EX-99 exhibits of {n('n_exhibits_partial')} of "
+                   f"{looked_ex} document(s) were read only in part — interpreted on the main "
+                   f"document and the exhibits that were read, flagged exhibit_fetch_failed"
+                   + (f" ({detail})" if detail else ""))
     return out
 
 
@@ -465,7 +477,8 @@ def event_interpreter_problems(ev: Any) -> List[str]:
 EVENT_OUTCOME_KEYS = ("status", "reason", "n_documents", "n_called", "n_ok", "n_no_body",
                       "n_invalid", "n_skipped", "n_deferred", "invalid_reasons",
                       "skipped_reasons", "input_version", "n_exhibits_read",
-                      "n_exhibits_none", "n_exhibits_failed", "exhibit_failed_reasons")
+                      "n_exhibits_none", "n_exhibits_partial", "n_exhibits_failed",
+                      "n_exhibits_empty", "exhibit_failed_reasons", "exhibit_incomplete")
 
 
 def event_feed_line(ev: Any) -> str:
@@ -482,7 +495,9 @@ def event_feed_line(ev: Any) -> str:
             f"skipped={ev.get('n_skipped')}")
     if "n_exhibits_read" in ev:                  # T-422: the input reads the EX-99 exhibits
         line += (f" exhibits=read:{ev.get('n_exhibits_read')}"
-                 f"/none:{ev.get('n_exhibits_none')}/failed:{ev.get('n_exhibits_failed')}")
+                 f"/none:{ev.get('n_exhibits_none')}/partial:{ev.get('n_exhibits_partial')}"
+                 f"/failed:{ev.get('n_exhibits_failed')}"
+                 f" exhibits_empty={ev.get('n_exhibits_empty')}")
     for label, key in (("invalid_reasons", "invalid_reasons"),
                        ("skipped_reasons", "skipped_reasons"),
                        ("exhibit_failed_reasons", "exhibit_failed_reasons")):

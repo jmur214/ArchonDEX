@@ -240,6 +240,14 @@ def run_event_call(doc: EventDocument, *, as_of: str, prompt_path: str,
     if doc.exhibits is not None and not reads_exhibits(prompt_version):
         return EventCallResult(None, "skipped:exhibits_attached_to_a_main_only_prompt",
                                document_ref=doc.document_ref)
+    # Review 2026-12-01: the prompt file names its own version on line 1. A label that is not
+    # that name (prompt_version v3 with the v2 text) would put one text's replies under the
+    # other's version — and the input follows the label. Refused before any spend.
+    prompt, prompt_sha = _prompt_text(prompt_path)
+    head = prompt.splitlines()[0].strip() if prompt.strip() else ""
+    if head != str(prompt_version):
+        return EventCallResult(None, "skipped:prompt_version_mismatch",
+                               document_ref=doc.document_ref)
 
     # 1. governor / kill switch — fail-closed, no call on refusal
     decision = governor.check(month, projected_cost_usd)
@@ -249,7 +257,6 @@ def run_event_call(doc: EventDocument, *, as_of: str, prompt_path: str,
     # 2. deterministic, secret-free per-document bundle
     bundle = build_document_bundle(doc, as_of=as_of)
     bundle_json = canonical_json(bundle)
-    prompt, prompt_sha = _prompt_text(prompt_path)
     # T-422: the hash (and the price-level check below) cover everything the model was
     # handed to read; with no exhibits this is the main document's text, as before.
     read_text = interpreted_text(doc)

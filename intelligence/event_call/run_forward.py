@@ -20,7 +20,8 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set
 
 from intelligence.analyst.cost_governor import CostGovernor
-from intelligence.event_call.eightk_body import (EX_FAILED, EX_NONE, EX_READ, ExhibitRead,
+from intelligence.event_call.eightk_body import (DOC_EMPTY, DOC_READ, EX_FAILED, EX_NONE,
+                                                 EX_PARTIAL, EX_READ, EX_TIMED_OUT, ExhibitRead,
                                                  fetch_8k_exhibits, fetch_8k_text)
 from intelligence.event_call.eightk_feed import EventDocument, new_documents, panel_status
 from intelligence.event_call.event_schema import rejection_code
@@ -57,8 +58,12 @@ class ForwardRunResult:
     reads_exhibits: bool = False
     n_exhibits_read: int = 0
     n_exhibits_none: int = 0
-    n_exhibits_failed: int = 0
+    n_exhibits_partial: int = 0          # some exhibits read, some not (review 2026-12-01)
+    n_exhibits_failed: int = 0           # none could be read
+    n_exhibits_empty: int = 0            # read, but >= 1 exhibit is images only (no text)
     exhibit_failed_reasons: Dict[str, int] = field(default_factory=dict)
+    # the first few incomplete reads, each saying which exhibits were read and which not
+    exhibit_incomplete: List[Dict[str, Any]] = field(default_factory=list)
 
 
 REASONS_SHOWN = 5        # causes named in a day's line; the rest are summed as "(other)"
@@ -138,28 +143,62 @@ def _attach_body(doc: EventDocument, fetch=fetch_8k_text,
 
 
 def _attach_exhibits(doc: EventDocument, fetch=fetch_8k_exhibits,
-                     cache: Optional[Dict[str, ExhibitRead]] = None) -> ExhibitRead:
+                     cache: Optional[Dict[str, ExhibitRead]] = None,
+                     deadline: Optional[float] = None) -> ExhibitRead:
     """T-422 — read and attach the filing's EX-99 exhibits; returns what that came to.
 
     Always attaches an outcome, a failure included: a failed read is an ``ExhibitRead`` that
     says so (it reaches the bundle, the row and the run's counts), never a missing one that
     would read as "no press release". ``cache`` is per run, keyed by accession — the items of
-    one filing share its exhibits, which are fetched once."""
+    one filing share its exhibits, which are fetched once. ``deadline`` is the run's time
+    budget as a ``time.monotonic()`` reading; a read it cuts short (``EX_TIMED_OUT``) is not
+    cached and not attached — the runner defers the document."""
     meta = doc.meta or {}
     cik, acc = meta.get("cik"), meta.get("accession")
     if cache is not None and acc in cache:
         ex = cache[acc]
     else:
         try:
-            ex = fetch(cik, acc, primary_document=meta.get("primary_document"))
+            ex = fetch(cik, acc, primary_document=meta.get("primary_document"),
+                       deadline=deadline)
         except Exception as e:   # noqa: BLE001 — an injected fetch that raises is a failure
             ex = ExhibitRead(EX_FAILED, f"error: {type(e).__name__}")
         if not isinstance(ex, ExhibitRead):
             ex = ExhibitRead(EX_FAILED, "error: the exhibit fetch returned no outcome")
+        if ex.status == EX_TIMED_OUT:
+            return ex
         if cache is not None and acc:
             cache[acc] = ex
     doc.exhibits = ex
     return ex
+
+
+def _incomplete(doc: EventDocument, ex: ExhibitRead) -> Dict[str, Any]:
+    """One incomplete read, for the register: which exhibits were read and which were not."""
+    return {"document_ref": doc.document_ref, "status": ex.status,
+            "read": [d.ref for d in ex.documents if d.status == DOC_READ],
+            "not_read": [f"{d.ref} ({d.status})" for d in ex.documents if d.status != DOC_READ]
+            or [ex.reason_code()]}
+
+
+EXHIBIT_INCOMPLETE_SHOWN = 5
+
+
+def prompt_header_problem(prompt_path: str, prompt_version: str) -> Optional[str]:
+    """None when the prompt file's first line IS ``prompt_version``; else why not.
+
+    Review 2026-12-01: a half-revert — ``prompt_version`` "event_interpreter/v3" with the v2
+    text — ran ok and labelled every row v3 (the input follows the version, the model read
+    the other text). The file names its own version on line 1; a call is made only when that
+    name and the label agree."""
+    try:
+        head = Path(prompt_path).read_text().splitlines()[:1]
+    except Exception as exc:   # noqa: BLE001 — an unreadable prompt is a refusal, not a raise
+        return f"prompt_unreadable: {type(exc).__name__}"
+    if not head or head[0].strip() != str(prompt_version):
+        return (f"prompt_version_mismatch: {prompt_path} says "
+                f"{(head[0].strip() if head else '')!r}, the call is labelled {prompt_version!r}")
+    return None
 
 
 def _within_date_floor(doc: EventDocument, floor: Optional[str]) -> bool:
@@ -237,7 +276,15 @@ def run_forward(as_of, *, model_call: ModelCall, governor: CostGovernor,
     if aod > today or (today - aod).days > max_lag_days:
         return ForwardRunResult(as_of_s, degraded=True,
                                 reason=f"refused:not_forward (as_of {as_of_s} vs today {today}, max_lag {max_lag_days}d)")
+    # Review 2026-12-01: the prompt file must name the version the rows will be labelled with
+    # (and so the input the documents are handed); a half-revert is refused before any fetch.
+    header = prompt_header_problem(prompt_path, prompt_version)
+    if header:
+        return ForwardRunResult(as_of_s, degraded=True, reason=f"refused:{header}",
+                                input_version=input_version_for(prompt_version),
+                                reads_exhibits=reads_exhibits(prompt_version))
     now_iso = now_iso or f"{as_of_s}T21:00:00"
+    deadline = t0 + float(time_budget_s) if time_budget_s is not None else None
     # T-331 item 6: the file_date floor defaults to `as_of − max_lag_days` — the same
     # forward-only window the run itself is bounded by, so a stale document can't be
     # paid for even once.
@@ -270,14 +317,28 @@ def run_forward(as_of, *, model_call: ModelCall, governor: CostGovernor,
                 res.statuses.append(f"no_body:{doc.document_ref}")
                 continue                         # no interpretable/NON-TRIVIAL body → no call
             if res.reads_exhibits and doc.source == "8k":
-                ex = _attach_exhibits(doc, fetch=exhibit_fetch, cache=exhibits)
+                ex = _attach_exhibits(doc, fetch=exhibit_fetch, cache=exhibits,
+                                      deadline=deadline)
+                if ex.status == EX_TIMED_OUT:
+                    # Review 2026-12-01: the time budget ran out between exhibit fetches. Half
+                    # a filing is not called: this document and the rest retry next run.
+                    res.n_deferred = len(docs) - i
+                    res.statuses.append(f"deferred:{res.n_deferred} (run time budget reached "
+                                        f"while reading the exhibits of {doc.document_ref})")
+                    break
                 if ex.status == EX_READ:
                     res.n_exhibits_read += 1
+                    res.n_exhibits_empty += any(d.status == DOC_EMPTY for d in ex.documents)
                 elif ex.status == EX_NONE:
                     res.n_exhibits_none += 1
-                else:                            # failed / partial / anything unrecognised
-                    res.n_exhibits_failed += 1
+                else:                            # partial / failed / anything unrecognised
+                    if ex.status == EX_PARTIAL:
+                        res.n_exhibits_partial += 1
+                    else:
+                        res.n_exhibits_failed += 1
                     exhibit_causes.append(f"{ex.status}:{ex.reason_code()}")
+                    if len(res.exhibit_incomplete) < EXHIBIT_INCOMPLETE_SHOWN:
+                        res.exhibit_incomplete.append(_incomplete(doc, ex))
             r = run_event_call(doc, as_of=as_of_s, prompt_path=prompt_path,
                                model_call=model_call, governor=governor,
                                model_id_requested=model_id_requested,
@@ -354,8 +415,11 @@ def pulse_step(as_of, *, model_call: Optional[ModelCall], governor: CostGovernor
         if r.reads_exhibits:
             # T-422: what reading the press-release exhibits came to, by document
             out.update(n_exhibits_read=r.n_exhibits_read, n_exhibits_none=r.n_exhibits_none,
+                       n_exhibits_partial=r.n_exhibits_partial,
                        n_exhibits_failed=r.n_exhibits_failed,
-                       exhibit_failed_reasons=r.exhibit_failed_reasons)
+                       n_exhibits_empty=r.n_exhibits_empty,
+                       exhibit_failed_reasons=r.exhibit_failed_reasons,
+                       exhibit_incomplete=r.exhibit_incomplete)
         if r.feed is not None:
             out.update(feed=r.feed, n_called=r.n_called, n_deferred=r.n_deferred)
         return out

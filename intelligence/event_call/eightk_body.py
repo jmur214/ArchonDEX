@@ -27,7 +27,7 @@ import re
 import time
 import urllib.error
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 import requests
 
@@ -127,14 +127,39 @@ EXHIBIT_MAX_DOCS = 4
 # Filing-level outcomes. NONE is said only of a document list that was fetched, parsed and
 # found to hold the filing's primary document: a list that could not be read is FAILED.
 EX_READ, EX_NONE, EX_PARTIAL, EX_FAILED = "read", "none", "partial", "failed"
-EX_FAILURES = frozenset({EX_PARTIAL, EX_FAILED})
+# The run's time budget ran out part-way (review 2026-12-01): the read is not finished, so the
+# runner DEFERS the document to its next run instead of calling it on half a filing.
+EX_TIMED_OUT = "timed_out"
+EX_FAILURES = frozenset({EX_PARTIAL, EX_FAILED, EX_TIMED_OUT})
 # Per-exhibit outcomes.
-DOC_READ, DOC_EMPTY = "read", "empty"                    # fetched; text present / no text
+DOC_READ = "read"                                        # fetched, text handed on
+DOC_EMPTY = "empty"                                      # fetched, no readable text (images only)
 DOC_FETCH_FAILED = "fetch_failed"                        # listed, and the GET failed
 DOC_NOT_TEXT = "not_text"                                # listed, not an HTML/text document
 DOC_UNSAFE_NAME = "unsafe_name"                          # a filename this module refuses to put in a URL
 DOC_OVER_LIMIT = "over_doc_limit"                        # past EXHIBIT_MAX_DOCS: not fetched
+DOC_OVER_CAP = "over_char_cap"                           # the character cap was spent: not fetched
 _DOC_UNREAD_FAILURES = frozenset({DOC_FETCH_FAILED, DOC_NOT_TEXT, DOC_UNSAFE_NAME})
+
+# EDGAR serves each document of a filing inside its SGML wrapper: "<DOCUMENT>\n<TYPE>EX-99.1\n
+# <SEQUENCE>2\n<FILENAME>…\n<DESCRIPTION>…\n<TEXT>" before the HTML and "</TEXT>\n</DOCUMENT>"
+# after it. Converted, the wrapper alone is 45-51 characters ("EX-99.1 2 udr-ex99d1.htm EX-99.1"),
+# so an exhibit of nothing but images (UDR 0000074208-26-000090: one EX-99.1, 43 <img> tags)
+# measured as a 45-character READ exhibit and a v3 call judged a deck it never saw (review
+# 2026-12-01). The wrapper is stripped before anything is measured.
+_SGML_HEAD = re.compile(r"\A\s*(?:<DOCUMENT>\s*)?(?:<(?:TYPE|SEQUENCE|FILENAME|DESCRIPTION)>"
+                        r"[^\n<]*\s*)+(?:<TEXT>\s*)?", re.I)
+_SGML_TAIL = re.compile(r"\s*</TEXT>\s*(?:</DOCUMENT>\s*)?\Z", re.I)
+_IMG = re.compile(r"<img\b", re.I)
+# An exhibit that carries images and less readable text than this is EMPTY: what it shows is
+# in the images, which the model cannot see. (A real press release is thousands of
+# characters; an image deck converts to a page number or a caption.)
+MIN_TEXT_CHARS_BESIDE_IMAGES = 200
+
+
+def strip_sgml_wrapper(raw: str) -> str:
+    """The document without EDGAR's SGML wrapper (unchanged when it has none)."""
+    return _SGML_TAIL.sub("", _SGML_HEAD.sub("", raw or "", count=1), count=1)
 
 _EX99 = re.compile(r"EX-99(?:\.[0-9A-Z()\-]+)*", re.I)    # EX-99, EX-99.1, EX-99.01, EX-99.2 ...
 _TEXT_SUFFIXES = (".htm", ".html", ".txt")
@@ -182,14 +207,16 @@ class ExhibitDoc:
     status: str                    # DOC_* above
     chars: Optional[int] = None    # full text length after conversion; None = not fetched
     chars_read: int = 0            # how much of it is handed to the model
-    truncated: bool = False        # cut by the cap, or not fetched by the document limit
+    truncated: bool = False        # cut by the cap, or not fetched (document limit / cap spent)
     text: str = ""
+    images: int = 0                # <img> tags in the document (0 when not fetched)
 
     def record(self) -> Dict[str, Any]:
         """The ledger's view: everything but the text."""
         return {"ref": self.ref, "role": "exhibit", "type": self.type,
                 "sequence": self.sequence, "status": self.status, "chars": self.chars,
-                "chars_read": self.chars_read, "truncated": self.truncated}
+                "chars_read": self.chars_read, "truncated": self.truncated,
+                "images": self.images}
 
 
 @dataclass
@@ -226,25 +253,39 @@ def _exhibit_failure(status: str, reason: str) -> ExhibitRead:
 def fetch_8k_exhibits(cik, accession: str, *, primary_document: Optional[str] = None,
                       session: Optional[requests.Session] = None,
                       max_chars: int = EXHIBIT_MAX_CHARS,
-                      max_docs: int = EXHIBIT_MAX_DOCS) -> ExhibitRead:
+                      max_docs: int = EXHIBIT_MAX_DOCS,
+                      deadline: Optional[float] = None,
+                      clock: Callable[[], float] = time.monotonic) -> ExhibitRead:
     """Read the EX-99.* exhibits of one 8-K. Never raises; every failure is a stated outcome.
 
     One GET for the document list, then one per EX-99 document (up to ``max_docs``), all
-    through ``_get``. The text of each is ``_html_to_text`` of the document, as for the body;
-    ``max_chars`` is shared across the exhibits in filing order, and each exhibit records its
-    full length, the length handed on and whether it was cut."""
+    through ``_get``. Each document loses EDGAR's SGML wrapper, then is ``_html_to_text`` as
+    for the body; one with images and under ``MIN_TEXT_CHARS_BESIDE_IMAGES`` characters of text
+    is EMPTY. ``max_chars`` is shared across the exhibits in filing order, each exhibit records
+    its full length, the length handed on and whether it was cut, and once it is spent no
+    further exhibit is fetched. ``deadline`` (a ``clock()`` reading) is checked before every
+    GET; past it the read stops as ``EX_TIMED_OUT``."""
     try:
         return _fetch_8k_exhibits(cik, accession, primary_document=primary_document,
-                                  session=session, max_chars=max_chars, max_docs=max_docs)
+                                  session=session, max_chars=max_chars, max_docs=max_docs,
+                                  deadline=deadline, clock=clock)
     except Exception as exc:   # noqa: BLE001 — a failure is a stated outcome, never a raise
         return _exhibit_failure(EX_FAILED, f"error: {type(exc).__name__}")
 
 
+def _timed_out(deadline: Optional[float], clock: Callable[[], float]) -> bool:
+    return deadline is not None and clock() > deadline
+
+
 def _fetch_8k_exhibits(cik, accession: str, *, primary_document: Optional[str],
                        session: Optional[requests.Session], max_chars: int,
-                       max_docs: int) -> ExhibitRead:
+                       max_docs: int, deadline: Optional[float] = None,
+                       clock: Callable[[], float] = time.monotonic) -> ExhibitRead:
     if cik is None or not accession:
         return _exhibit_failure(EX_FAILED, "no_accession: the row names no filing")
+    if _timed_out(deadline, clock):
+        return _exhibit_failure(EX_TIMED_OUT, "time_budget: the run's time budget ran out "
+                                              "before the document list was fetched")
     page = _get(index_headers_url(cik, accession), session=session)
     if page is None:
         return _exhibit_failure(EX_FAILED, "index_fetch_failed: the filing's document list "
@@ -280,19 +321,29 @@ def _fetch_8k_exhibits(cik, accession: str, *, primary_document: Optional[str],
                        description=d["description"], status=DOC_READ)
         if i >= max_docs:
             e.status, e.truncated = DOC_OVER_LIMIT, True
+        elif left <= 0:
+            # review 2026-12-01: once the cap is spent no further exhibit is fetched (an
+            # 84,529-character EX-99.3 was downloaded and converted to hand on 0 of it)
+            e.status, e.truncated = DOC_OVER_CAP, True
         elif not _SAFE_FILENAME.fullmatch(e.ref) or ".." in e.ref:
             e.status = DOC_UNSAFE_NAME
         elif not e.ref.lower().endswith(_TEXT_SUFFIXES):
             e.status = DOC_NOT_TEXT
+        elif _timed_out(deadline, clock):
+            out.append(e)
+            return ExhibitRead(EX_TIMED_OUT, f"time_budget: the run's time budget ran out "
+                                             f"before {e.ref} was fetched", out, copies)
         else:
             body = _get(base + e.ref, session=session)
             if body is None:
                 e.status = DOC_FETCH_FAILED
             else:
-                text = _html_to_text(body) or ""
-                e.chars = len(text)
-                if not text.strip():
-                    e.status = DOC_EMPTY
+                raw = strip_sgml_wrapper(body)
+                text = _html_to_text(raw) or ""
+                e.chars, e.images = len(text), len(_IMG.findall(raw))
+                if not text.strip() or (e.images and
+                                        len(text.strip()) < MIN_TEXT_CHARS_BESIDE_IMAGES):
+                    e.status = DOC_EMPTY             # nothing the model can read
                 else:
                     e.chars_read = min(len(text), left)
                     e.text = text[:e.chars_read]

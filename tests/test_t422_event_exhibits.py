@@ -151,11 +151,16 @@ def test_the_cap_is_shared_across_exhibits_in_filing_order(monkeypatch):
     assert got.truncated and got.chars_read == 100 and got.status == eb.EX_READ
 
 
-def test_an_exhibit_after_the_cap_is_spent_records_its_length_and_reads_nothing(monkeypatch):
-    got = _read(monkeypatch, {IDX: STANDARD, "ex991.htm": _html("a" * 100),
-                              "ex992.htm": _html("b" * 40)}, max_chars=100)
-    assert [(d.chars, d.chars_read, d.truncated) for d in got.documents] == [
-        (100, 100, False), (40, 0, True)]
+def test_once_the_cap_is_spent_no_further_exhibit_is_fetched(monkeypatch):
+    """Review 2026-12-01 (MINOR 4): an 84,529-character EX-99.3 was downloaded and converted to
+    hand on 0 of it. Past the cap an exhibit is listed (over_char_cap, truncated), not fetched."""
+    fake = _Sec({IDX: STANDARD, "ex991.htm": _html("a" * 100), "ex992.htm": _html("b" * 40)})
+    monkeypatch.setattr(eb, "_get", fake)
+    got = eb.fetch_8k_exhibits(CIK, ACC, primary_document=MAIN, max_chars=100)
+    assert [(d.status, d.chars, d.chars_read, d.truncated) for d in got.documents] == [
+        ("read", 100, 100, False), ("over_char_cap", None, 0, True)]
+    assert not any(u.endswith("/ex992.htm") for u in fake.urls)
+    assert got.status == eb.EX_READ and not got.fetch_failed
 
 
 def test_the_text_is_converted_the_way_the_body_is(monkeypatch):
@@ -338,7 +343,8 @@ def test_the_prompt_log_stamps_v3_with_its_hash_and_every_required_field():
 
 def test_the_v3_prompt_names_every_status_the_module_emits():
     v3 = " ".join((PROMPTS / "v3.txt").read_text().split())
-    for status in (eb.EX_READ, eb.EX_NONE, eb.EX_PARTIAL, eb.EX_FAILED, eb.DOC_OVER_LIMIT):
+    for status in (eb.EX_READ, eb.EX_NONE, eb.EX_PARTIAL, eb.EX_FAILED, eb.DOC_OVER_LIMIT,
+                   eb.DOC_OVER_CAP, eb.DOC_EMPTY):
         assert f'"{status}"' in v3, status
     for key in ("document_text", "exhibits", "exhibits_status", "truncated", "status", "text"):
         assert f'"{key}"' in v3, key
@@ -513,7 +519,7 @@ def _run(tmp_path, version: str, exhibit_fetch, model: Optional[_Model] = None):
 def test_the_runner_reads_a_filings_exhibits_once_for_all_its_items(tmp_path):
     calls: List[tuple] = []
 
-    def fetch(cik, acc, *, primary_document=None):
+    def fetch(cik, acc, *, primary_document=None, **kw):
         calls.append((cik, acc, primary_document))
         return _ex("Revenue rose 18%.")
     out, rows, model = _run(tmp_path, "v3", fetch)
@@ -532,10 +538,11 @@ def test_a_failed_exhibit_read_is_called_flagged_and_reported(tmp_path):
     assert out["exhibit_failed_reasons"] == {"index_fetch_failed (failed)": 2}
     assert all(r["event_call"]["inputs"]["exhibit_fetch_failed"] for r in rows)
     problems = " | ".join(sr.event_interpreter_problems(out))
-    assert "the EX-99 exhibits of 2 of 2 document(s) could not be read" in problems
+    assert "no EX-99 exhibit could be read for 2 of 2 document(s)" in problems
+    assert "interpreted on the main document alone" in problems
     assert "index_fetch_failed (failed) ×2" in problems
     line = sr.event_feed_line(out)
-    assert "exhibits=read:0/none:0/failed:2" in line
+    assert "exhibits=read:0/none:0/partial:0/failed:2" in line
     assert "exhibit_failed_reasons={'index_fetch_failed (failed)': 2}" in line
     assert set(sr.EVENT_OUTCOME_KEYS) >= {"input_version", "n_exhibits_read", "n_exhibits_none",
                                           "n_exhibits_failed", "exhibit_failed_reasons"}
@@ -594,3 +601,175 @@ def test_the_run_result_carries_the_input_version_even_with_no_documents(tmp_pat
                     raw_dir=str(tmp_path / "raw"), ledger_path=tmp_path / "l.jsonl",
                     panel_path=_panel(tmp_path, items="9.01"), today=dt.date(2026, 11, 24))
     assert (r.n_documents, r.input_version, r.reads_exhibits) == (0, "8k_main+ex99/v1", True)
+
+
+# ══ review by execution, 2026-12-01 ═══════════════════════════════════════════════════════════
+def _wrapped(doc_type: str, seq: int, name: str, html: str) -> str:
+    """A document as EDGAR's Archives serve it: inside its SGML wrapper (seen live on UDR)."""
+    return (f"<DOCUMENT>\n<TYPE>{doc_type}\n<SEQUENCE>{seq}\n<FILENAME>{name}\n"
+            f"<DESCRIPTION>{doc_type}\n<TEXT>\n{html}\n</TEXT>\n</DOCUMENT>\n")
+
+
+# UDR 0000074208-26-000090's only exhibit: 43 slide images and a caption
+DECK = ("<html><body>" + "".join(f'<p><img src="slide{i}.jpg"></p>' for i in range(43))
+        + "<p>Exhibit 99.1</p></body></html>")
+ONE_EX = _page(_block("8-K", 1, MAIN), _block("EX-99.1", 2, "x.htm"))
+
+
+def test_REQUIRED_1_an_image_only_exhibit_is_empty_never_read(monkeypatch):
+    """The SGML wrapper alone converts to ~45 characters; with it counted, an exhibit of 43
+    images came back READ and a v3 call judged a deck it never saw. Reversions caught: no
+    wrapper strip (chars counts the wrapper); no image rule (the caption reads as READ)."""
+    got = _read(monkeypatch, {IDX: ONE_EX, "x.htm": _wrapped("EX-99.1", 2, "x.htm", DECK)})
+    d = got.documents[0]
+    assert (d.status, d.chars_read, d.text, d.images) == ("empty", 0, "", 43)
+    assert d.chars == len("Exhibit 99.1")                    # the wrapper is not text
+    assert got.status == eb.EX_READ and d.record()["images"] == 43
+
+
+def test_REQUIRED_1_a_wrapper_with_nothing_inside_is_empty(monkeypatch):
+    got = _read(monkeypatch, {IDX: ONE_EX,
+                              "x.htm": _wrapped("EX-99.1", 2, "x.htm", "<html><body></body></html>")})
+    assert (got.documents[0].status, got.documents[0].chars) == ("empty", 0)
+
+
+def test_REQUIRED_1_the_wrapper_never_reaches_the_text_and_short_prose_stays_read(monkeypatch):
+    got = _read(monkeypatch, {IDX: ONE_EX, "x.htm": _wrapped(
+        "EX-99.1", 2, "x.htm", _html("Buy-back notification: 1,000 shares."))})
+    d = got.documents[0]
+    assert (d.status, d.text) == ("read", "Buy-back notification: 1,000 shares.")
+    assert eb.strip_sgml_wrapper("<html>plain</html>") == "<html>plain</html>"   # unwrapped: as is
+
+
+def test_REQUIRED_1_an_empty_exhibit_is_counted_and_shown_to_the_model_as_empty(tmp_path):
+    deck = eb.ExhibitRead(eb.EX_READ, "", [eb.ExhibitDoc("x.htm", "EX-99.1", 2, "PR", eb.DOC_EMPTY,
+                                                         12, 0, False, "", 43)])
+    out, rows, model = _run(tmp_path, "v3", lambda cik, acc, **kw: deck)
+    assert out["n_exhibits_empty"] == 2 and out["n_exhibits_read"] == 2
+    assert "exhibits_empty=2" in sr.event_feed_line(out)
+    assert model.bundles[0]["exhibits"] == [{"document": "x.htm", "type": "EX-99.1",
+                                            "description": "PR", "status": "empty",
+                                            "truncated": False, "text": ""}]
+    assert rows[0]["event_call"]["inputs"]["documents"][1]["images"] == 43
+
+
+# ── REQUIRED 2: the $20 event line, through the real pulse ─────────────────────────────────
+PULSE_DAY = "2026-11-24"
+
+
+def _pulse(tmp_path, monkeypatch, spent: float):
+    """`run_intel_pulse` as the daily run calls it, with the month already spent to `spent`
+    on the shared ledger; returns the prompts the model was asked, by their version line."""
+    import pandas as pd
+    import intelligence.analyst.anthropic_adapter as aa
+    import paper_trader.intel_pulse as ip
+    monkeypatch.chdir(CHECKOUT)
+    alt = tmp_path / "data/macro_data/alt"
+    alt.mkdir(parents=True)
+    pd.DataFrame([{"ticker": "ACME", "cik": CIK, "accession": ACC, "filing_date": PULSE_DAY,
+                   "acceptance_dt": f"{PULSE_DAY}T12:00:00.000Z", "items": "2.02,9.01",
+                   "primary_document": MAIN}]).to_parquet(alt / "edgar_8k_items.parquet")
+    led = tmp_path / ip.SPEND_LEDGER
+    led.parent.mkdir(parents=True)
+    led.write_text(json.dumps({"ts": f"{PULSE_DAY}T09:00:00", "cost_usd": spent}) + "\n")
+    monkeypatch.setattr(eb, "_get", _Sec({MAIN: _html(_doc().text), IDX: ONE_EX,
+                                          "x.htm": _html("Revenue rose 18%.")}))
+    asked: List[str] = []
+
+    def model(prompt: str, bundle_json: str, max_out: int) -> Dict[str, Any]:
+        asked.append(prompt.splitlines()[0] if prompt else "")
+        return {"text": "not json", "model_id_served": "m",
+                "usage": {"input_tokens": 1, "output_tokens": 1, "cost_usd": 0.001}}
+    monkeypatch.setattr(ip, "_model_call_or_none", lambda tier, settings: model)
+    monkeypatch.setattr(ip, "_scan_model_call_or_none", lambda settings: None)
+    monkeypatch.setattr(aa, "make_agentic_call", lambda *a, **k: (
+        lambda *a2, **k2: (_ for _ in ()).throw(RuntimeError("no agentic model here"))))
+    res = ip.run_intel_pulse(PULSE_DAY, portfolios={"sleeve": {}}, allowlist=["SPY"],
+                             root=str(tmp_path), now_iso=f"{PULSE_DAY}T13:00:00",
+                             load_panel=lambda *a, **k: pd.DataFrame(
+                                 columns=["created_at", "symbols", "headline", "content"]))
+    return res, asked
+
+
+def test_REQUIRED_2_the_event_desk_stops_at_its_20_dollar_line_and_the_analyst_does_not(
+        tmp_path, monkeypatch):
+    """$19.95 spent: the analyst steps (the $30 line) still run; the event desk ($30 less the
+    $10 reserve, checked at its projected $0.10) is refused before the model is asked.
+    Reversions caught: EVENT_BUDGET_RESERVE_USD = 0; the event step on the shared governor;
+    _PROJ_EVENT = 0 (each lets the event call through)."""
+    res, asked = _pulse(tmp_path, monkeypatch, spent=19.95)
+    assert any(a and not a.startswith("event_interpreter/") for a in asked)   # analyst ran
+    assert not any(a.startswith("event_interpreter/") for a in asked), asked
+    assert res.event["skipped_reasons"] == {"budget_breach": 1}, res.event
+    assert res.event["n_called"] == 0
+
+
+def test_REQUIRED_2_below_its_line_the_event_desk_is_asked(tmp_path, monkeypatch):
+    res, asked = _pulse(tmp_path, monkeypatch, spent=19.80)        # 19.80 + 0.10 <= 20
+    assert "event_interpreter/v3" in asked and res.event["n_called"] == 1, res.event
+
+
+# ── MINOR 3: a half-revert is refused ─────────────────────────────────────────────────────
+def test_MINOR_3_a_v3_label_on_the_v2_text_is_refused_before_any_fetch(tmp_path):
+    import datetime as dt
+    fetched: List[str] = []
+    model = _Model()
+    r = run_forward(AS_OF, model_call=model, governor=_gov(tmp_path),
+                    prompt_path=str(PROMPTS / "v2.txt"), model_id_requested="m",
+                    prompt_version="event_interpreter/v3", projected_cost_usd=0.01,
+                    raw_dir=str(tmp_path / "raw"), ledger_path=tmp_path / "l.jsonl",
+                    panel_path=_panel(tmp_path), today=dt.date(2026, 11, 24),
+                    body_fetch=lambda *a, **k: fetched.append("body") or _doc().text,
+                    exhibit_fetch=lambda *a, **k: fetched.append("ex") or _ex("x"))
+    assert r.degraded and r.reason.startswith("refused:prompt_version_mismatch"), r.reason
+    assert fetched == [] and model.bundles == [] and not (tmp_path / "l.jsonl").exists()
+
+
+def test_MINOR_3_the_service_itself_refuses_a_label_its_prompt_file_does_not_carry(tmp_path):
+    model = _Model()
+    res = es.run_event_call(_doc(exhibits=_ex("Revenue rose 18%.")), as_of=AS_OF,
+                            prompt_path=str(PROMPTS / "v2.txt"), model_call=model,
+                            governor=_gov(tmp_path), model_id_requested="m",
+                            prompt_version="event_interpreter/v3", projected_cost_usd=0.01,
+                            raw_dir=str(tmp_path / "raw"), ledger_path=tmp_path / "l.jsonl")
+    assert res.status == "skipped:prompt_version_mismatch" and model.bundles == []
+    assert not (tmp_path / "spend.jsonl").exists()
+
+
+# ── MINOR 4: the time budget between exhibit fetches ──────────────────────────────────────
+def test_MINOR_4_the_time_budget_is_checked_before_every_exhibit_fetch(monkeypatch):
+    now = [0.0]
+
+    class _Slow(_Sec):
+        def __call__(self, url: str, **kw: Any):
+            now[0] += 10.0                                   # each GET takes 10 s
+            return super().__call__(url, **kw)
+    fake = _Slow({IDX: STANDARD, "ex991.htm": _html("release"), "ex992.htm": _html("deck")})
+    monkeypatch.setattr(eb, "_get", fake)
+    got = eb.fetch_8k_exhibits(CIK, ACC, primary_document=MAIN, deadline=15.0,
+                               clock=lambda: now[0])
+    # list at t=0, EX-99.1 at t=10 (<= 15), EX-99.2 would start at t=20 (> 15): stopped
+    assert got.status == eb.EX_TIMED_OUT and got.reason_code() == "time_budget"
+    assert [u.rsplit("/", 1)[-1] for u in fake.urls] == [IDX, "ex991.htm"]
+
+
+def test_MINOR_4_a_read_the_time_budget_cut_short_defers_the_document(tmp_path):
+    cut = eb.ExhibitRead(eb.EX_TIMED_OUT, "time_budget: ran out before ex992.htm")
+    out, rows, model = _run(tmp_path, "v3", lambda cik, acc, **kw: cut)
+    assert model.bundles == [] and rows == [] and out["n_called"] == 0
+    assert out["n_deferred"] == 2                    # both items retry on the next run
+    assert any("deferred" in p for p in sr.event_interpreter_problems(out))
+
+
+# ── MINOR 5: a partial read says what was read ────────────────────────────────────────────
+def test_MINOR_5_a_partial_read_names_the_exhibits_read_and_not_read(tmp_path):
+    part = eb.ExhibitRead(eb.EX_PARTIAL, "exhibit_fetch_failed: ex992.htm", [
+        eb.ExhibitDoc("ex991.htm", "EX-99.1", 2, "PR", eb.DOC_READ, 7, 7, False, "Release"),
+        eb.ExhibitDoc("ex992.htm", "EX-99.2", 3, "CFO", eb.DOC_FETCH_FAILED)])
+    out, rows, _ = _run(tmp_path, "v3", lambda cik, acc, **kw: part)
+    assert (out["n_exhibits_partial"], out["n_exhibits_failed"]) == (2, 0)
+    problems = " | ".join(sr.event_interpreter_problems(out))
+    assert "were read only in part" in problems
+    assert "read ex991.htm, not read ex992.htm (fetch_failed)" in problems
+    assert "main document alone" not in problems and "without them" not in problems
+    assert "exhibits=read:0/none:0/partial:2/failed:0" in sr.event_feed_line(out)
