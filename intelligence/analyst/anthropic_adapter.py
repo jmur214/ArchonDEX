@@ -130,6 +130,11 @@ def make_model_call(tier_name: str = "daily", *,
                 "output_tokens": int(usage.get("output_tokens", 0) or 0),
                 "cost_usd": _cost_usd(usage, tier),
             },
+            # T-427: the API's own verdict on why the reply ended. "max_tokens"
+            # is the one fact that tells a reply CUT OFF at the output cap from a
+            # malformed one; without it the constrained analyst filed three
+            # truncated notes as `invalid:not_json` (10-15, 11-03, 12-02).
+            "stop_reason": data.get("stop_reason"),
         }
 
     return call

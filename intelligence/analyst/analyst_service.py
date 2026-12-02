@@ -31,7 +31,8 @@ from intelligence.analyst.context_builder import build_bundle, bundle_sha256, ca
 from intelligence.analyst.cost_governor import CostGovernor
 from intelligence.analyst.note_schema import validate_note
 
-# model_call(prompt_text, bundle_json, max_output_tokens) -> {"text","model_id_served","usage"}
+# model_call(prompt_text, bundle_json, max_output_tokens)
+#   -> {"text","model_id_served","usage","stop_reason"}   (stop_reason may be absent/None)
 ModelCall = Callable[[str, str, int], Dict[str, Any]]
 
 
@@ -81,6 +82,17 @@ def _loads_lenient(text: str):
         s = s[i:]
     obj, _ = _json.JSONDecoder().raw_decode(s)
     return obj
+
+
+def _unparseable_status(text: Optional[str], stop_reason: Optional[str]) -> str:
+    """T-427: name WHY a reply did not parse. A reply cut off at the output cap and
+    a malformed one need opposite fixes (more budget vs. a prompt/schema problem);
+    both used to read ``invalid:not_json``. Truncated = the provider says it stopped
+    at ``max_tokens`` OR the text opens more ``{`` than it closes — the same rule
+    the agentic arm has applied since T-360. Either label voids the note."""
+    t = text or ""
+    truncated = (t.count("{") > t.count("}")) or str(stop_reason or "") == "max_tokens"
+    return "invalid:truncated" if truncated else "invalid:not_json"
 
 
 def _filter_actions(raw_actions: List[dict], allowlist: set) -> "tuple[List[dict], List[dict]]":
@@ -140,6 +152,9 @@ def run_daily_note(as_of, *, portfolios, allowlist, prompt_path,
     Path(raw_path).write_text(json.dumps(
         {"as_of": bundle["as_of"], "response": resp.get("text", ""),
          "model_id_served": resp.get("model_id_served"),
+         # T-427: the API's own stop verdict — "max_tokens" makes a cut-off
+         # reply diagnosable from the archive at a glance
+         "stop_reason": resp.get("stop_reason"),
          "input_bundle_sha256": bundle_sha256(bundle)}, default=str))
 
     # record spend regardless of validity (the call happened)
@@ -150,7 +165,10 @@ def run_daily_note(as_of, *, portfolios, allowlist, prompt_path,
     try:
         payload = _loads_lenient(resp.get("text", ""))
     except Exception:
-        return AnalystResult(None, "invalid:not_json", raw_path=raw_path)
+        # T-427: `invalid:truncated` or `invalid:not_json` — NO note either way
+        return AnalystResult(
+            None, _unparseable_status(resp.get("text", ""), resp.get("stop_reason")),
+            raw_path=raw_path)
 
     # Security gate BEFORE body validation: a hypothetical_action targeting a
     # REAL account (account != "shadow") is the one action-level violation that
