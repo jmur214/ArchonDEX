@@ -166,22 +166,28 @@ def test_near_tied_x_group_the_way_scikit_learn_groups_them(x):
 
 
 def _records(n: int, seed: int = 0) -> list[dict]:
-    """A resolved-prediction history in serial order, probabilities rounded to 0.05."""
+    """A resolved-prediction history, probabilities rounded to 0.05. Row i resolves on
+    day i (28-day months) and was written 0–41 days before (T-426: the note date decides
+    which outcomes were known, so it varies here, and the look-ahead would show)."""
     rng = np.random.default_rng(seed)
     p = np.clip(np.round(rng.random(n) / 0.05) * 0.05, 0.05, 0.95)
     o = (rng.random(n) < 0.3 + 0.4 * p).astype(int)
+    lag = rng.integers(0, 42, n)
+    resolve = [pd.Timestamp(f"2026-{1 + i // 28:02d}-{1 + i % 28:02d}") for i in range(n)]
     return [{"prediction_id": f"p{i:04d}", "probability": float(p[i]), "outcome": int(o[i]),
-             "resolvable": True, "resolve_date": f"2026-{1 + i // 28:02d}-{1 + i % 28:02d}"}
+             "resolvable": True, "resolve_date": resolve[i].date().isoformat(),
+             "note_date": (resolve[i] - pd.Timedelta(days=int(lag[i]))).date().isoformat()}
             for i in range(n)]
 
 
 def test_the_walk_forward_recalibration_matches_the_scikit_learn_version():
-    """The production function against the implementation it replaces, row for row."""
+    """The production function against scikit-learn, row for row, with each row's history
+    built the naive way: every OTHER row resolved strictly before its note date (T-426)."""
     iso_mod = pytest.importorskip("sklearn.isotonic")
     ordered = eh._order(_records(220, seed=3))
     want = []
-    for i, r in enumerate(ordered):                      # the pre-T-419 body, verbatim
-        hist = ordered[:i]
+    for r in ordered:
+        hist = [h for h in ordered if h is not r and h["resolve_date"] < r["note_date"]]
         if len(hist) >= eh.MIN_RECAL_HISTORY:
             iso = iso_mod.IsotonicRegression(out_of_bounds="clip", y_min=0.0, y_max=1.0)
             iso.fit([h["probability"] for h in hist], [h["outcome"] for h in hist])
