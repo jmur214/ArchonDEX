@@ -18,7 +18,7 @@ from typing import Any, Optional
 
 from intelligence.analyst.eval_harness import (
     EVAL_METHOD_VERSION, _block_boot_ci_low, _date_problem, _days, _g1_pool,
-    _note_date_bound, _recalibrate_inplace, summarize,
+    _note_date_bound, _recalibrate_inplace, _require_recalibrated, summarize,
 )
 
 # T-426: verdicts that never declare a winner. A tie, an unplaceable row, or too few
@@ -102,11 +102,7 @@ def _paired_brier_diff(pairs: list[tuple[dict, dict]], use_recal: bool = False,
     ``use_recal`` a row that was never recalibrated RAISES (it used to be scored on its
     raw probability without a word)."""
     def p(r):
-        if not use_recal:
-            return r["probability"]
-        if "_recal_prob" not in r:
-            raise ValueError(f"fleet A/B: row {r.get('prediction_id')!r} was never recalibrated")
-        return r["_recal_prob"]
+        return r["_recal_prob"] if use_recal else r["probability"]
     usable = []
     for a, b in pairs:
         ba, bb_ = a.get("baseline_implied"), b.get("baseline_implied")
@@ -125,6 +121,8 @@ def _paired_brier_diff(pairs: list[tuple[dict, dict]], use_recal: bool = False,
                 "verdict": INCONCLUSIVE_UNPLACEABLE,
                 "reason": f"{n_unplaceable} pair(s) hold a row with an unreadable note or "
                           f"resolve date; no bound over the rest", "clears": False}
+    if use_recal:
+        _require_recalibrated([r for ab in usable for r in ab], "fleet A/B")
     d = [((p(a) - a["outcome"]) ** 2) - ((p(b) - b["outcome"]) ** 2) for a, b in usable]
     mean = sum(d) / len(d)
     windows = [_pair_days(a, b) for a, b in usable]
@@ -184,7 +182,10 @@ def ab_constrained_vs_agentic(constrained: list[dict], agentic: list[dict]) -> d
     from both arms — and counted (``n_excluded_bad_date`` per arm, ``pairs_lost_bad_date``).
     ANY such drop makes the verdict INCONCLUSIVE_UNPLACEABLE_ROWS with an
     ``unplaceable_reason``: before this, the dropped row silently fell back to its raw
-    probability in the recalibrated A/B and moved the result with no flag."""
+    probability in the recalibrated A/B and moved the result with no flag.
+
+    Under any INCONCLUSIVE verdict, ``raw`` and ``recalibrated`` keep their numbers and
+    their own verdicts but carry ``clears: False`` and ``overridden_by`` (round 3)."""
     pool_c, ex_c = _g1_pool(constrained)
     pool_a, ex_a = _g1_pool(agentic)
     n_excluded = {"constrained": sum(ex_c.values()), "agentic": sum(ex_a.values())}
@@ -217,6 +218,13 @@ def ab_constrained_vs_agentic(constrained: list[dict], agentic: list[dict]) -> d
         unplaceable_reason = (f"rows with an unreadable note or resolve date dropped: "
                               f"constrained {n_excluded['constrained']} {ex_c}, agentic "
                               f"{n_excluded['agentic']} {ex_a}; {pairs_lost} pair(s) lost")
+    if str(verdict).startswith("INCONCLUSIVE"):
+        # T-426 round 3: an INCONCLUSIVE verdict (drift, an information boundary, a dropped
+        # row, too few windows) is not undone by a sub-result that "wins" — the sub-results
+        # keep their numbers and their own verdict, but clear nothing and name the override.
+        for sub in (raw, recal):
+            sub["clears"] = False
+            sub["overridden_by"] = verdict
     tie_break = ("keep_constrained (tie → less attack surface + cost)"
                  if verdict in ("NO_DIFFERENCE_PROVEN", "INSUFFICIENT",
                                 "INCONCLUSIVE_DRIFTED_SETS",

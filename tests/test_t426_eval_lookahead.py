@@ -558,7 +558,7 @@ def test_a_dropped_row_makes_the_fleet_ab_inconclusive(arm):
 def test_the_fleet_recalibrated_diff_refuses_a_row_never_recalibrated():
     pairs = fs.matched_pairs(_ab_arm("analyst_constrained", 60, _flat),
                              _ab_arm("analyst_agentic", 60, _sharp))
-    with pytest.raises(ValueError, match="never recalibrated"):
+    with pytest.raises(ValueError, match=r"fleet A/B: 120 of 120 row\(s\) were never recalibrated"):
         fs._paired_brier_diff(pairs, use_recal=True)
 
 
@@ -595,3 +595,138 @@ def test_the_fleet_table_says_which_method_scored_it():
     assert row["eval_method_version"] == "t426/v2"
     assert row["n_excluded_bad_date"] == 1 and row["degraded"] is True
     assert "1 scoreable row(s)" in row["degraded_reason"]
+
+
+# ── 9. round 3 ─────────────────────────────────────────────────────────────────────────
+@pytest.mark.parametrize("case", ["unplaceable", "drifted"])
+def test_an_inconclusive_ab_leaves_no_sub_result_clearing(case):
+    """Item 1, the reviewer's case: one agentic row dated "soon". The top verdict is
+    INCONCLUSIVE, and the raw and recalibrated sub-results — B_WINS on their own numbers —
+    keep those numbers but clear nothing and name the override. The same for drift (120
+    questions an arm, 55 shared: at least 50 pairs, but under half the smaller pool)."""
+    n = 60 if case == "unplaceable" else 120
+    con = _ab_arm("analyst_constrained", n, _flat)
+    agt = _ab_arm("analyst_agentic", n, _sharp)
+    if case == "unplaceable":
+        agt[7]["note_date"] = "soon"
+        want = "INCONCLUSIVE_UNPLACEABLE_ROWS"
+    else:
+        for r in agt[55:]:
+            r["resolver"] = {**r["resolver"], "symbol": "X" + r["resolver"]["symbol"]}
+        want = "INCONCLUSIVE_DRIFTED_SETS"
+    r = fs.ab_constrained_vs_agentic(con, agt)
+    assert r["verdict"] == want
+    for sub in (r["raw"], r["recalibrated"]):
+        assert sub["verdict"] == "B_WINS" and sub["diff_ci_low"] > 0    # the numbers stay
+        assert sub["clears"] is False and sub["overridden_by"] == want
+
+
+def test_a_clean_ab_names_no_override():
+    r = fs.ab_constrained_vs_agentic(_ab_arm("analyst_constrained", 60, _flat),
+                                     _ab_arm("analyst_agentic", 60, _sharp))
+    assert r["raw"]["clears"] is True and "overridden_by" not in r["raw"]
+
+
+def test_a_window_counts_backwards_too():
+    """G7. Thu 5 Feb -> Tue 10 Feb 2026 is 3 weekdays (5, 6, 9) whichever way round. Among
+    40 same-day notes, one row dated 20 business days AFTER its own resolution sets H = 20:
+    40 < 8 x 20, so no bound. Counted signed, H would be 0 and a bound computed."""
+    assert eh._horizon_bdays(date(2026, 2, 5), date(2026, 2, 10)) == 3
+    assert eh._horizon_bdays(date(2026, 2, 10), date(2026, 2, 5)) == 3
+    notes = [d.date() for d in pd.bdate_range("2026-03-02", periods=40)]
+    resolves = list(notes)
+    resolves[-1] = np.busday_offset(np.datetime64(notes[-1], "D"), -20).astype(object)
+    b = eh._note_date_bound([0.1, -0.05] * 20, notes, resolves)
+    assert b.max_horizon_bdays == 20 and b.ci_low is None
+    assert b.none_reason.startswith("insufficient independent windows: K=40 < 8×20=160")
+
+
+def test_a_pair_window_runs_from_the_earlier_note_to_the_later_resolve():
+    """F4 / F5, by hand: whichever row is first, the window is the earlier note day to the
+    later resolve day — not row a's own days, not later note to earlier resolve."""
+    a = _row("a", "2026-03-10", "2026-03-20", 0.5, 1)
+    b = _row("b", "2026-03-02", "2026-03-31", 0.5, 1)
+    assert fs._pair_days(a, b) == fs._pair_days(b, a) == (date(2026, 3, 2), date(2026, 3, 31))
+
+
+def test_the_pair_window_sets_the_fleet_horizon():
+    """F4 / F5, through the bound: the constrained rows are same-day, the agentic rows were
+    written 20 business days before the same resolve date. H is 20, not 0."""
+    con = _ab_arm("analyst_constrained", 60, _flat)
+    agt = _ab_arm("analyst_agentic", 60, _sharp)
+    for r in agt:
+        r["note_date"] = np.busday_offset(np.datetime64(r["note_date"], "D"), -20).astype(
+            object).isoformat()
+    got = fs._paired_brier_diff(fs.matched_pairs(con, agt))
+    assert got["max_horizon_bdays"] == 20
+    assert got["verdict"] == "INCONCLUSIVE_INSUFFICIENT_WINDOWS" and got["diff_ci_low"] is None
+
+
+def test_a_direct_caller_with_an_unplaceable_pair_gets_inconclusive():
+    """F1: the disagreement channel and any direct caller build pairs from raw rows. One row
+    with no note date: INCONCLUSIVE_UNPLACEABLE_ROWS with the count — not a ValueError from
+    deep inside, and not a bound over the rest."""
+    con = _ab_arm("analyst_constrained", 60, _flat)
+    agt = _ab_arm("analyst_agentic", 60, _sharp)
+    del agt[7]["note_date"]
+    got = fs._paired_brier_diff(fs.matched_pairs(con, agt))
+    assert (got["verdict"], got["n_unplaceable_pairs"], got["clears"]) == (
+        "INCONCLUSIVE_UNPLACEABLE_ROWS", 1, False)
+    q3 = fs.disagreement_channel(con, agt)["q3_ensemble"]
+    assert q3["vs_b"]["verdict"] == "INCONCLUSIVE_UNPLACEABLE_ROWS"
+
+
+def test_a_skill_read_refuses_rows_never_recalibrated():
+    """Item 3 / E1, directly: one ValueError with the count, before any number."""
+    rows = _windows_log(40, 0)
+    eh._recalibrate_inplace(rows)
+    del rows[3]["_recal_prob"], rows[8]["_recal_prob"]
+    with pytest.raises(ValueError, match=r"G1 skill: 2 of 80 row\(s\) were never recalibrated"):
+        eh._brier_skill(rows, "base_rate", use_recal=True)
+    assert eh._brier_skill(rows, "base_rate")["n"] == 80          # the raw read needs none
+
+
+def test_a_block_refuses_rows_its_recalibration_skipped(monkeypatch):
+    """Item 3 / E1, through `_g1_block`: if the recalibration ever skipped a row, the block
+    raises the named ValueError before brier_recalibrated reads it — not a bare KeyError."""
+    real = eh._recalibrate_inplace
+
+    def skip_last(ordered):
+        real(ordered)
+        del ordered[-1]["_recal_prob"]
+    monkeypatch.setattr(eh, "_recalibrate_inplace", skip_last)
+    with pytest.raises(ValueError, match=r"G1 block: 1 of 80 row\(s\) were never recalibrated"):
+        eh._g1_block(_windows_log(40, 0))
+
+
+def test_the_log_flags_say_nothing_on_a_clean_summary():
+    assert eh.g1_log_flags({"g1_skill": {"degraded": False, "vs_base_rate": {
+        "ci_none_reason": None, "clears": False}}}) == ""
+    for junk in (None, [], {"g1_skill": None}, {"g1_skill": {"vs_base_rate": 3}}):
+        assert eh.g1_log_flags(junk) == ""
+
+
+def test_the_daily_eval_line_shows_a_degraded_and_bound_less_summary(tmp_path):
+    """Item 4, through `run_paper_cloud_day.main` (the T-412 review harness): the summary
+    the eval writes is degraded and has no bound, and the EVAL line in the daily log says
+    both — not only the JSON."""
+    import sys
+    from pathlib import Path
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import test_t412_review_locks_2026_11_24 as locks
+
+    reason = "insufficient independent windows: K=87 < 8×65=520 (pre-registered 8× rule)"
+    constructed = {"n_records": 3, "n_resolvable": 3, "n_unresolvable": 0, "brier": 0.25,
+                   "g1_skill": {"degraded": True, "n_excluded_bad_date": 60,
+                                "degraded_reason": "60 scoreable row(s) left out",
+                                "vs_base_rate": {"n": 270, "diff_ci_low": None,
+                                                 "ci_none_reason": reason, "clears": False},
+                                "vs_market_implied": None, "vs_persistence": None}}
+
+    def patch(mp: pytest.MonkeyPatch) -> None:
+        mp.setattr(eh, "summarize", lambda recs: json.loads(json.dumps(constructed)))
+    got = locks._main(tmp_path, patch=patch, armed=False)
+    assert got["raised"] is None
+    line = next(ln for ln in got["out"].splitlines() if "EVAL resolved=" in ln)
+    assert "DEGRADED(n_excluded=60)" in line, line
+    assert f"no-bound: {reason} [vs_base_rate]" in line, line

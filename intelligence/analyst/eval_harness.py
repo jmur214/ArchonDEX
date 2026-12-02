@@ -748,6 +748,30 @@ def summary_failure(summ: Any) -> Optional[str]:
     return None
 
 
+G1_LOG_READS = ("vs_base_rate", "vs_market_implied", "vs_persistence")
+
+
+def g1_log_flags(summ: Any) -> str:
+    """What the daily EVAL log line must add about the summary's G1 block (T-426 round 3):
+    `` DEGRADED(n_excluded=<n>)`` when rows were left out for their dates, and
+    `` no-bound: <ci_none_reason> [<read>]`` for each raw read that has no bound. Empty
+    when there is nothing to say. A print aid: it never raises, whatever it is handed."""
+    try:
+        g1 = summ.get("g1_skill") if isinstance(summ, dict) else None
+        if not isinstance(g1, dict):
+            return ""
+        out = ""
+        if g1.get("degraded"):
+            out += f" DEGRADED(n_excluded={g1.get('n_excluded_bad_date')})"
+        for read in G1_LOG_READS:
+            skill = g1.get(read)
+            if isinstance(skill, dict) and skill.get("ci_none_reason"):
+                out += f" no-bound: {skill['ci_none_reason']} [{read}]"
+        return out
+    except Exception:                                   # noqa: BLE001 — a log line, never fatal
+        return " G1-FLAGS-UNREADABLE"
+
+
 def _write_failed_summary(summary: Path, as_of: str, exc: BaseException) -> None:
     """Replace the summary with one that says the run failed. Best effort: this is called
     while an exception is already on its way out and must never hide it.
@@ -1305,6 +1329,16 @@ def _recalibrate_inplace(ordered: list[dict]) -> None:
                                            fit[0], fit[1])[0])
 
 
+def _require_recalibrated(rows: list[dict], what: str) -> None:
+    """RAISE (one ValueError, with the count) unless every row carries ``_recal_prob``.
+    Called before any recalibrated number is computed, so a row that was never
+    recalibrated can neither be scored on its raw probability nor surface as a bare
+    KeyError halfway through a block (T-426 round 3)."""
+    missing = sum(1 for r in rows if "_recal_prob" not in r)
+    if missing:
+        raise ValueError(f"{what}: {missing} of {len(rows)} row(s) were never recalibrated")
+
+
 def _brier_skill(recs: list[dict], baseline: str, use_recal: bool = False) -> Optional[dict]:
     """Model-vs-baseline Brier with a BLOCK-BOOTSTRAP CI on the DIFFERENTIAL (2nd G1
     amendment) + GIMME EXCLUSION (drop near-certain predictions, baseline >0.9/<0.1).
@@ -1327,13 +1361,11 @@ def _brier_skill(recs: list[dict], baseline: str, use_recal: bool = False) -> Op
     rule sets). A bound that IS computed has UNMEASURED coverage (see ``_note_date_bound``).
     The point estimates are unchanged."""
     good = _order(recs)
+    if use_recal:
+        _require_recalibrated(good, "G1 skill")
 
     def mp(r: dict) -> float:
-        if not use_recal:
-            return r["probability"]
-        if "_recal_prob" not in r:
-            raise ValueError(f"G1 row {r.get('prediction_id')!r} was never recalibrated")
-        return r["_recal_prob"]
+        return r["_recal_prob"] if use_recal else r["probability"]
     if baseline == "base_rate":
         base = sum(r["outcome"] for r in good) / len(good) if good else None
         pool = [(mp(r), base, r["outcome"], r) for r in good] if base is not None else []
@@ -1381,6 +1413,7 @@ def _g1_block(recs: list[dict]) -> dict:
     leaving it out can move the mean either way."""
     ordered, excluded = _g1_pool(recs)
     _recalibrate_inplace(ordered)
+    _require_recalibrated(ordered, "G1 block")       # before brier_recalibrated reads it
     raw_brier = _brier(ordered)
     recal_brier = (round(sum((r["_recal_prob"] - r["outcome"]) ** 2 for r in ordered) / len(ordered), 5)
                    if ordered else None)

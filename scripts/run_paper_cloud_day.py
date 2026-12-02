@@ -1655,7 +1655,7 @@ def main(argv=None, *, now=None, client=None, cloud=None, root=None,
                 _rt = _eh.resolved_today(str(today), root=root)
                 print(f"   EVAL resolved={_es.get('n_resolvable', 0)}/{_es.get('n_records', 0)} "
                       f"brier={_es.get('brier')} g1_vs_implied_ci_low={_g1.get('diff_ci_low')} "
-                      f"clears={_g1.get('clears')} | today: {_rt['n_resolved']}/{_rt['n_judged']} "
+                      f"clears={_g1.get('clears')}{_eh.g1_log_flags(_es)} | today: {_rt['n_resolved']}/{_rt['n_judged']} "
                       f"judged resolved (due {_rt['n_due']}, awaiting their data "
                       f"{_rt['n_awaiting']}, chronic {_rt['n_chronic']})"
                       + (f", unresolved {_rt['unresolvable_reasons']} "
