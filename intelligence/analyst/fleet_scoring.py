@@ -17,8 +17,14 @@ from __future__ import annotations
 from typing import Any, Optional
 
 from intelligence.analyst.eval_harness import (
-    _block_boot_ci_low, _order, _recalibrate_inplace, summarize,
+    EVAL_METHOD_VERSION, _block_boot_ci_low, _date_problem, _days, _g1_pool,
+    _note_date_bound, _recalibrate_inplace, summarize,
 )
+
+# T-426: verdicts that never declare a winner. A tie, an unplaceable row, or too few
+# independent windows all keep the constrained source.
+INCONCLUSIVE_UNPLACEABLE = "INCONCLUSIVE_UNPLACEABLE_ROWS"
+INCONCLUSIVE_WINDOWS = "INCONCLUSIVE_INSUFFICIENT_WINDOWS"
 
 # ── frozen thresholds (copies of the pre-stated doc; do NOT tune) ──────────────
 MIN_PAIRS_AB = 50            # §1.2 minimum eligible pairs for an A/B verdict
@@ -71,13 +77,36 @@ def matched_pairs(recs_a: list[dict], recs_b: list[dict]) -> list[tuple[dict, di
     return [(ia[k], ib[k]) for k in sorted(set(ia) & set(ib), key=str)]
 
 
+def _pair_days(a: dict, b: dict) -> tuple:
+    """A pair's window: from the EARLIER of its two note days to the LATER of its two
+    resolve days (the conservative span; matched questions share a resolve date)."""
+    (na, ra), (nb, rb) = _days(a), _days(b)
+    return min(na, nb), max(ra, rb)
+
+
 def _paired_brier_diff(pairs: list[tuple[dict, dict]], use_recal: bool = False,
                        min_pairs: int = MIN_PAIRS_AB) -> Optional[dict]:
-    """Paired Brier differential (A − B) with a BLOCK-BOOTSTRAP CI on the resolve-date-
-    ordered differential. Positive diff = B better (B's Brier lower). Gimme exclusion
-    applies via the baselines when present."""
+    """Paired Brier differential (A − B). Positive diff = B better (B's Brier lower). Gimme
+    exclusion applies via the baselines when present.
+
+    T-426 (R4): the two-sided bound is ``eval_harness._note_date_bound`` — the same gate and
+    resampler as the G1 block, not a copy. Clusters are the pairs' note days (the earlier of
+    the two), H the longest pair window in business days. Below the pre-registered
+    K >= 8 x L threshold there is no bound: ``diff_ci_low`` / ``diff_ci_high`` are None,
+    ``ci_none_reason`` says why, and the verdict is INCONCLUSIVE_INSUFFICIENT_WINDOWS. A
+    bound that is computed has UNMEASURED coverage. (It was a per-pair bootstrap in
+    resolve-date order, which treats same-window pairs as independent.)
+
+    A pair with a row whose dates cannot be read has no cluster: the result is
+    INCONCLUSIVE_UNPLACEABLE_ROWS with the count, never a bound over the rest. With
+    ``use_recal`` a row that was never recalibrated RAISES (it used to be scored on its
+    raw probability without a word)."""
     def p(r):
-        return r.get("_recal_prob", r["probability"]) if use_recal else r["probability"]
+        if not use_recal:
+            return r["probability"]
+        if "_recal_prob" not in r:
+            raise ValueError(f"fleet A/B: row {r.get('prediction_id')!r} was never recalibrated")
+        return r["_recal_prob"]
     usable = []
     for a, b in pairs:
         ba, bb_ = a.get("baseline_implied"), b.get("baseline_implied")
@@ -90,10 +119,25 @@ def _paired_brier_diff(pairs: list[tuple[dict, dict]], use_recal: bool = False,
     if len(usable) < min_pairs:
         return {"n_pairs": len(usable), "verdict": "INSUFFICIENT",
                 "min_required": min_pairs, "clears": False}
+    n_unplaceable = sum(1 for a, b in usable if _date_problem(a) or _date_problem(b))
+    if n_unplaceable:
+        return {"n_pairs": len(usable), "n_unplaceable_pairs": n_unplaceable,
+                "verdict": INCONCLUSIVE_UNPLACEABLE,
+                "reason": f"{n_unplaceable} pair(s) hold a row with an unreadable note or "
+                          f"resolve date; no bound over the rest", "clears": False}
     d = [((p(a) - a["outcome"]) ** 2) - ((p(b) - b["outcome"]) ** 2) for a, b in usable]
     mean = sum(d) / len(d)
-    ci_low = _block_boot_ci_low(d)
-    ci_high = -_block_boot_ci_low([-x for x in d])      # two-sided
+    windows = [_pair_days(a, b) for a, b in usable]
+    notes, resolves = [n for n, _ in windows], [r for _, r in windows]
+    lo = _note_date_bound(d, notes, resolves)
+    meta = {"n_clusters": lo.n_clusters, "max_horizon_bdays": lo.max_horizon_bdays,
+            "ci_block_len": lo.block_len}
+    if lo.ci_low is None:
+        return {"n_pairs": len(usable), "mean_diff_a_minus_b": round(mean, 5),
+                "diff_ci_low": None, "diff_ci_high": None, "ci_none_reason": lo.none_reason,
+                **meta, "verdict": INCONCLUSIVE_WINDOWS, "clears": False}
+    ci_low = lo.ci_low
+    ci_high = -_note_date_bound([-x for x in d], notes, resolves).ci_low   # two-sided
     if ci_low > 0:
         verdict = "B_WINS"          # B's Brier lower by a margin excluding zero
     elif ci_high < 0:
@@ -102,6 +146,7 @@ def _paired_brier_diff(pairs: list[tuple[dict, dict]], use_recal: bool = False,
         verdict = "NO_DIFFERENCE_PROVEN"
     return {"n_pairs": len(usable), "mean_diff_a_minus_b": round(mean, 5),
             "diff_ci_low": round(ci_low, 5), "diff_ci_high": round(ci_high, 5),
+            "ci_none_reason": None, **meta,
             "verdict": verdict, "clears": verdict in ("A_WINS", "B_WINS")}
 
 
@@ -131,14 +176,26 @@ def _cohort_counts(rows: list[dict]) -> dict:
 
 def ab_constrained_vs_agentic(constrained: list[dict], agentic: list[dict]) -> dict:
     """§1 the A/B. Two-sided; a TIE keeps the constrained source (less surface, less
-    cost) — absence of evidence never promotes the more complex system."""
-    pairs = matched_pairs(constrained, agentic)
+    cost) — absence of evidence never promotes the more complex system.
+
+    T-426 (R3): the pairs are built from each arm's G1 pool (``eval_harness._g1_pool``), so
+    every paired row has readable dates and a point-in-time ``_recal_prob``. A row whose
+    note or resolve date cannot be read is dropped from its arm — and with it the question,
+    from both arms — and counted (``n_excluded_bad_date`` per arm, ``pairs_lost_bad_date``).
+    ANY such drop makes the verdict INCONCLUSIVE_UNPLACEABLE_ROWS with an
+    ``unplaceable_reason``: before this, the dropped row silently fell back to its raw
+    probability in the recalibrated A/B and moved the result with no flag."""
+    pool_c, ex_c = _g1_pool(constrained)
+    pool_a, ex_a = _g1_pool(agentic)
+    n_excluded = {"constrained": sum(ex_c.values()), "agentic": sum(ex_a.values())}
+    pairs = matched_pairs(pool_c, pool_a)
+    pairs_lost = len(matched_pairs(constrained, agentic)) - len(pairs)
     smaller = min(len([r for r in constrained if r.get("resolvable")]),
                   len([r for r in agentic if r.get("resolvable")]))
     drifted = bool(smaller and len(pairs) < DRIFT_FLOOR * smaller)
-    # walk-forward recalibration is fit per SOURCE on its own history (never pooled)
-    _recalibrate_inplace(_order(constrained))
-    _recalibrate_inplace(_order(agentic))
+    # point-in-time recalibration is fit per SOURCE on its own history (never pooled)
+    _recalibrate_inplace(pool_c)
+    _recalibrate_inplace(pool_a)
     raw = _paired_brier_diff(pairs)
     recal = _paired_brier_diff(pairs, use_recal=True)
     verdict = raw.get("verdict")
@@ -153,13 +210,24 @@ def ab_constrained_vs_agentic(constrained: list[dict], agentic: list[dict]) -> d
     spanned = _spans_boundary(constrained) or _spans_boundary(agentic)
     if spanned:
         verdict = "INCONCLUSIVE_SPANS_INFORMATION_BOUNDARY"
+    unplaceable_reason = None
+    if n_excluded["constrained"] or n_excluded["agentic"]:
+        # T-426 (R3): last, so nothing below can read as a result over a silently thinned set
+        verdict = INCONCLUSIVE_UNPLACEABLE
+        unplaceable_reason = (f"rows with an unreadable note or resolve date dropped: "
+                              f"constrained {n_excluded['constrained']} {ex_c}, agentic "
+                              f"{n_excluded['agentic']} {ex_a}; {pairs_lost} pair(s) lost")
     tie_break = ("keep_constrained (tie → less attack surface + cost)"
                  if verdict in ("NO_DIFFERENCE_PROVEN", "INSUFFICIENT",
                                 "INCONCLUSIVE_DRIFTED_SETS",
-                                "INCONCLUSIVE_SPANS_INFORMATION_BOUNDARY")
+                                "INCONCLUSIVE_SPANS_INFORMATION_BOUNDARY",
+                                INCONCLUSIVE_UNPLACEABLE, INCONCLUSIVE_WINDOWS)
                  else None)
     return {"eligible_pairs": len(pairs), "smaller_pool": smaller,
             "question_set_drifted": drifted, "raw": raw, "recalibrated": recal,
+            "n_excluded_bad_date": n_excluded,
+            "excluded_bad_date_reasons": {"constrained": ex_c, "agentic": ex_a},
+            "pairs_lost_bad_date": pairs_lost, "unplaceable_reason": unplaceable_reason,
             "spans_information_boundary": spanned,
             "information_cohorts": _cohort_counts(constrained + agentic),
             "verdict": verdict, "tie_break": tie_break,
@@ -359,10 +427,16 @@ def fleet_table(records: list[dict], books: Optional[dict[str, dict]] = None,
             "notes": nc.get("notes"), "valid_pct": nc.get("valid_pct"),
             "resolved": s.get("n_resolvable"), "unresolvable": s.get("n_unresolvable"),
             "brier_raw": g1.get("brier_raw", s.get("brier")),
-            "brier_recalibrated": g1.get("brier_recalibrated"),
+            "brier_recalibrated": g1.get("brier_recalibrated"),     # a diagnostic (T-426)
             "vs_implied_ci_low": vs_impl.get("diff_ci_low"),
+            # T-426 (M3): which scoring produced these numbers, and whether it left rows out
+            "eval_method_version": EVAL_METHOD_VERSION,
+            "n_excluded_bad_date": g1.get("n_excluded_bad_date"),
+            "degraded": g1.get("degraded"),
             "book": book_vs_twin(books.get(src)),
         }
+        if g1.get("degraded"):
+            table[src]["degraded_reason"] = g1.get("degraded_reason")
     out = {"sources": table,
            "posture": "scoring != authorization; the G0/G1 ladder remains the real-money gate"}
     if thesis_outcomes is not None:
