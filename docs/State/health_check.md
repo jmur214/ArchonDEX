@@ -138,6 +138,13 @@ then LOW. Within each severity, list newest at the top.
 - Status: OPEN. Nothing changed. Proposed fix (referee code, so propose-first): order the recalibration history by what was RESOLVED BEFORE each prediction's note date; cluster the bootstrap by note date; locks that fail on a constructed look-ahead case. Until fixed, quote the raw `vs_base_rate` read only, and never a `recalibrated` "clears".
 - Anchor: `intelligence/analyst/eval_harness.py:944` contains `return sorted(good, key=lambda r: (r.get("resolve_date") or "", str(r.get("prediction_id") or "")))`
 
+### [LOW] The clock census counts a book's "parked" row as an advance (director, 2026-12-01; found by the T-425 builder, read by the director in the code)
+- Engine: observability — `paper_trader/clock_census.py` `_rolled`, used by every entry in `_ROLLED` (the live books, the shadow trackers, the event desk, the fleet mirror, the thesis books).
+- Description: `_rolled` returns ADVANCED when the state file's newest date equals the run date. A row that records "strategy stance unavailable → parked" carries that date, so a book that never holds a share reads ADVANCED every day. `damped_offense_t298` read ADVANCED for 88 sessions while it never recorded a real day. The same check would pass any tracker that writes a dated empty row. Present is not priced (the 2026-11-19 lesson): a dated row is not a rolled book.
+- Mitigation: `scripts/fleet_health.py` reads the rows and names a parked book ("parked 88 consecutive sessions"), so the nightly verdict was not blind; only the census clock lied.
+- Status: OPEN. Proposed fix (paper path, so it deploys on the user's word): a rolled clock advances only on a row with real content (a non-null position or a stated, allowed no-trade reason), with a lock built on a parked fixture. Retiring the book (T-425) removes the one known instance.
+- Anchor: `paper_trader/clock_census.py:114` contains `if d == as_of:`
+
 ### [MEDIUM] The general Kalshi archive has held ONLY sports parlays since its first day (June 2026), and my 2026-11-17 "fix" made them look priced — the fail-closed check counted a zero quote as a price (director, 2026-11-19; found on T-404's first artifact)
 - Engine: data layer — `scripts/archive_altdata_t136.py` (`snapshot_kalshi`, `_pending`, `resolve_kalshi_snapshots`); file `data/macro_data/alt/kalshi_snapshots.parquet`. Also runs in the cloud paper runs' step 7 via `paper_trader/altdata_archive.py`.
 - Description: the snapshot reads the first 10 pages × 200 open markets, then keeps those whose title contains a macro keyword.
