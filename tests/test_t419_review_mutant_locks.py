@@ -192,14 +192,19 @@ def test_x_values_exactly_one_resolution_apart_are_two_points():
 
 # ── walk-forward recalibration, worked by hand, with no scikit-learn ───────────────────
 def _history() -> list[dict]:
-    """32 resolved predictions in resolve-date order.
+    """32 resolved predictions, one per day, each written and resolved on the same day.
       rows  0..14: p = 0.3, three of fifteen came true   (0.2)
       rows 15..29: p = 0.7, twelve of fifteen came true  (0.8)
       row      30: p = 0.7, did not come true
-      row      31: p = 0.3, came true"""
+      row      31: p = 0.3, came true
+
+    T-426: the history of a row is every row RESOLVED STRICTLY BEFORE its note date. With
+    note day = resolve day and one row per day, that is exactly the rows before it, so the
+    hand-worked numbers below are the same under the point-in-time rule."""
     rows = ([(0.3, 1)] * 3 + [(0.3, 0)] * 12 + [(0.7, 1)] * 12 + [(0.7, 0)] * 3
             + [(0.7, 0), (0.3, 1)])
-    return [{"prediction_id": f"p{i:02d}", "resolve_date": f"2026-{1 + i // 28:02d}-{1 + i % 28:02d}",
+    days = [f"2026-{1 + i // 28:02d}-{1 + i % 28:02d}" for i in range(len(rows))]
+    return [{"prediction_id": f"p{i:02d}", "note_date": days[i], "resolve_date": days[i],
              "probability": p, "outcome": o, "resolvable": True, "category": "price_above"}
             for i, (p, o) in enumerate(rows)]
 

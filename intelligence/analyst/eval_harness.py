@@ -24,7 +24,11 @@ verification suite resolves synthetic predictions against fixtures.
 from __future__ import annotations
 
 import json
+import math
+import re
+from bisect import bisect_left
 from dataclasses import dataclass
+from datetime import date
 from decimal import Decimal
 from fractions import Fraction
 from pathlib import Path
@@ -718,6 +722,18 @@ def _under_root(explicit: Optional[Path | str], root: Optional[Path | str], rel:
 
 SUMMARY_OK, SUMMARY_FAILED = "ok", "failed"
 
+# T-426: which scoring method wrote a summary. Before it, the recalibration history was
+# every prediction RESOLVED before this one in resolve-date order (look-ahead: a 30-day
+# prediction was mapped with outcomes that resolved after its note was written) and the
+# bootstrap treated each prediction as independent (same-date claims are not). A summary
+# without this field was written by that older method; its `recalibrated` block and every
+# `diff_ci_low` read optimistic and are not comparable with one that carries it.
+#   t426/v1  point-in-time recalibration; a note-date cluster bootstrap with L ~ K^(1/3).
+#   t426/v2  the bound only where K >= 8 x L, L = max(longest horizon, K^(1/3)) (the
+#            director's pre-registered rule; see `_note_date_bound`); a G1 block with rows
+#            left out for their dates is `degraded` and clears nothing.
+EVAL_METHOD_VERSION = "t426/v2"
+
 
 def summary_failure(summ: Any) -> Optional[str]:
     """Why a summary must NOT be read as a result, or None when it is one. A summary is a
@@ -730,6 +746,30 @@ def summary_failure(summ: Any) -> Optional[str]:
         return (f"the eval step FAILED on {summ.get('as_of')} "
                 f"({summ.get('error') or 'no error recorded'}); it holds no metrics")
     return None
+
+
+G1_LOG_READS = ("vs_base_rate", "vs_market_implied", "vs_persistence")
+
+
+def g1_log_flags(summ: Any) -> str:
+    """What the daily EVAL log line must add about the summary's G1 block (T-426 round 3):
+    `` DEGRADED(n_excluded=<n>)`` when rows were left out for their dates, and
+    `` no-bound: <ci_none_reason> [<read>]`` for each raw read that has no bound. Empty
+    when there is nothing to say. A print aid: it never raises, whatever it is handed."""
+    try:
+        g1 = summ.get("g1_skill") if isinstance(summ, dict) else None
+        if not isinstance(g1, dict):
+            return ""
+        out = ""
+        if g1.get("degraded"):
+            out += f" DEGRADED(n_excluded={g1.get('n_excluded_bad_date')})"
+        for read in G1_LOG_READS:
+            skill = g1.get(read)
+            if isinstance(skill, dict) and skill.get("ci_none_reason"):
+                out += f" no-bound: {skill['ci_none_reason']} [{read}]"
+        return out
+    except Exception:                                   # noqa: BLE001 — a log line, never fatal
+        return " G1-FLAGS-UNREADABLE"
 
 
 def _write_failed_summary(summary: Path, as_of: str, exc: BaseException) -> None:
@@ -753,7 +793,7 @@ def _write_failed_summary(summary: Path, as_of: str, exc: BaseException) -> None
         summary.write_text(json.dumps({
             "as_of": as_of, "status": SUMMARY_FAILED, "degraded": True,
             "error": type(exc).__name__, "error_detail": str(exc)[:200],
-            "last_ok_as_of": last_ok,
+            "last_ok_as_of": last_ok, "eval_method_version": EVAL_METHOD_VERSION,
             "note": ("the eval step raised on this date and computed nothing; this file "
                      "carries no metric. Rows already resolved are in the prediction log."),
         }, indent=2))
@@ -787,7 +827,11 @@ def run(as_of: str, notes: Optional[list[dict]] = None, *, price_fn: PriceFn = _
     T-419: if anything here RAISES, the summary is first rewritten as a failed one
     (``status: failed``, the error class, no metrics) and the exception then propagates
     as before — the caller still sees the failure, and the file no longer shows an older
-    run's numbers. A summary that was written normally carries ``status: ok``."""
+    run's numbers. A summary that was written normally carries ``status: ok``.
+
+    T-426: both kinds of summary carry ``eval_method_version`` (EVAL_METHOD_VERSION): the
+    G1 recalibration is point-in-time and its bound is clustered by note date from that
+    version on. A summary without the field was scored by the older method."""
     summary_path = _under_root(summary, root, SUMMARY_REL, SUMMARY)
     try:
         return _run(as_of, notes, price_fn=price_fn, event_fn=event_fn, root=root,
@@ -897,6 +941,7 @@ def _run(as_of: str, notes: Optional[list[dict]] = None, *, price_fn: PriceFn = 
     summ = summarize(_load_log(pred_log))
     summ["as_of"] = as_of
     summ["status"] = SUMMARY_OK
+    summ["eval_method_version"] = EVAL_METHOD_VERSION      # T-426: which scoring wrote this
     # T-348: make a VOIDED/missing note VISIBLE. A note that was never written leaves
     # no trace in the prediction log — the harness just sees fewer rows. This reports
     # note-days present vs business days expected, per source, and names the gaps.
@@ -933,20 +978,98 @@ def _calibration_deciles(recs: list[dict]) -> list[dict]:
 
 import random as _random
 
-MIN_RECAL_HISTORY = 30   # walk-forward: no recalibration until this much resolved history
+# No recalibration until a prediction has at least this many predictions RESOLVED STRICTLY
+# BEFORE its note date (T-426; the value is unchanged). Below it the raw probability stands.
+MIN_RECAL_HISTORY = 30
+
+# ── T-426: the dates a G1 row is placed by ────────────────────────────────────────
+# 'YYYY-MM-DD', optionally followed by a clock time after 'T' or a space (HH:MM, optional
+# seconds, fraction and zone). Anything else is unparseable: pd.Timestamp would read
+# "2026" as 1 January, a plausible wrong day.
+_ISO_DAY = re.compile(r"(\d{4}-\d{2}-\d{2})"
+                      r"(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?")
+G1_DATE_FIELDS = ("note_date", "resolve_date")
+
+
+def _iso_day(x: Any) -> Optional[date]:
+    """The calendar day an ISO date string names, or None when it names none."""
+    m = _ISO_DAY.fullmatch(x) if isinstance(x, str) else None
+    if m is None:
+        return None
+    try:
+        return date.fromisoformat(m.group(1))
+    except ValueError:                               # 2026-02-30
+        return None
+
+
+def _date_problem(r: dict) -> Optional[str]:
+    """Why a row cannot be placed in time — ``'<field>_missing'`` or
+    ``'<field>_unparseable'`` for the first bad one of note_date / resolve_date — or None.
+    A row that cannot be placed has no knowable recalibration history and no bootstrap
+    cluster, so it is never given either (see ``_g1_pool``)."""
+    for field in G1_DATE_FIELDS:
+        v = r.get(field)
+        if v is None or (isinstance(v, str) and not v.strip()):
+            return f"{field}_missing"
+        if _iso_day(v) is None:
+            return f"{field}_unparseable"
+    return None
+
+
+def _days(r: dict) -> tuple[date, date]:
+    """(note day, resolve day) of a G1 row. RAISES on a row that cannot be placed: a
+    caller that reaches here with one has skipped ``_g1_pool``, and giving such a row a
+    history (or a cluster) it cannot be shown to have had is not an option."""
+    why = _date_problem(r)
+    if why is not None:
+        raise ValueError(f"G1 row {r.get('prediction_id')!r}: {why} "
+                         f"(note_date={r.get('note_date')!r}, "
+                         f"resolve_date={r.get('resolve_date')!r})")
+    return _iso_day(r["note_date"]), _iso_day(r["resolve_date"])    # type: ignore[return-value]
+
+
+def _g1_pool(recs: list[dict]) -> tuple[list[dict], dict[str, int]]:
+    """The G1 scoring pool and what was kept out of it for its dates.
+
+    The pool: resolvable rows with a probability and an outcome, whose note_date and
+    resolve_date are both ISO days, in NOTE-DATE order (then resolve date, then id) — the
+    order of the bootstrap's clusters. Returns ``(pool, excluded)``, where ``excluded``
+    counts, by reason (see ``_date_problem``), the otherwise-scoreable rows left OUT
+    because they cannot be placed in time. ``_g1_block`` reports that count in every
+    block; a row is never scored as if its dates were known."""
+    pool: list[dict] = []
+    excluded: dict[str, int] = {}
+    for r in recs:
+        if not (r.get("resolvable") and r.get("probability") is not None
+                and r.get("outcome") is not None):
+            continue
+        why = _date_problem(r)
+        if why is not None:
+            excluded[why] = excluded.get(why, 0) + 1
+            continue
+        pool.append(r)
+    pool.sort(key=lambda r: (*_days(r), str(r.get("prediction_id") or "")))
+    return pool, dict(sorted(excluded.items()))
 
 
 def _order(recs: list[dict]) -> list[dict]:
-    """Resolvable records in serial (resolve_date) order — the structure the BLOCK
-    bootstrap respects (nearby predictions cover overlapping horizons → correlated)."""
-    good = [r for r in recs if r.get("resolvable") and r.get("probability") is not None
-            and r.get("outcome") is not None]
-    return sorted(good, key=lambda r: (r.get("resolve_date") or "", str(r.get("prediction_id") or "")))
+    """The G1 pool (``_g1_pool``) without the exclusion counts: resolvable rows placeable
+    in time, in note-date order. A row with a missing or unparseable date is LEFT OUT —
+    ``_g1_block`` counts it; callers that need the count use ``_g1_pool``."""
+    return _g1_pool(recs)[0]
 
 
 def _block_boot_ci_low(d: list[float], seed: int = 0, n_iter: int = 1000) -> float:
     """Circular moving-block bootstrap (Politis-Romano) ci_low of the MEAN of a serial
-    series `d`. Block length ~ n**(1/3) (project-standard block bootstrap, NOT iid)."""
+    series `d`. Block length round(n ** (1/3)) — a heuristic, not a data-driven choice
+    (this repo has no Politis-White selector), and its coverage is not measured.
+
+    Each element is ONE observation in serial order. Do not use it for forecasts that
+    share a date: several claims from one note are correlated, and this bound comes out
+    too narrow for them — the G1 differential uses ``_cluster_block_boot_ci_low``
+    (T-426). Unchanged for its other callers: fleet_scoring (daily excess returns, and
+    paired per-question differentials, which share dates too — outside T-426's scope)
+    and the T-339 scripts."""
     n = len(d)
     L = max(1, round(n ** (1.0 / 3.0)))
     rng = _random.Random(seed)
@@ -961,6 +1084,126 @@ def _block_boot_ci_low(d: list[float], seed: int = 0, n_iter: int = 1000) -> flo
         means.append(sum(d[j] for j in idx) / n)
     means.sort()
     return means[int(0.025 * len(means))]
+
+
+def _cluster_block_boot_ci_low(d: list[float], clusters: list[Any], seed: int = 0,
+                               n_iter: int = 1000,
+                               block: Optional[int] = None) -> Optional[float]:
+    """T-426: the 2.5 % bound of the MEAN of ``d`` under a cluster-aware circular
+    moving-block bootstrap. ``clusters[i]`` is the cluster of ``d[i]`` — for the G1
+    differential, the prediction's note day. This is the RESAMPLER only; the G1 and fleet
+    code reach it through ``_note_date_bound``, which decides whether a bound may be
+    computed at all and with what block length.
+
+    The unit resampled is the CLUSTER, not the prediction. Clusters are taken in sorted
+    (note-date) order; each draw takes ceil(K / L) circular blocks of L consecutive
+    clusters for K clusters, truncated to K clusters, and its mean is (sum of the diffs in
+    the drawn clusters) / (number of predictions in them). L is ``block`` when given, else
+    max(1, round(K ** (1/3))) — a heuristic. Seeded (``random.Random(seed)``) and ``n_iter``
+    draws, so the same input gives the same bound. The bound is the draw at index
+    int(0.025 * n_iter) of the sorted means, the same quantile rule as ``_block_boot_ci_low``.
+
+    Returns None with fewer than two clusters: one date carries no between-date variation,
+    and the one-cluster "bound" would be the point estimate itself — a flattering number,
+    not an interval. A non-finite diff RAISES."""
+    if len(d) != len(clusters):
+        raise ValueError(f"cluster bootstrap: {len(d)} value(s) for {len(clusters)} cluster key(s)")
+    vals = [float(v) for v in d]
+    if not all(np.isfinite(v) for v in vals):
+        raise ValueError("cluster bootstrap: a non-finite value in the series")
+    members: dict[Any, list[float]] = {}
+    for v, c in zip(vals, clusters):
+        members.setdefault(c, []).append(v)
+    keys = sorted(members)
+    k_clusters = len(keys)
+    if k_clusters < 2:
+        return None
+    sums = [math.fsum(members[c]) for c in keys]
+    counts = [len(members[c]) for c in keys]
+    L = max(1, round(k_clusters ** (1.0 / 3.0))) if block is None else int(block)
+    if not 1 <= L <= k_clusters:
+        raise ValueError(f"cluster bootstrap: block length {L} for {k_clusters} clusters")
+    nb = -(-k_clusters // L)                     # ceil(K/L) blocks
+    rng = _random.Random(seed)
+    means = []
+    for _ in range(n_iter):
+        idx: list[int] = []
+        for _ in range(nb):
+            st = rng.randrange(0, k_clusters)
+            idx.extend((st + j) % k_clusters for j in range(L))
+        idx = idx[:k_clusters]
+        means.append(math.fsum(sums[j] for j in idx) / sum(counts[j] for j in idx))
+    means.sort()
+    return means[int(0.025 * len(means))]
+
+
+# ── T-426 v2: when a note-date bound may be computed at all ─────────────────────────
+# PRE-REGISTERED by the director (2026-12-01, T-426 round 2), not fitted to any data. A
+# reviewer's simulation with 87 note dates, horizons drawn from the real log and outcomes
+# driven by factors shared across overlapping windows found the v1 bound (L ~ K^(1/3))
+# cleared a true-zero differential 11-23 % of the time against a nominal 2.5 %: a 4-week
+# claim written on Monday and one written on Tuesday are scored on almost the same prices,
+# so neighbouring note dates are not independent windows (on the real log, 155 of 333
+# rows resolve on 4 month-ends; the per-date differential's lag-1 autocorrelation is 0.60).
+# The rule: L = max(round(K^(1/3)), H), H = the longest horizon in business days, counted
+# as that many note dates; and no bound unless K >= CI_MIN_WINDOWS x L, so the resample
+# always holds at least that many non-overlapping blocks.
+CI_MIN_WINDOWS = 8
+
+
+def _horizon_bdays(note_day: date, resolve_day: date) -> int:
+    """Business days (Monday to Friday; NYSE holidays are NOT removed, which can only make
+    the count larger) from the note day to the resolve day, as a magnitude: a row dated
+    after its own resolution has a window too."""
+    return abs(int(np.busday_count(np.datetime64(note_day, "D"), np.datetime64(resolve_day, "D"))))
+
+
+@dataclass(frozen=True)
+class NoteDateBound:
+    """A note-date bound and how it was reached. ``ci_low`` is None exactly when
+    ``none_reason`` says why."""
+    ci_low: Optional[float]
+    none_reason: Optional[str]
+    n_clusters: int
+    max_horizon_bdays: int
+    block_len: Optional[int]
+
+
+def _note_date_bound(d: list[float], note_days: list[date], resolve_days: list[date], *,
+                     seed: int = 0, n_iter: int = 1000) -> NoteDateBound:
+    """The ONE gate and resampler for a forecast differential's 2.5 % bound (T-426 v2):
+    ``eval_harness._brier_skill`` and ``fleet_scoring._paired_brier_diff`` both call it.
+
+    K = the distinct note days, H = the longest horizon (``_horizon_bdays``), L =
+    max(round(K ** (1/3)), H) — the block, in note dates, spans the longest horizon.
+      * K < 2:   no bound ("one note date ...").
+      * K < CI_MIN_WINDOWS x L:  no bound ("insufficient independent windows ..."). With
+        L = H this is the director's rule K < 8 x H; when the cube-root term is the larger
+        it refuses as well, so K / L >= 8 holds for every bound returned.
+      * else:    ``_cluster_block_boot_ci_low`` with block L.
+
+    UNMEASURED: the calibration (true coverage) of the bound at the sizes where it is
+    allowed has NOT been measured. It must be re-verified by simulation — overlapping
+    horizons, the real horizon mix — before any ``clears`` it produces is quoted. On the
+    real record (K = 87, H about 60 on 2026-12-01) no bound is computed; at about one note
+    date per business day the threshold is roughly two years away."""
+    if not (len(d) == len(note_days) == len(resolve_days)):
+        raise ValueError(f"note-date bound: {len(d)} values, {len(note_days)} note days, "
+                         f"{len(resolve_days)} resolve days")
+    k = len(set(note_days))
+    h = max((_horizon_bdays(n, r) for n, r in zip(note_days, resolve_days)), default=0)
+    if k < 2:
+        return NoteDateBound(None, f"one note date (K={k}): no between-date variation to "
+                                   f"resample", k, h, None)
+    cube = max(1, round(k ** (1.0 / 3.0)))
+    block = max(cube, h)
+    if k < CI_MIN_WINDOWS * block:
+        return NoteDateBound(
+            None, f"insufficient independent windows: K={k} < {CI_MIN_WINDOWS}×{block}="
+                  f"{CI_MIN_WINDOWS * block} (pre-registered {CI_MIN_WINDOWS}× rule; block = "
+                  f"max(H={h} business days, round(K^(1/3))={cube}))", k, h, block)
+    return NoteDateBound(_cluster_block_boot_ci_low(d, note_days, seed=seed, n_iter=n_iter,
+                                                    block=block), None, k, h, block)
 
 
 # Two x values closer than this are ONE point (scikit-learn's own rule, `_make_unique`:
@@ -1037,25 +1280,63 @@ def _isotonic_fit_predict(x: Any, y: Any, x_new: Any, *, y_min: float = 0.0,
 
 
 def _recalibrate_inplace(ordered: list[dict]) -> None:
-    """WALK-FORWARD isotonic recalibration: each prediction's recalibrated prob is the
-    isotonic map fit on ALL EARLIER resolved predictions applied to it (never in-sample).
-    RLHF models hedge to 0.5; recalibrated Brier is the honest discrimination read. Stores
-    `_recal_prob` per record (= raw prob until ≥ MIN_RECAL_HISTORY history exists).
+    """POINT-IN-TIME isotonic recalibration (T-426). For a prediction whose note is dated
+    D, the history is every OTHER row in ``ordered`` whose ``resolve_date`` is STRICTLY
+    before D — the outcomes that were known when the note was written. A row resolving ON
+    D is not in it: it settles on D's close, after the 09:45 ET note. The prediction itself
+    is never in it. The isotonic map fit on that history is applied to the prediction's
+    probability and stored as ``_recal_prob``; with fewer than MIN_RECAL_HISTORY rows in
+    the history, ``_recal_prob`` is the raw probability. RLHF models hedge toward 0.5, and
+    the recalibrated Brier is a DIAGNOSTIC of that hedging, not the skill read (on the live
+    record it is worse than raw; see ``_g1_block``).
 
-    T-419: the fit is ``_isotonic_fit_predict`` (NumPy). It used to be a scikit-learn
-    import made lazily inside this branch (T-310), which only DEFERRED the failure: the lean
-    paper image has no scikit-learn, so from the first run with more than MIN_RECAL_HISTORY
+    The result does not depend on the order of ``ordered``. Every row must carry an ISO
+    note_date and resolve_date (``_g1_pool`` keeps out the rows that do not); a row
+    without them RAISES here rather than being given a history it could not have had.
+
+    T-426: before this, ``ordered`` was in resolve-date order and each row's history was
+    every row before it in that order. A note's 30-day prediction was then mapped with
+    outcomes that resolved on days 2–29 after the note — look-ahead the docstring called
+    "never in-sample". The ``recalibrated`` block read optimistic as a result.
+
+    T-419: the fit is ``_isotonic_fit`` (NumPy). It used to be a scikit-learn import made
+    lazily inside this branch (T-310), which only DEFERRED the failure: the lean paper
+    image has no scikit-learn, so from the first run with more than MIN_RECAL_HISTORY
     resolved predictions — 2026-09-04, when 61 resolved — every run that reached the
     summary raised ModuleNotFoundError after appending its log rows. The cloud summary
     stayed at "as_of 2026-09-03, 0 of 59" while the log grew to 289 resolved rows."""
+    days = [_days(r) for r in ordered]                  # raises on an unplaceable row
+    by_resolve = sorted(range(len(ordered)), key=lambda j: days[j][1])
+    resolve_days = [days[j][1] for j in by_resolve]
+    fits: dict[int, tuple[np.ndarray, np.ndarray]] = {}  # one fit per history prefix
     for i, r in enumerate(ordered):
-        hist = ordered[:i]
-        if len(hist) >= MIN_RECAL_HISTORY:
-            r["_recal_prob"] = float(_isotonic_fit_predict(
-                [h["probability"] for h in hist], [h["outcome"] for h in hist],
-                [r["probability"]])[0])
-        else:
+        note_day, resolve_day = days[i]
+        k = bisect_left(resolve_days, note_day)         # rows resolved strictly before D
+        hist = by_resolve[:k]
+        own = resolve_day < note_day                    # a row resolving before its note
+        if own:
+            hist = [j for j in hist if j != i]          # is never its own history
+        if len(hist) < MIN_RECAL_HISTORY:
             r["_recal_prob"] = r["probability"]
+            continue
+        fit = None if own else fits.get(k)
+        if fit is None:
+            fit = _isotonic_fit([ordered[j]["probability"] for j in hist],
+                                [ordered[j]["outcome"] for j in hist])
+            if not own:
+                fits[k] = fit
+        r["_recal_prob"] = float(np.interp(_finite_1d([r["probability"]], "x_new"),
+                                           fit[0], fit[1])[0])
+
+
+def _require_recalibrated(rows: list[dict], what: str) -> None:
+    """RAISE (one ValueError, with the count) unless every row carries ``_recal_prob``.
+    Called before any recalibrated number is computed, so a row that was never
+    recalibrated can neither be scored on its raw probability nor surface as a bare
+    KeyError halfway through a block (T-426 round 3)."""
+    missing = sum(1 for r in rows if "_recal_prob" not in r)
+    if missing:
+        raise ValueError(f"{what}: {missing} of {len(rows)} row(s) were never recalibrated")
 
 
 def _brier_skill(recs: list[dict], baseline: str, use_recal: bool = False) -> Optional[dict]:
@@ -1064,46 +1345,102 @@ def _brier_skill(recs: list[dict], baseline: str, use_recal: bool = False) -> Op
     baseline ∈ {'base_rate','implied','persistence'}. Amended-G1 clears iff the mean
     Brier improvement's `diff_ci_low > 0` — calibration is necessary-not-sufficient, and
     a base-rate hedger cannot pass (vs its own base rate the differential ≈ 0). With
-    `use_recal` the model's recalibrated probs are scored (the honest discrimination read)."""
+    `use_recal` the model's point-in-time recalibrated probs are scored — a DIAGNOSTIC (see
+    ``_g1_block``); the caller must have run ``_recalibrate_inplace`` on these rows, and a
+    row without ``_recal_prob`` RAISES rather than being scored on its raw probability.
+
+    The pool is ``_order(recs)``: rows with an unplaceable date are left out (counted by
+    ``_g1_block``). The 'base_rate' baseline is the mean outcome of that WHOLE pool — a
+    hindsight constant (the best constant forecast), which works against the model.
+
+    T-426: the bound is ``_note_date_bound`` over the pooled rows (after the gimme
+    exclusion): clusters are note dates, and no bound is computed unless there are at
+    least CI_MIN_WINDOWS x L of them, L = max(longest horizon, K^(1/3)). Without a bound,
+    ``diff_ci_low`` is None, ``ci_none_reason`` says why and ``clears`` is False. Also
+    reported: ``n_clusters`` (K), ``max_horizon_bdays`` (H) and ``ci_block_len`` (the L the
+    rule sets). A bound that IS computed has UNMEASURED coverage (see ``_note_date_bound``).
+    The point estimates are unchanged."""
     good = _order(recs)
-    def mp(r): return r.get("_recal_prob", r["probability"]) if use_recal else r["probability"]
+    if use_recal:
+        _require_recalibrated(good, "G1 skill")
+
+    def mp(r: dict) -> float:
+        return r["_recal_prob"] if use_recal else r["probability"]
     if baseline == "base_rate":
         base = sum(r["outcome"] for r in good) / len(good) if good else None
-        pool = [(mp(r), base, r["outcome"]) for r in good] if base is not None else []
+        pool = [(mp(r), base, r["outcome"], r) for r in good] if base is not None else []
     else:
         key = f"baseline_{baseline}"
-        pool = [(mp(r), float(r[key]), r["outcome"]) for r in good if r.get(key) is not None]
-    pool = [(p, b, o) for (p, b, o) in pool if 0.1 <= b <= 0.9]   # gimme exclusion
+        pool = [(mp(r), float(r[key]), r["outcome"], r) for r in good if r.get(key) is not None]
+    pool = [(p, b, o, r) for (p, b, o, r) in pool if 0.1 <= b <= 0.9]   # gimme exclusion
     if len(pool) < 5:
         return None
-    bm = sum((p - o) ** 2 for p, _, o in pool) / len(pool)
-    bb = sum((b - o) ** 2 for _, b, o in pool) / len(pool)
-    diff = [(b - o) ** 2 - (p - o) ** 2 for (p, b, o) in pool]    # per-pred Brier improvement (>0 = model better)
+    bm = sum((p - o) ** 2 for p, _, o, _ in pool) / len(pool)
+    bb = sum((b - o) ** 2 for _, b, o, _ in pool) / len(pool)
+    diff = [(b - o) ** 2 - (p - o) ** 2 for (p, b, o, _) in pool]  # per-pred Brier improvement (>0 = model better)
+    days = [_days(r) for (_, _, _, r) in pool]                     # (note day, resolve day)
     mean_diff = sum(diff) / len(diff)
-    ci_low = _block_boot_ci_low(diff)
-    return {"n": len(pool), "brier_model": round(bm, 5), "brier_baseline": round(bb, 5),
+    bound = _note_date_bound(diff, [n for n, _ in days], [r for _, r in days])
+    ci_low = bound.ci_low
+    return {"n": len(pool), "n_clusters": bound.n_clusters,
+            "max_horizon_bdays": bound.max_horizon_bdays, "ci_block_len": bound.block_len,
+            "brier_model": round(bm, 5), "brier_baseline": round(bb, 5),
             "skill": round(1 - bm / bb, 4) if bb > 0 else None,
-            "mean_brier_diff": round(mean_diff, 5), "diff_ci_low": round(ci_low, 5),
-            "clears": bool(ci_low > 0)}
+            "mean_brier_diff": round(mean_diff, 5),
+            "diff_ci_low": round(ci_low, 5) if ci_low is not None else None,
+            "ci_none_reason": bound.none_reason,
+            "clears": bool(ci_low is not None and ci_low > 0)}
 
 
 def _g1_block(recs: list[dict]) -> dict:
-    ordered = _order(recs)
+    """The amended-G1 block for ``recs``: raw and recalibrated Brier, and the skill read
+    against each baseline, raw and recalibrated. Rows are recalibrated point-in-time
+    (``_recalibrate_inplace``) within THIS block's rows. ``n_excluded_bad_date`` (with
+    ``excluded_bad_date_reasons``) counts the scoreable rows left out of every number in
+    the block because a note_date or resolve_date is missing or unparseable (T-426).
+
+    THE HEADLINE IS THE RAW READ (``vs_base_rate`` etc.). The ``recalibrated`` block and
+    ``brier_recalibrated`` are a DIAGNOSTIC: with the look-ahead removed (T-426) the
+    point-in-time map makes the live record WORSE than raw (Brier 0.2921 against 0.2457 on
+    2026-12-01; 54 of 191 recalibrated rows mapped to exactly 0 or 1, 23 of those wrong) —
+    an isotonic map fit on a short early history does not transfer. Quote it, if at all,
+    as a diagnostic of hedging, never as the skill read.
+
+    DEGRADED (T-426 v2): when any row is left out for its dates, the block is computed on
+    the rest but carries ``degraded: true`` and a ``degraded_reason``, and EVERY ``clears``
+    in it — raw and recalibrated, every baseline — is forced False (each forced dict also
+    carries ``degraded: true``). A row the harness could not place is not evidence, and
+    leaving it out can move the mean either way."""
+    ordered, excluded = _g1_pool(recs)
     _recalibrate_inplace(ordered)
+    _require_recalibrated(ordered, "G1 block")       # before brier_recalibrated reads it
     raw_brier = _brier(ordered)
     recal_brier = (round(sum((r["_recal_prob"] - r["outcome"]) ** 2 for r in ordered) / len(ordered), 5)
                    if ordered else None)
-    return {
+    n_excluded = sum(excluded.values())
+    block = {
         "vs_base_rate": _brier_skill(ordered, "base_rate"),
         "vs_market_implied": _brier_skill(ordered, "implied"),
         "vs_persistence": _brier_skill(ordered, "persistence"),
-        "brier_raw": raw_brier, "brier_recalibrated": recal_brier,
-        "recalibrated": {                                        # honest discrimination read
+        "brier_raw": raw_brier, "brier_recalibrated": recal_brier,     # the latter: diagnostic
+        "recalibrated": {                     # DIAGNOSTIC (point-in-time map), not the headline
             "vs_base_rate": _brier_skill(ordered, "base_rate", use_recal=True),
             "vs_market_implied": _brier_skill(ordered, "implied", use_recal=True),
             "vs_persistence": _brier_skill(ordered, "persistence", use_recal=True),
         },
+        "n_excluded_bad_date": n_excluded,
+        "excluded_bad_date_reasons": excluded,
+        "degraded": n_excluded > 0,
+        "degraded_reason": (f"{n_excluded} scoreable row(s) left out for an unreadable date "
+                            f"({excluded}); no clears from this block" if n_excluded else None),
     }
+    if n_excluded:
+        for skill in (block["vs_base_rate"], block["vs_market_implied"], block["vs_persistence"],
+                      *block["recalibrated"].values()):
+            if skill is not None:
+                skill["clears"] = False
+                skill["degraded"] = True
+    return block
 
 
 def note_coverage(notes: list[dict], as_of: str, until: Optional[str] = None) -> dict:
