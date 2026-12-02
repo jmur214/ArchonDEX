@@ -2,7 +2,11 @@
 
 Fixtures are the REAL objects read from S3 on 2026-11-10: account 2 halted since
 2026-11-06 on an unhandled MTUM 4-for-1 split, two virtual books carrying a corrupt
-2026-11-05 day marked clean, one book parked 74 sessions, the rest healthy."""
+2026-11-05 day marked clean, one book parked 74 sessions, the rest healthy.
+
+T-425 (2026-12-01): the parked book (`damped_offense_t298`) is RETIRED and no longer in
+the roster. Its real fixture stays here and still locks the parked-streak rule, which
+guards the four remaining books."""
 from __future__ import annotations
 
 import inspect
@@ -40,20 +44,45 @@ def _healthy_store() -> Dict[str, bytes]:
     s = _real_store()
     s["paper_state_offense_sso/data/state/paper_heartbeat.json"] = (FIX / "hb_account1_clean.json").read_bytes()
     clean = (FIX / "book_spy_null.json").read_bytes()
-    for b in ("book_damped_offense.json", "book_quality_satellite.json", "book_momentum_satellite.json"):
+    for b in ("book_quality_satellite.json", "book_momentum_satellite.json"):
         s[f"{fh.BOOK_PREFIX}/data/state/{b}"] = clean
     return s
 
 
 def test_the_REAL_fleet_of_2026_11_10_is_NOT_healthy_and_every_defect_is_named():
     v = fh.evaluate(_reader(_real_store()), today=TODAY)
-    assert not v.ok and not v.unknown and v.checked == 8
+    assert not v.ok and not v.unknown and v.checked == 7      # 3 heartbeats + 4 books (T-425)
     text = v.detail
     assert "account-2 deploy candidate: NON-CANONICAL on 2026-11-10" in text and "UNEXPLAINED position" in text
     assert "momentum_satellite: implausible one-day gap" in text and "2026-11-05" in text
     assert "quality_satellite: implausible one-day gap" in text
-    assert "damped_offense_t298: parked 74 consecutive session(s)" in text
+    assert "damped_offense" not in text                       # retired T-425: not read
     assert "account-1" not in text and "account-3" not in text and "spy_null" not in text
+
+
+def test_the_PARKED_rule_still_fires_on_the_real_parked_record():
+    """The retired book's real 2026-11-10 object (74 parked rows) is the lock for the
+    parked-streak rule, which still guards the four remaining books."""
+    doc = json.loads((FIX / "book_damped_offense.json").read_text())
+    assert fh.judge_book(doc["book"], doc) == [
+        "damped_offense_t298: parked 74 consecutive session(s) — strategy stance "
+        "unavailable → parked (no fabricated exposure)"]
+
+
+def test_the_retired_book_is_never_read_so_its_frozen_object_cannot_alarm():
+    """T-425: the S3 object stays frozen as the record. If the check still read it, the
+    frozen parked streak would fail every night (cry-wolf), and once the director
+    archives it, it would read UNKNOWN. Neither can happen if the key is never asked."""
+    asked = []
+    base = _reader(_healthy_store())
+
+    def read(key):
+        asked.append(key)
+        return base(key)
+    v = fh.evaluate(read, today=TODAY)
+    assert v.ok, v.detail
+    assert not [k for k in asked if "damped_offense" in k], asked
+    assert "book_damped_offense.json" not in fh.BOOKS
 
 
 def test_POSITIVE_CONTROL_a_fleet_with_no_defect_passes():

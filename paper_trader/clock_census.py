@@ -463,7 +463,10 @@ _ROLLED = [
     ("thesis_machine_rolled", "data/state/thesis_book_machine.json"),
     ("thesis_user_rolled", "data/state/thesis_book_user_seeded.json"),
     ("book_spy_null_rolled", "data/state/book_spy_null.json"),
-    ("book_damped_offense_rolled", "data/state/book_damped_offense.json"),
+    # T-425: `book_damped_offense_rolled` RETIRED with its book (2026-12-01). This clock
+    # read ADVANCED on all 88 days because a parked row carries a date — the book never
+    # held a share. Removed, not exempted: the file is out of DURABLE_PATHS too, so the
+    # container never holds it and there is nothing left for a clock to watch.
     ("book_quality_sat_rolled", "data/state/book_quality_satellite.json"),
     ("book_sleeve_tier_rolled", "data/state/book_sleeve_tier50k.json"),
     ("llm_shadow_book_rolled", "data/state/llm_shadow_book.json"),

@@ -13,6 +13,10 @@ What it does, in order, each step gated on the last:
  2. CLOSE the legacy 149-SSO position (market, day). The offense question is not
     lost with it: it lives in the `damped_offense_t298` virtual book, which keeps
     accruing untouched — this closes the CAPITAL, not the experiment.
+    CORRECTION (T-425, 2026-12-01): that book never accrued a clean day — its
+    stance feed was unreachable from the account-1 run — and it is now RETIRED
+    (Archive/paper_trader_damped_offense_t425/). This one-shot ran 2026-09-15;
+    the note is kept as written and corrected here.
  3. ARCHIVE the offense-era state ([NN-ARCHIVE], never delete) — journal, ledger,
     recon, tracker — under `paper_state_offense_sso/archive_offense_<date>/`, and
     clear the drill residue the T-327 week deliberately left behind (denied push,
@@ -149,6 +153,8 @@ def main(argv=None) -> int:
     snap = snapshot(today)
     print(json.dumps(snap, indent=1))
 
+    # T-425: the "keeps accruing" below was false (the book never accrued; now retired).
+    # Kept as the one-shot printed it on 2026-09-15; see the docstring's CORRECTION.
     print(f"\n2. CLOSE the legacy {LEGACY_TICKER} position "
           f"(the CAPITAL, not the experiment — damped_offense_t298 keeps accruing)")
     res = close_legacy_position(execute, today)

@@ -1470,6 +1470,18 @@ that date); a book parked 5+ sessions. An unreadable object is a FAIL, never a p
 nightly janitor runs the same function as its `fleet_health` check. Run it at the start of any
 session that will say anything about the fleet.
 
+To read ONE paper-state object read-only (T-425, 2026-12-01), copy it to a scratch directory
+OUTSIDE `data/` (in a worktree `data/` is a symlink to main's live data):
+
+```bash
+aws s3 ls --profile archondex --recursive s3://archondex-results-407539788432/ | grep <name>   # find the key
+aws s3 cp --profile archondex --only-show-errors \
+  s3://archondex-results-407539788432/paper_state/data/state/<file>.json <scratch>/<file>.json
+```
+
+Account prefixes: `paper_state` (account 1), `paper_state_offense_sso` (account 2),
+`paper_state_ai_trader` (account 3). These are reads; never `cp` the other way.
+
 ### T-412 — does the information reach the desks? (2026-11-20)
 
 ```bash

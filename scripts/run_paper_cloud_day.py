@@ -1442,10 +1442,12 @@ def main(argv=None, *, now=None, client=None, cloud=None, root=None,
                 print(f"   THESIS-BOOK warn: {type(exc).__name__} (non-fatal)")
                 register.raised(_sr.THESIS_BOOK, exc)
             # --- T-328 LIVE BOOKS: the performance laboratory. Four report-only NAV-vs-twin
-            # books (SPY null / damped-offense T-298 / quality satellite / sleeve-at-$50K).
-            # Performance testing scales through BOOKS, not accounts. The sleeve + offense
-            # books need a live STANCE, supplied from this run's own plan signals — absent
-            # it they park (never a fabricated exposure). Report-only, zero order effect. -- #
+            # books (SPY null / quality satellite / sleeve-at-$50K / momentum satellite,
+            # T-350). Performance testing scales through BOOKS, not accounts. The sleeve-tier
+            # book needs a live STANCE, supplied from this run's own plan signals — absent
+            # it it parks (never a fabricated exposure). Report-only, zero order effect.
+            # (T-425, 2026-12-01: the damped-offense book is retired; its original wording
+            # of this comment is kept in Archive/paper_trader_damped_offense_t425/.) ---- #
             try:
                 from paper_trader.live_books import (ALL_BOOKS, CASH_RATE_TICKER,
                                                      LiveBook)
@@ -1464,9 +1466,10 @@ def main(argv=None, *, now=None, client=None, cloud=None, root=None,
                 # the live stances this run already computed (never re-derived)
                 for _t, _e in (getattr(plan, "signals", {}) or {}).items():
                     _bpx[f"_sleeve_expo_{_t}"] = float(_e)
-                if args.strategy == "offense_sso":
-                    for _t, _e in (getattr(plan, "signals", {}) or {}).items():
-                        _bpx[f"_offense_expo_{_t}"] = float(_e)
+                # T-425: the `_offense_expo_*` stance feed is archived with the retired
+                # damped-offense book. It sat here behind `args.strategy == "offense_sso"`,
+                # inside the trend_sleeve branch, so it never ran
+                # (Archive/paper_trader_damped_offense_t425/).
                 # 2026-11-10: the books hold SHARES and are marked at split-ADJUSTED
                 # closes, so they need the split feed too (MTUM's 4-for-1 printed
                 # momentum_satellite at −76%, degraded: False). 30 days back, so a
