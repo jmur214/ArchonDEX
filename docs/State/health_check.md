@@ -129,6 +129,15 @@ then LOW. Within each severity, list newest at the top.
 - Status: OPEN. Nothing changed. Proposed, as its own task with locks: (1) the short-series branch raises, or returns `degraded=True` that every gate treats as a FAIL, after an audit of callers; (2) correct the docstring; (3) either implement the Politis–White selection or change `CLAUDE.md`'s wording to say what the code does. Item (3) touches the rulebook's text, so it is propose-first. No past verdict is known to turn on this: the effect at the bar is within simulation noise of nominal.
 - Anchor: `core/metrics_engine.py:908` contains `if returns is None or len(returns) < 4:`
 
+### [MEDIUM] The constrained analyst's replies are cut off at its 1,500-token cap on about 1 day in 15, and the log calls it "not_json" (director, 2026-12-02)
+- Engine: the information path — `intelligence/analyst/analyst_service.py` (the constrained arm, the A/B's control) and `config/llm_settings.json` `tiers.daily.max_output_tokens: 1500`.
+- Description:
+  - On 2026-12-02 the note was voided as `analyst=invalid:not_json`. The archived raw reply (`paper_state/data/intel/llm_raw/raw_2026-12-02.json`) is valid JSON cut off mid-object at 4,882 characters, inside `hypothetical_actions`. Read across all 44 raw replies since 2026-10-14: 3 are cut off (10-15 at 4,841, 11-03 at 4,728, 12-02 at 4,882); the longest complete reply is 4,612.
+  - The same failure the agentic arm had at T-360, which gave that arm its own 3,000-token cap and left this one alone because it is the control arm.
+  - Two effects. The voided days are the LONGEST notes, so the control arm's record is filtered by length, and the A/B compares a filtered control with an unfiltered treatment. The label hides the cause: the agentic path records the provider's `stop_reason` and reports `invalid:truncated`; this path records neither (the raw file keeps `response`, `model_id_served`, `input_bundle_sha256` only).
+- Status: OPEN. Not caused by T-419 (the cap and the parse are unchanged since T-292/T-331). Proposed: (1) record `stop_reason` in the raw file and label a `max_tokens` stop `invalid:truncated` (a diagnostic fix); (2) raising the control arm's cap is the user's call — it changes the control mid-experiment and opens a cohort boundary.
+- Anchor: `intelligence/analyst/analyst_service.py:153` contains `return AnalystResult(None, "invalid:not_json", raw_path=raw_path)`
+
 ### [MEDIUM] The analyst eval's "walk-forward" recalibration uses outcomes that were not known when the prediction was made, and its bootstrap treats same-date forecasts as independent (director, 2026-12-01; found by the T-424 builder, the first read by the director in the code)
 - Engine: measurement path — `intelligence/analyst/eval_harness.py` `_order` / `_recalibrate_inplace` / `_brier_skill`, the code that writes `analyst_eval_summary.json`.
 - Description:

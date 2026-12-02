@@ -49,8 +49,9 @@
         {
           "label": "rates_and_events_working",
           "from_date": null,
-          "pending_from": "2026-12-02",
+          "pending_from": "2026-12-03",
           "pending_note": "T-419 (image paper-sha-4350439e, deployed the afternoon of 2026-12-01; cloud-day jobdef :43). The first run on which the arm can query a CURRENT rate path and an event ledger that accepts replies. STAMP AFTER THE FIRST-ARTIFACT READ: set `from_date` to the date of the first 09:45 ET run on archondex-paper-cloud-day:43, verified from the Batch record (expected 2026-12-02), and move `pending_from` if that run is missing. Until stamped, rows on or after `pending_from` are labelled rates_and_events_working_UNSTAMPED.",
+          "pending_moved_note": "MOVED 2026-12-02 -> 2026-12-03 by the director on 2026-12-02, from the first-artifact read: the 12-02 run DID use archondex-paper-cloud-day:43 (Batch job f8b0be22, exit 0), but the arm still read the stale rate path (source register: fred_rate_path read_before_arrival, newest 2026-11-18) because the early pull restores the S3 copy and the fresh FRED fetch lands at step 7, and the event ledger was absent when read (its first 36 rows were written during that run). The label's premise did not hold on 12-02, so those rows stay in rates_and_events_fed. Stamp from_date only after the 12-03 read shows the readers on a current rate path.",
           "treatment_caveat": "WHAT THE LABEL IS WORTH. Rates: the FRED target range and EFFR, current to the run date. Events: calls under event_interpreter/v2, which reads only the 8-K's main document (the cover form, usually boilerplate plus a pointer to Exhibit 99.1), so the event treatment is still thin; the ledger is empty on the era's first day and fills one accepted filing at a time. T-422 (the press-release exhibit, event_interpreter/v3) opens its own cohort at its deploy."
         }
       ]
