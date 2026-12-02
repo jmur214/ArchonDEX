@@ -19,7 +19,7 @@ session, not only after account 2 changed strategy.
   (to 2026-09-10), and it was not fed afterwards.
 - The S3 object, read read-only on 2026-12-01
   (`s3://archondex-results-407539788432/paper_state/data/state/book_damped_offense.json`,
-  LastModified 2026-12-01 08:53:38, 17,556 bytes): 88 rows, 2026-07-29 to
+  LastModified 2026-12-01 14:53:38 UTC (08:53:38 CST), 17,556 bytes): 88 rows, 2026-07-29 to
   2026-12-01, 0 clean, every row `strategy stance unavailable → parked (no fabricated
   exposure)`, `side.book` and `side.twin` both `null`. No share was ever held.
 - The consumers saw two different things:
@@ -96,7 +96,7 @@ ALL_BOOKS: tuple = (SPY_NULL, DAMPED_OFFENSE, QUALITY_SAT, SLEEVE_TIER50K, MOMEN
                         _bpx[f"_offense_expo_{_t}"] = float(_e)
 ```
 
-and the block comment above it:
+and the block comment above it, in its original wording (the comment itself stays, reworded to describe the four remaining books):
 
 ```python
             # --- T-328 LIVE BOOKS: the performance laboratory. Four report-only NAV-vs-twin

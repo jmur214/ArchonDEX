@@ -13,7 +13,7 @@ T-350; book 2 was retired at T-425):
                        (T-425). It never recorded a clean day: its stance feed could not be
                        reached from the account-1 run, so all 88 rows parked. The spec and
                        the reason are in Archive/paper_trader_damped_offense_t425/.
-  3. QUALITY_SAT    — 80/20 SPY/quality: the gentle, non-decayed, CI-straddling tilt from
+  3. QUALITY_SAT     — 80/20 SPY/quality: the gentle, non-decayed, CI-straddling tilt from
                        T-320. Twin = SPY.
   4. SLEEVE_TIER50K  — the validated sleeve at $50K notional. Twin = the SAME sleeve at
                        $10K, scaled — THE DIVERGENCE IS THE TIER LESSON (whole-share

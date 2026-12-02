@@ -1442,13 +1442,12 @@ def main(argv=None, *, now=None, client=None, cloud=None, root=None,
                 print(f"   THESIS-BOOK warn: {type(exc).__name__} (non-fatal)")
                 register.raised(_sr.THESIS_BOOK, exc)
             # --- T-328 LIVE BOOKS: the performance laboratory. Four report-only NAV-vs-twin
-            # books (SPY null / damped-offense T-298 / quality satellite / sleeve-at-$50K).
-            # Performance testing scales through BOOKS, not accounts. The sleeve + offense
-            # books need a live STANCE, supplied from this run's own plan signals — absent
-            # it they park (never a fabricated exposure). Report-only, zero order effect. -- #
-            # T-425 (2026-12-01): the damped-offense book is retired; ALL_BOOKS is now SPY
-            # null / quality satellite / sleeve-at-$50K / momentum satellite (T-350), and
-            # only the sleeve-tier book takes a stance. ---------------------------------- #
+            # books (SPY null / quality satellite / sleeve-at-$50K / momentum satellite,
+            # T-350). Performance testing scales through BOOKS, not accounts. The sleeve-tier
+            # book needs a live STANCE, supplied from this run's own plan signals — absent
+            # it it parks (never a fabricated exposure). Report-only, zero order effect.
+            # (T-425, 2026-12-01: the damped-offense book is retired; its original wording
+            # of this comment is kept in Archive/paper_trader_damped_offense_t425/.) ---- #
             try:
                 from paper_trader.live_books import (ALL_BOOKS, CASH_RATE_TICKER,
                                                      LiveBook)

@@ -57,6 +57,24 @@ def test_every_remaining_book_is_still_durable_and_clocked():
         assert spec.state_path in clocked, spec.name
 
 
+def _string_parts(tree) -> list:
+    """Every string literal in a module, f-string pieces included (comments are not in
+    the AST, so the retirement notes that name the feed do not count)."""
+    import ast
+    return [n.value for n in ast.walk(tree)
+            if isinstance(n, ast.Constant) and isinstance(n.value, str)]
+
+
+def test_the_driver_no_longer_builds_the_offense_stance_feed():
+    """The removed feed wrote `_bpx[f"_offense_expo_{_t}"]`. Its only reader was the
+    retired book, so if it comes back it is a dead write into the books' price dict,
+    and nothing else would notice. Reading the driver's own source (AST)."""
+    import ast
+    src = (Path(_drv.__file__)).read_text()
+    hits = [s for s in _string_parts(ast.parse(src)) if "_offense_expo_" in s]
+    assert not hits, f"the retired offense stance feed is back in the driver: {hits}"
+
+
 def test_no_swept_module_still_names_the_retired_path():
     """If code ever writes the path again, the durability census must see it as an
     UNREGISTERED WRITER. Today nothing in the swept venues names it at all."""
