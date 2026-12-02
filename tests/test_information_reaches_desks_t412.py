@@ -178,10 +178,26 @@ _BODY = ("ACME CORP reported third-quarter revenue of $1.2 billion, up 18% from 
          "earlier, and raised its full-year guidance above the consensus range.")
 
 
+ACME_EX991 = "acme-ex991.htm"
+_RELEASE = ("ACME CORP REPORTS RECORD THIRD QUARTER. Revenue of $1.2 billion; the company "
+            "raises its full-year outlook.")
+# T-422: the filing's document list as EDGAR's index-headers page carries it (escaped SGML).
+_INDEX_HEADERS = (
+    "<HTML><BODY><PRE>&lt;DOCUMENT&gt;\n&lt;TYPE&gt;8-K\n&lt;SEQUENCE&gt;1\n"
+    f"&lt;FILENAME&gt;{ACME_DOC}\n&lt;DESCRIPTION&gt;8-K\n&lt;TEXT&gt;\n&lt;/TEXT&gt;\n"
+    "&lt;/DOCUMENT&gt;\n&lt;DOCUMENT&gt;\n&lt;TYPE&gt;EX-99.1\n&lt;SEQUENCE&gt;2\n"
+    f"&lt;FILENAME&gt;{ACME_EX991}\n&lt;DESCRIPTION&gt;PRESS RELEASE\n&lt;TEXT&gt;\n"
+    "&lt;/TEXT&gt;\n&lt;/DOCUMENT&gt;\n</PRE></BODY></HTML>")
+
+
 def _fake_body_get(url: str, *, json_: bool = False, session: Any = None):
     assert "sec.gov" in url, f"the body fetch asked a non-SEC host: {url}"
     if url.endswith(f"/{ACME_DOC}"):
         return f"<html><body><p>{_BODY}</p></body></html>"
+    if url.endswith(f"/{ACME_ACC}-index-headers.html"):
+        return _INDEX_HEADERS
+    if url.endswith(f"/{ACME_EX991}"):
+        return f"<html><body><p>{_RELEASE}</p></body></html>"
     return None
 
 
@@ -499,6 +515,27 @@ def test_the_interpreter_files_a_call_from_the_seeded_filing(drives):
     assert [r["event_call"]["document_ref"] for r in led] == [f"{ACME_ACC}#2.02"], led
     assert led[0]["note_date"] == str(DAY1) and led[0]["event_call"]["symbol"] == "ACME"
     assert "EVENT-FEED status=ok" in drives["d1"]["out"], drives["d1"]["out"][-3000:]
+
+
+def test_the_interpreter_read_the_filings_press_release(drives):
+    """T-422, through the daily driver: the call read the 8-K's main document AND its EX-99.1,
+    and its row says which documents, how much of each, and under which input version."""
+    led = [json.loads(ln) for ln in
+           (drives["root"] / "data/intel/event_calls.jsonl").read_text().splitlines() if ln]
+    row = led[0]
+    assert (row["prompt_version"], row["input_version"]) == ("event_interpreter/v3",
+                                                             "8k_main+ex99/v1")
+    inputs = row["event_call"]["inputs"]
+    assert inputs["exhibits_status"] == "read" and inputs["exhibit_fetch_failed"] is False
+    assert [(d["ref"], d["role"]) for d in inputs["documents"]] == [
+        (ACME_DOC, "main"), (ACME_EX991, "exhibit")]
+    assert inputs["documents"][1]["chars"] == inputs["documents"][1]["chars_read"] == len(_RELEASE)
+    assert inputs["truncated"] is False
+    assert "exhibits=read:1/none:0/partial:0/failed:0 exhibits_empty=0" in drives["d1"]["out"], \
+        drives["d1"]["out"][-3000:]
+    event = _reg(drives["d1"])["readers"]["intel_pulse"]["outcome"]["event"]
+    assert (event["input_version"], event["n_exhibits_read"], event["n_exhibits_failed"]) == (
+        "8k_main+ex99/v1", 1, 0)
 
 
 def test_the_event_desk_opens_its_first_position_the_next_session(drives):

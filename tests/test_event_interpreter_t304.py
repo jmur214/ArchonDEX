@@ -62,7 +62,7 @@ def _gov(tmp_path, kill=False, budget=30.0):
 def _run(tmp_path, doc=None, text=None, **kw):
     return run_event_call(doc or _doc(), as_of="2024-03-01", prompt_path=PROMPT,
                           model_call=_call_returning(text or _model_json()), governor=_gov(tmp_path),
-                          model_id_requested="claude-haiku-4-5-20251001", prompt_version="event_interpreter/v1",
+                          model_id_requested="claude-haiku-4-5-20251001", prompt_version="event_interpreter/v2",
                           projected_cost_usd=0.01, raw_dir=str(tmp_path / "raw"),
                           ledger_path=tmp_path / "event_calls.jsonl", now_iso="2024-03-01T21:00:00", **kw)
 
@@ -106,7 +106,7 @@ def test_happy_path_validates_and_appends_to_ledger(tmp_path):
 def test_kill_switch_skips_with_no_call(tmp_path):
     res = run_event_call(_doc(), as_of="2024-03-01", prompt_path=PROMPT,
                          model_call=_call_returning(_model_json()), governor=_gov(tmp_path, kill=True),
-                         model_id_requested="m", prompt_version="event_interpreter/v1",
+                         model_id_requested="m", prompt_version="event_interpreter/v2",
                          projected_cost_usd=0.01, raw_dir=str(tmp_path / "raw"),
                          ledger_path=tmp_path / "l.jsonl", now_iso="2024-03-01T21:00:00")
     assert res.status.startswith("skipped:") and res.call is None

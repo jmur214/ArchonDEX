@@ -25,6 +25,7 @@ from typing import Any, Callable, Dict, List, Optional, Set
 from intelligence.analyst.analyst_service import _strip_json_fence
 from intelligence.analyst.cost_governor import CostGovernor
 from intelligence.analyst.eval_harness import render_claim
+from intelligence.event_call import eightk_body
 from intelligence.event_call.eightk_feed import EventDocument
 from intelligence.event_call.event_schema import sha256_text, validate_event_call
 
@@ -33,6 +34,79 @@ ModelCall = Callable[[str, str, int], Dict[str, Any]]
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 EVENT_CALLS_LEDGER = ROOT / "data" / "intel" / "event_calls.jsonl"
+
+# ---- T-422: the INPUT is versioned with the prompt ------------------------------------------
+# What a prompt version is handed. A prompt that describes the press-release exhibits must be
+# handed them, and one that does not must not be — so the input is not a separate switch that
+# could disagree with the prompt: it is a function of the prompt version, and every ledger row
+# carries it (``input_version``) beside ``prompt_version``.
+#   8k_main/v1      the 8-K's primary document (the cover form), at most
+#                   eightk_body._MAX_CHARS characters; a special-situations delta's terms.
+#   8k_main+ex99/v1 the same, plus the filing's EX-99.* exhibits in filing order: at most
+#                   EXHIBIT_MAX_DOCS documents and EXHIBIT_MAX_CHARS characters between them.
+# Changing the selection rule or either cap is a NEW input version (and a new prompt version):
+# tests/test_t422_event_exhibits.py pins the caps to this name.
+INPUT_MAIN_ONLY = "8k_main/v1"
+INPUT_MAIN_AND_EX99 = "8k_main+ex99/v1"
+INPUT_VERSION_BY_PROMPT: Dict[str, str] = {
+    "event_interpreter/v1": INPUT_MAIN_ONLY,
+    "event_interpreter/v2": INPUT_MAIN_ONLY,
+    "event_interpreter/v3": INPUT_MAIN_AND_EX99,
+}
+# The exhibit state of a row whose input version does not read exhibits — said as such, so it
+# can never be read as "the filing had no press release" (that is eightk_body.EX_NONE).
+EXHIBITS_NOT_READ = "not_read"
+EXHIBITS_NOT_APPLICABLE = "not_applicable"     # not an 8-K (a special-situations delta)
+EXHIBITS_NOT_ATTACHED = "exhibits_not_attached"
+
+
+def input_version_for(prompt_version: str) -> str:
+    """The input a prompt version is handed (an unknown version: the main document only)."""
+    return INPUT_VERSION_BY_PROMPT.get(str(prompt_version), INPUT_MAIN_ONLY)
+
+
+def reads_exhibits(prompt_version: str) -> bool:
+    return input_version_for(prompt_version) == INPUT_MAIN_AND_EX99
+
+
+def interpreted_text(doc: EventDocument) -> str:
+    """Everything the model is handed to read, as one string: the main document, then each
+    exhibit's text in filing order. What ``input_document_sha256`` hashes and what a
+    ``price_above`` level is looked for in. With no exhibits attached it is the main
+    document's text exactly, as before T-422. The parts are joined by blank lines and NO
+    label: a label such as "EX-99.1" would put a number in the text the document never
+    stated, and a level of 99.1 would then be found in it."""
+    text = doc.text or ""
+    if doc.exhibits is None:
+        return text
+    return "\n\n".join([text] + [e.text for e in doc.exhibits.documents if e.text])
+
+
+def inputs_record(doc: EventDocument) -> Dict[str, Any]:
+    """WHICH DOCUMENTS THIS ROW READ — refs, character counts, truncation, and the exhibit
+    outcome — for the ledger (never shown to the model).
+
+    The main document's ``truncated`` is True when its text reached the body cap
+    (``eightk_body._MAX_CHARS``): the body fetch keeps the first that many characters and does
+    not report the full length, so ``chars`` is then None (not measured)."""
+    text = doc.text or ""
+    is_8k = doc.source == "8k"
+    at_cap = is_8k and len(text) >= eightk_body._MAX_CHARS
+    main = {"ref": ((doc.meta or {}).get("primary_document") if is_8k else doc.document_ref),
+            "role": "main" if is_8k else "terms", "type": "8-K" if is_8k else doc.source,
+            "chars": None if at_cap else len(text), "chars_read": len(text),
+            "truncated": bool(at_cap)}
+    ex = doc.exhibits
+    if ex is None:
+        return {"documents": [main],
+                "exhibits_status": EXHIBITS_NOT_READ if is_8k else EXHIBITS_NOT_APPLICABLE,
+                "exhibits_reason": "", "exhibit_fetch_failed": False,
+                "truncated": bool(at_cap), "chars_read": len(text)}
+    return {"documents": [main] + [e.record() for e in ex.documents],
+            "exhibits_status": ex.status, "exhibits_reason": ex.reason,
+            "exhibit_fetch_failed": ex.fetch_failed,
+            "truncated": bool(at_cap or ex.truncated), "chars_read": len(text) + ex.chars_read,
+            "unofficial_copies_skipped": list(ex.copies)}
 
 
 @dataclass
@@ -46,8 +120,14 @@ class EventCallResult:
 
 def build_document_bundle(doc: EventDocument, *, as_of: str) -> dict:
     """Deterministic, secret-free serialization of the ONE document the model interprets.
-    No account numbers, no portfolio, no credentials — a document interpreter needs none."""
-    return {
+    No account numbers, no portfolio, no credentials — a document interpreter needs none.
+
+    T-422: when the filing's exhibits were read (``doc.exhibits``, attached only under an
+    input version that reads them) the bundle also carries ``exhibits_status`` and each EX-99
+    document — its text, whether it was cut, and what became of it — so the model can tell
+    "this filing has no press release" from "the press release could not be retrieved".
+    Without exhibits the bundle is exactly the pre-T-422 one, key for key."""
+    bundle = {
         "as_of": as_of,
         "document_ref": doc.document_ref,
         "source": doc.source,
@@ -57,6 +137,12 @@ def build_document_bundle(doc: EventDocument, *, as_of: str) -> dict:
         "event_class_hint": doc.event_class_hint,
         "document_text": doc.text or "",
     }
+    if doc.exhibits is not None:
+        bundle["exhibits_status"] = doc.exhibits.status
+        bundle["exhibits"] = [{"document": e.ref, "type": e.type, "description": e.description,
+                               "status": e.status, "truncated": e.truncated, "text": e.text}
+                              for e in doc.exhibits.documents]
+    return bundle
 
 
 def canonical_json(obj: dict) -> str:
@@ -108,12 +194,18 @@ def _to_ledger_record(call: dict, doc: EventDocument) -> dict:
 
     T-419: each prediction also carries ``claim`` — what its resolver scores, in words, rendered
     by the harness from the resolver alone. ``statement`` is the model's own sentence; ``claim``
-    is what is scored. The model cannot supply it (the schema forbids the key)."""
+    is what is scored. The model cannot supply it (the schema forbids the key).
+
+    T-422: ``input_version`` (what the prompt version is handed; ``INPUT_VERSION_BY_PROMPT``)
+    and ``event_call.inputs`` (which documents this row read: refs, character counts, the
+    truncated flag, the exhibit outcome and ``exhibit_fetch_failed``). A row without them was
+    written before T-422 and read the main document only."""
     return {
         "note_id": f"eventcall:{doc.document_ref}",
         "note_date": call["as_of"],
         "model_id": call["provenance"]["model_id_served"],
         "prompt_version": call["provenance"]["prompt_version"],
+        "input_version": input_version_for(call["provenance"]["prompt_version"]),
         "predictions": [{**p, "claim": render_claim(p["resolver"], call["as_of"])}
                         for p in call["predictions"]],     # each resolver schema-gated
         # event-call context (for per-type scoring; ignored by the generic harness):
@@ -124,6 +216,7 @@ def _to_ledger_record(call: dict, doc: EventDocument) -> dict:
             "materiality": call["materiality"], "direction": call["direction"],
             "suspected_prompt_injection": call["suspected_prompt_injection"],
             "input_document_sha256": call["input_document_sha256"],
+            "inputs": inputs_record(doc),
         },
     }
 
@@ -137,6 +230,25 @@ def run_event_call(doc: EventDocument, *, as_of: str, prompt_path: str,
     """Interpret ONE document. Fail-closed on the governor; a bad response ⇒ NO call (raw archived)."""
     month = str(now_iso)[:7]
 
+    # 0. T-422: the input must be the one the prompt version is handed. A prompt that
+    # describes the exhibits, called on an 8-K whose exhibits were never looked for, would
+    # write a row that reads as "exhibit-informed" and is not; the converse would put
+    # exhibit text under a main-document-only prompt. Neither is called (no spend).
+    if doc.exhibits is None and doc.source == "8k" and reads_exhibits(prompt_version):
+        return EventCallResult(None, f"skipped:{EXHIBITS_NOT_ATTACHED}",
+                               document_ref=doc.document_ref)
+    if doc.exhibits is not None and not reads_exhibits(prompt_version):
+        return EventCallResult(None, "skipped:exhibits_attached_to_a_main_only_prompt",
+                               document_ref=doc.document_ref)
+    # Review 2026-12-01: the prompt file names its own version on line 1. A label that is not
+    # that name (prompt_version v3 with the v2 text) would put one text's replies under the
+    # other's version — and the input follows the label. Refused before any spend.
+    prompt, prompt_sha = _prompt_text(prompt_path)
+    head = prompt.splitlines()[0].strip() if prompt.strip() else ""
+    if head != str(prompt_version):
+        return EventCallResult(None, "skipped:prompt_version_mismatch",
+                               document_ref=doc.document_ref)
+
     # 1. governor / kill switch — fail-closed, no call on refusal
     decision = governor.check(month, projected_cost_usd)
     if not decision.allowed:
@@ -145,8 +257,10 @@ def run_event_call(doc: EventDocument, *, as_of: str, prompt_path: str,
     # 2. deterministic, secret-free per-document bundle
     bundle = build_document_bundle(doc, as_of=as_of)
     bundle_json = canonical_json(bundle)
-    prompt, prompt_sha = _prompt_text(prompt_path)
-    doc_sha = sha256_text(bundle["document_text"])
+    # T-422: the hash (and the price-level check below) cover everything the model was
+    # handed to read; with no exhibits this is the main document's text, as before.
+    read_text = interpreted_text(doc)
+    doc_sha = sha256_text(read_text)
     bundle_sha = _sha(bundle_json)
 
     # 3. ONE structured call (no tools, no loop); raw always archived
@@ -208,7 +322,7 @@ def run_event_call(doc: EventDocument, *, as_of: str, prompt_path: str,
         "output_tokens": int(usage.get("output_tokens", 0) or 0),
         "cost_usd": float(usage.get("cost_usd", 0.0) or 0.0),
     }
-    call, err = validate_event_call(payload, document_text=bundle["document_text"])
+    call, err = validate_event_call(payload, document_text=read_text)
     if call is None:
         return EventCallResult(None, f"invalid:{err}", document_ref=doc.document_ref, raw_path=raw_path)
 
