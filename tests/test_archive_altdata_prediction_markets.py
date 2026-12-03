@@ -149,10 +149,13 @@ def _write_kalshi_snaps(path):
         {"snap_date": "2026-11-01", "ticker": "K-DONE", "event_ticker": "EV-DONE",
          "yes_bid": 0.9, "yes_ask": 0.92, "last_price": 0.91,
          "close_time": "2026-11-02T00:00:00Z", **v1},
-        # closed, priced, not settled yet -> looked up, not final
+        # closed, priced, not settled yet -> looked up, not final. Its close is RELATIVE to
+        # now: the second-run re-ask below holds only inside the resolver's 30-day stale
+        # window (KALSHI_STALE_REASK_DAYS); the fixed 2026-11-03 close went stale on 2026-12-03
         {"snap_date": "2026-11-01", "ticker": "K-WAIT", "event_ticker": "EV-WAIT",
          "yes_bid": 0.5, "yes_ask": 0.52, "last_price": 0.51,
-         "close_time": "2026-11-03T00:00:00Z", **v1},
+         "close_time": (pd.Timestamp.now(tz="UTC") - pd.Timedelta(days=1)
+                        ).strftime("%Y-%m-%dT%H:%M:%SZ"), **v1},
         # closed, priced, event gone -> 404 recorded final
         {"snap_date": "2026-11-01", "ticker": "K-GONE", "event_ticker": "EV-GONE",
          "yes_bid": 0.1, "yes_ask": 0.12, "last_price": 0.11,

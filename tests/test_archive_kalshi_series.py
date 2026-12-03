@@ -581,9 +581,18 @@ def test_the_real_quote_rule(bid, ask, last, quoted):
     assert bool(m._real_quote(s(bid), s(ask), s(last)).iloc[0]) is quoted
 
 
-def _v1(ticker: str, event: str, close: str = "2026-11-18T21:00:00Z", **kw: object) -> dict:
+def _ago(days: float) -> str:
+    """A close `days` before NOW (UTC). A fixed calendar close ages past the resolver's stale
+    hold (KALSHI_STALE_REASK_DAYS = 30 from close, then a weekly re-ask) and silently changes
+    what a two-run lock tests: the 2026-12-03 janitor failure, where a fixture closed
+    2026-11-03 went stale, was held, and its second-run re-ask never happened."""
+    return (pd.Timestamp.now(tz="UTC") - pd.Timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _v1(ticker: str, event: str, close: str | None = None, **kw: object) -> dict:
     row = {"snap_date": "2026-11-18", "ticker": ticker, "event_ticker": event,
-           "yes_bid": 0.4, "yes_ask": 0.41, "last_price": 0.4, "close_time": close,
+           "yes_bid": 0.4, "yes_ask": 0.41, "last_price": 0.4,
+           "close_time": close if close is not None else _ago(2),   # recent: never stale
            "series_ticker": event.split("-")[0], "selector": "series_v1"}
     row.update(kw)
     return row
@@ -911,8 +920,9 @@ def test_an_erroring_old_event_is_held_weekly_and_never_finalized(monkeypatch, s
 
 
 def test_an_erroring_event_no_longer_sorts_ahead_of_a_new_one(monkeypatch, sandbox):
-    pd.DataFrame([_v1("KXERR-1-T1", "KXERR-1", close="2026-11-10T21:00:00Z"),
-                  _v1("KXNEW-2-T1", "KXNEW-2", close="2026-11-18T21:00:00Z")]).to_parquet(
+    # both closes inside the stale window, or run 2's hold (not the sort) decides the answer
+    pd.DataFrame([_v1("KXERR-1-T1", "KXERR-1", close=_ago(10)),
+                  _v1("KXNEW-2-T1", "KXNEW-2", close=_ago(2))]).to_parquet(
         sandbox / "kalshi_snapshots.parquet", index=False)
     monkeypatch.setattr(m, "MAX_RESOLVE_EVENTS_PER_RUN", 1)
     seen = _serve(monkeypatch, _event_router({
@@ -941,8 +951,9 @@ def _write_resolutions(path: Path, rows: list[dict]) -> None:
 
 
 def test_new_events_go_before_re_asks_so_re_asks_cannot_starve_them(monkeypatch, sandbox):
-    pd.DataFrame([_v1("KXOLD-1-T1", "KXOLD-1", close="2026-11-10T21:00:00Z"),
-                  _v1("KXNEW-1-T1", "KXNEW-1", close="2026-11-18T21:00:00Z")]).to_parquet(
+    # both closes inside the stale window, or KXOLD is HELD and the ordering goes untested
+    pd.DataFrame([_v1("KXOLD-1-T1", "KXOLD-1", close=_ago(10)),
+                  _v1("KXNEW-1-T1", "KXNEW-1", close=_ago(2))]).to_parquet(
         sandbox / "kalshi_snapshots.parquet", index=False)
     yesterday = (pd.Timestamp(m.SNAP_DATE) - pd.Timedelta(days=1)).strftime("%Y-%m-%d")
     _write_resolutions(sandbox / "kalshi_resolutions.parquet", [
