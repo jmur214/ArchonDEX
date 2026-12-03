@@ -15,7 +15,10 @@ validation are unchanged. These locks hold:
   * a cut-off reply reads `invalid:truncated` (stop_reason "max_tokens" OR more `{`
     than `}` — the agentic arm's rule, and both arms agree on the same inputs);
   * a complete-but-malformed reply still reads `invalid:not_json`;
-  * a valid reply is unchanged;
+  * a valid reply is unchanged — including one that ended exactly at max_tokens;
+  * the rule counts braces (not brackets), takes only the exact "max_tokens", and a
+    None text is a voided note, never an exception;
+  * the known mislabels (named beside the rule) are shared by both arms;
   * downstream, `invalid:truncated` is a voided note exactly as `invalid:not_json` was:
     no note file, the stage-2 day is not clean, the note clock misses.
 Zero network, zero real key: every provider response is a fake.
@@ -95,6 +98,12 @@ def cut_off_reply(n_chars: int = _CUT_AT) -> str:
 CUT_OFF = cut_off_reply()
 MALFORMED_COMPLETE = "{'market_assessment': 'single-quoted keys', 'predictions': []}"
 VALID = _note_text(200)
+# cut inside the TOP-LEVEL object right after the complete predictions list: the
+# brackets balance, the braces do not — only a BRACE count sees the cut
+BRACKETS_BALANCED = VALID[:VALID.index('"hypothetical_actions"')]
+# the known mislabels the rule's comment names (the note is voided either way)
+MALFORMED_BRACE_IN_STRING = "{'market_assessment': 'a set { opens here'}"
+FENCED_STOPPED_SHORT = '```json\n{"market_assessment": "the model stopped here"'
 
 
 def test_the_fixture_has_the_measured_shape():
@@ -111,6 +120,10 @@ def test_the_fixture_has_the_measured_shape():
     with pytest.raises(Exception):
         _loads_lenient(MALFORMED_COMPLETE)
     assert json.loads(VALID)["hypothetical_actions"][1]["symbol"] == "GLD"
+    assert BRACKETS_BALANCED.count("[") == BRACKETS_BALANCED.count("]")
+    assert BRACKETS_BALANCED.count("{") > BRACKETS_BALANCED.count("}")
+    with pytest.raises(Exception):
+        _loads_lenient(BRACKETS_BALANCED)
 
 
 # ── the constrained service, with an injected fake model_call ──────────────── #
@@ -184,6 +197,36 @@ def test_a_valid_reply_is_unchanged(tmp_path):
     assert _raw(r)["stop_reason"] == "end_turn"
 
 
+def test_a_complete_valid_reply_that_stopped_at_max_tokens_STAYS_a_valid_note(tmp_path):
+    """The label is a diagnosis of a PARSE failure, never a reason to void a note
+    that parsed and validated. A reply can end exactly at the cap and be whole."""
+    r = _run(tmp_path, _fake_call(VALID, "max_tokens"))
+    assert r.status == "ok" and r.note is not None
+    assert [a["symbol"] for a in r.note["hypothetical_actions"]] == ["SPY", "GLD"]
+    assert _raw(r)["stop_reason"] == "max_tokens"
+
+
+def test_the_rule_counts_BRACES_not_brackets(tmp_path):
+    """Cut inside the top-level object after a complete list: the brackets balance
+    and only the brace count names the truncation."""
+    r = _run(tmp_path, _fake_call(BRACKETS_BALANCED, None))
+    assert r.note is None and r.status == "invalid:truncated"
+
+
+def test_a_None_text_is_a_voided_note_and_never_raises_out_of_the_service(tmp_path):
+    r = _run(tmp_path, _fake_call(None, "end_turn"))
+    assert r.note is None and r.status == "invalid:not_json"
+    assert _raw(r)["response"] is None and _raw(r)["stop_reason"] == "end_turn"
+    r2 = _run(tmp_path, _fake_call(None, "max_tokens"))
+    assert r2.note is None and r2.status == "invalid:truncated"
+
+
+@pytest.mark.parametrize("stop_reason", ["max_tokens_exceeded", "pause_turn", "MAX_TOKENS"])
+def test_only_the_exact_stop_reason_max_tokens_counts(tmp_path, stop_reason):
+    r = _run(tmp_path, _fake_call(MALFORMED_COMPLETE, stop_reason))
+    assert r.note is None and r.status == "invalid:not_json"
+
+
 # ── the adapter: the API's own stop_reason comes back ─────────────────────── #
 class _FakeResp:
     def __init__(self, payload):
@@ -243,12 +286,27 @@ def test_end_to_end_adapter_into_service_names_the_truncation(tmp_path, monkeypa
     (CUT_OFF, None, "invalid:truncated"),
     ("Looking at the tape first, the breadth", "max_tokens", "invalid:truncated"),
     (MALFORMED_COMPLETE, "end_turn", "invalid:not_json"),
+    (BRACKETS_BALANCED, None, "invalid:truncated"),
+    (MALFORMED_COMPLETE, "max_tokens_exceeded", "invalid:not_json"),
+    (None, "end_turn", "invalid:not_json"),
+    # the KNOWN mislabels named beside the rule — shared, so documented here as
+    # behaviour both arms must keep in step (the note is voided either way)
+    (MALFORMED_BRACE_IN_STRING, "end_turn", "invalid:truncated"),
+    (FENCED_STOPPED_SHORT, "end_turn", "invalid:truncated"),
 ], ids=["cut_off+max_tokens", "cut_off+no_stop_reason", "preamble+max_tokens",
-        "malformed+end_turn"])
+        "malformed+end_turn", "brackets_balanced+no_stop_reason",
+        "malformed+max_tokens_exceeded", "none_text+end_turn",
+        "KNOWN_MISLABEL_brace_in_string", "KNOWN_MISLABEL_fenced_stopped_short"])
 def test_the_constrained_and_agentic_arms_label_the_same_reply_the_same(
         tmp_path, text, stop_reason, expected):
     """The agentic arm keeps its T-360 rule inline (its T-360 lock reads that source);
     this binds the two arms so the rule cannot drift between control and treatment."""
+    ag = _run_agentic(tmp_path, text, stop_reason)
+    co = _run(tmp_path, _fake_call(text, stop_reason))
+    assert co.status == ag.status == expected
+
+
+def _run_agentic(tmp_path, text, stop_reason):
     from intelligence.analyst.agentic_tools import AgenticTools
     from intelligence.analyst.analyst_agentic import run_agentic_note
 
@@ -257,7 +315,7 @@ def test_the_constrained_and_agentic_arms_label_the_same_reply_the_same(
                 "usage": {"input_tokens": 1, "output_tokens": 1, "cost_usd": 0.0},
                 "n_tool_calls": 0, "stopped": "end_turn"}
 
-    ag = run_agentic_note(
+    return run_agentic_note(
         AS_OF, portfolios=PORT, allowlist=("SPY", "AGG", "GLD"),
         prompt_path="config/prompts/analyst/daily_agentic_v2.md",
         agentic_call=agentic_call, tools=AgenticTools(readers={}),
@@ -265,8 +323,18 @@ def test_the_constrained_and_agentic_arms_label_the_same_reply_the_same(
         prompt_version="daily_agentic/v2", projected_cost_usd=0.02,
         raw_dir=str(tmp_path / "raw_ag"), load_panel=_empty_panel,
         now_iso="2026-12-02T16:30:00")
-    co = _run(tmp_path, _fake_call(text, stop_reason))
-    assert co.status == ag.status == expected
+
+
+def test_KNOWN_MISLABEL_a_complete_object_then_a_cut_fails_at_validation_not_parse(tmp_path):
+    """The lenient parser takes the FIRST complete object, so `{}` followed by a cut
+    note parses and is refused by the schema — never reaching the truncation rule.
+    Voided in both arms; only the label is imprecise."""
+    text = "Scratch: {}\n" + CUT_OFF
+    co = _run(tmp_path, _fake_call(text, "max_tokens"))
+    ag = _run_agentic(tmp_path, text, "max_tokens")
+    for r in (co, ag):
+        assert r.note is None and r.status.startswith("invalid:")
+        assert r.status not in ("invalid:truncated", "invalid:not_json")
 
 
 # ── downstream: `invalid:truncated` is a VOIDED note, nothing reads it as success ── #

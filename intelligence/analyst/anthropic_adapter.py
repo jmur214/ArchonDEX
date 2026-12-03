@@ -12,7 +12,11 @@ a validated-shape response dict and nothing more.
 Contract (the ``ModelCall`` seam):
     call(prompt_text, bundle_json, max_output_tokens)
         -> {"text", "model_id_served", "usage": {input_tokens, output_tokens,
-            cost_usd}}
+            cost_usd}, "stop_reason"}
+    ``stop_reason`` is the API's own verdict on why the reply ended ("end_turn",
+    "max_tokens", ...), or None when the body omits it (T-427). "max_tokens" is
+    how ``run_daily_note`` tells a reply cut off at the cap (``invalid:truncated``)
+    from a malformed one (``invalid:not_json``).
 
 Design choices that matter:
   * the PROMPT is the ``system`` block (stable instructions); the BUNDLE is the

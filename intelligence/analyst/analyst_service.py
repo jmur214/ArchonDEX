@@ -90,6 +90,15 @@ def _unparseable_status(text: Optional[str], stop_reason: Optional[str]) -> str:
     both used to read ``invalid:not_json``. Truncated = the provider says it stopped
     at ``max_tokens`` OR the text opens more ``{`` than it closes — the same rule
     the agentic arm has applied since T-360. Either label voids the note."""
+    # Known mislabels, shared with the agentic arm (the T-427 parity lock requires
+    # the two to agree). The note is voided in every case; only the LABEL is imprecise:
+    #   * a complete but malformed reply with a `{` inside a string reads truncated;
+    #   * a fenced reply that stopped short on its own (stop_reason end_turn) with
+    #     an unclosed `{` reads truncated;
+    #   * a reply that opens with a complete `{}` (prose or a preamble object) and is
+    #     then cut off PARSES (the lenient parser takes the first object), so it fails
+    #     at validation as `invalid:<schema error>` and never reaches this rule.
+    # Only the exact stop_reason "max_tokens" counts; a None text is "" here.
     t = text or ""
     truncated = (t.count("{") > t.count("}")) or str(stop_reason or "") == "max_tokens"
     return "invalid:truncated" if truncated else "invalid:not_json"
