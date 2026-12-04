@@ -29,7 +29,8 @@ from intelligence.analyst.context_builder import _scrub, bundle_sha256, canonica
 from intelligence.analyst.cost_governor import CostGovernor
 from intelligence.analyst.note_schema import Provenance, Usage
 
-# model_call(prompt_text, bundle_json, max_output_tokens) -> {"text","model_id_served","usage"}
+# model_call(prompt_text, bundle_json, max_output_tokens)
+#   -> {"text","model_id_served","usage","stop_reason"}   (stop_reason may be absent/None)
 ModelCall = Callable[[str, str, int], Dict[str, Any]]
 WATCHDOG_SCHEMA_VERSION = "watchdog_report/v1"
 
@@ -142,17 +143,26 @@ def run_watchdog(
     Path(raw_path).write_text(json.dumps(
         {"as_of": as_of, "response": resp.get("text", ""),
          "model_id_served": resp.get("model_id_served"),
+         # T-429: the API's own stop verdict ("max_tokens" = cut off at the cap),
+         # additive; None when the provider body or a caller omits it
+         "stop_reason": resp.get("stop_reason"),
          "input_bundle_sha256": bundle_sha256(bundle)}, default=str))
 
     usage = resp.get("usage", {}) or {}
     governor.record_spend(now_iso, float(usage.get("cost_usd", 0.0) or 0.0))
 
     # 3. parse + independent re-validation → bad ⇒ NO report (doctrine on the watchdog)
+    from intelligence.analyst.analyst_service import _loads_lenient, _unparseable_status
     try:
-        from intelligence.analyst.analyst_service import _loads_lenient
         payload = _loads_lenient(resp.get("text", ""))
     except Exception:
-        return WatchdogResult(None, "invalid:not_json", raw_path=raw_path)
+        # T-429: `invalid:truncated` or `invalid:not_json` by the ONE shared rule
+        # (analyst_service._unparseable_reason; its known mislabels are named there —
+        # this site parses with the same lenient parser as the analyst). NO report
+        # either way; only the label names the cause.
+        return WatchdogResult(
+            None, _unparseable_status(resp.get("text", ""), resp.get("stop_reason")),
+            raw_path=raw_path)
     payload.setdefault("as_of", as_of)
     payload["provenance"] = {
         "model_id_requested": model_id_requested,

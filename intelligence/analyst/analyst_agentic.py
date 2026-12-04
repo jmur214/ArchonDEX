@@ -31,7 +31,7 @@ from intelligence.analyst.context_builder import build_bundle, bundle_sha256, ca
 from intelligence.analyst.cost_governor import CostGovernor
 from intelligence.analyst.note_schema import validate_note
 from intelligence.analyst.analyst_service import (
-    _prompt_text, _loads_lenient, _filter_actions)
+    _prompt_text, _loads_lenient, _filter_actions, _unparseable_status)
 
 
 # the tool loop's ceiling on investigation depth (also budget-gated). ~3-5× a
@@ -116,13 +116,12 @@ def run_agentic_note(as_of, *, portfolios, allowlist, prompt_path,
         # need opposite fixes (more budget vs. a prompt/schema problem), and for
         # four sessions both reported as "not_json", which sent the diagnosis
         # nowhere. Truncation is detectable without guessing: the response
-        # contains an unbalanced '{'.
-        _txt = resp.get("text", "") or ""
-        _truncated = (_txt.count("{") > _txt.count("}")) or \
-                     str(resp.get("stop_reason") or "") == "max_tokens"
+        # contains an unbalanced '{', or the API's stop_reason is "max_tokens".
+        # T-429: `invalid:truncated` or `invalid:not_json` by the ONE shared rule
+        # (analyst_service._unparseable_reason) — this arm's T-360 rule, moved there
+        # unchanged, so every model caller labels a parse failure the same way.
         return AgenticResult(
-            None,
-            ("invalid:truncated" if _truncated else "invalid:not_json"),
+            None, _unparseable_status(resp.get("text", ""), resp.get("stop_reason")),
             raw_path=raw_path, tool_trace=tools.trace_dicts(),
             n_tool_calls=resp.get("n_tool_calls", 0))
 

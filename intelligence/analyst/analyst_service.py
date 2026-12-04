@@ -84,24 +84,43 @@ def _loads_lenient(text: str):
     return obj
 
 
-def _unparseable_status(text: Optional[str], stop_reason: Optional[str]) -> str:
-    """T-427: name WHY a reply did not parse. A reply cut off at the output cap and
-    a malformed one need opposite fixes (more budget vs. a prompt/schema problem);
-    both used to read ``invalid:not_json``. Truncated = the provider says it stopped
-    at ``max_tokens`` OR the text opens more ``{`` than it closes — the same rule
-    the agentic arm has applied since T-360. Either label voids the note."""
-    # Known mislabels, shared with the agentic arm (the T-427 parity lock requires
-    # the two to agree). The note is voided in every case; only the LABEL is imprecise:
+def _unparseable_reason(text: Any, stop_reason: Any) -> str:
+    """T-427 / T-429: THE ONE RULE that names WHY a model reply did not parse —
+    ``"truncated"`` or ``"not_json"``. Call it ONLY after the parse has failed: it is
+    a diagnosis of a parse failure, never a reason to void a reply that parsed (a
+    complete reply can end exactly at ``max_tokens`` and be whole).
+
+    A reply cut off at the output cap and a malformed one need opposite fixes (more
+    budget vs. a prompt/schema problem); both used to read ``not_json``. Truncated =
+    the provider says it stopped at ``max_tokens`` OR the text opens more ``{`` than
+    it closes — the agentic arm's T-360 rule. Every model caller that labels a parse
+    failure calls this (directly or through ``_unparseable_status``): the constrained
+    and agentic analysts, the watchdog, the event interpreter, the thesis scan and the
+    seed thesis. The parity lock is tests/test_t429_truncation_label_all_callers.py.
+    Either label voids the reply; only the label differs."""
+    # Known mislabels, shared by every caller. The reply is voided in every case; only
+    # the LABEL is imprecise:
     #   * a complete but malformed reply with a `{` inside a string reads truncated;
     #   * a fenced reply that stopped short on its own (stop_reason end_turn) with
     #     an unclosed `{` reads truncated;
+    #   * a reply cut inside a string that holds a `}` can balance the braces, so
+    #     without a stop_reason (an API body that omits it, a test fake) it reads
+    #     not_json; with stop_reason "max_tokens" it reads truncated;
     #   * a reply that opens with a complete `{}` (prose or a preamble object) and is
-    #     then cut off PARSES (the lenient parser takes the first object), so it fails
-    #     at validation as `invalid:<schema error>` and never reaches this rule.
-    # Only the exact stop_reason "max_tokens" counts; a None text is "" here.
-    t = text or ""
+    #     then cut off PARSES under the lenient parser (it takes the first object), so
+    #     it fails later, at validation, and never reaches this rule.
+    # Callers name their own parser's extra cases beside their call.
+    # Only the exact stop_reason "max_tokens" counts. A None text is "" here; any
+    # other non-str is read as its str() — the rule never raises.
+    t = "" if text is None else str(text)
     truncated = (t.count("{") > t.count("}")) or str(stop_reason or "") == "max_tokens"
-    return "invalid:truncated" if truncated else "invalid:not_json"
+    return "truncated" if truncated else "not_json"
+
+
+def _unparseable_status(text: Any, stop_reason: Any) -> str:
+    """T-427: the status form of ``_unparseable_reason`` — ``invalid:truncated`` or
+    ``invalid:not_json``. Either label voids the note (or report, or call)."""
+    return "invalid:" + _unparseable_reason(text, stop_reason)
 
 
 def _filter_actions(raw_actions: List[dict], allowlist: set) -> "tuple[List[dict], List[dict]]":
