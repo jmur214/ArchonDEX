@@ -126,7 +126,10 @@ def test_the_slice_clock_still_covers_its_durable_path():
     (None, {CLOUD_SIGNAL_ENV: "abc"}, HOST_CLOUD, CLOUD_SIGNAL_ENV),   # the Batch platform
     (None, {CLOUD_SIGNAL_ENV: ""}, None, None),               # empty is not a signal
     (HOST_LAPTOP, {}, HOST_LAPTOP, SIGNAL_DECLARED),          # the janitor's declaration
-    (HOST_CLOUD, {}, HOST_CLOUD, SIGNAL_DECLARED),
+    # round 3: a declared CLOUD scopes the laptop clocks OUT, so it needs the platform
+    # signal too — without it (unset or empty) it is undetermined, never trusted
+    (HOST_CLOUD, {}, None, None),
+    (HOST_CLOUD, {CLOUD_SIGNAL_ENV: ""}, None, None),
     (HOST_CLOUD, {CLOUD_SIGNAL_ENV: "abc"}, HOST_CLOUD, f"{SIGNAL_DECLARED}+{CLOUD_SIGNAL_ENV}"),
     (HOST_LAPTOP, {CLOUD_SIGNAL_ENV: "abc"}, None, None),     # contradiction: undetermined
     ("mars", {}, None, None),                                 # unknown host: undetermined
@@ -190,7 +193,35 @@ def test_UNDETERMINED_host_censuses_every_clock_exactly_as_before(tmp_path):
     assert c["n_not_observable"] == 0 and c["not_observable"] == []
     assert LAPTOP_CLOCKS <= {m["clock"] for m in c["missed"]}
     line = census_line(c)
-    assert "NOT OBSERVABLE" not in line and "host=undetermined (no signal)" in line
+    assert "NOT OBSERVABLE" not in line
+    assert line.endswith("host=undetermined — every clock censused"), line
+
+
+@pytest.mark.parametrize("signal", [None, ""])
+def test_a_declared_CLOUD_without_the_platform_signal_censuses_the_laptop_clock(
+        tmp_path, monkeypatch, signal):
+    """Round 3: `run_census(host="cloud")` on a host with no AWS_BATCH_JOB_ID used to report
+    janitor_ran_nightly NOT_OBSERVABLE with degraded=False — a declaration alone silencing
+    a laptop clock. Now it is undetermined: the clock is censused and its MISS stands."""
+    if signal is not None:
+        monkeypatch.setenv(CLOUD_SIGNAL_ENV, signal)
+    c = run_census(root=str(_cloud_shaped_root(tmp_path)), as_of=AS_OF, host=HOST_CLOUD)
+    assert c["host"] is None and c["host_signal"] is None and c["n_not_observable"] == 0
+    assert c["detail"]["janitor_ran_nightly"]["status"] == MISS
+    assert c["degraded"] is True
+    assert "unconfirmed" in c["host_basis"]
+
+
+def test_the_cloud_signal_name_is_PINNED_literally():
+    """Reviewer mutant H11: a typo in the variable name passes every test that reads the
+    constant back. Pinned as a literal, and driven through the real environment by name."""
+    assert CLOUD_SIGNAL_ENV == "AWS_BATCH_JOB_ID"
+
+
+def test_the_literal_AWS_BATCH_JOB_ID_in_the_environment_means_cloud(monkeypatch):
+    monkeypatch.setenv("AWS_BATCH_JOB_ID", "b0c331bf-0f54-47b6-a9e9-427ceba5977b")
+    host, signal, _ = detect_host()
+    assert (host, signal) == ("cloud", "AWS_BATCH_JOB_ID")
 
 
 @pytest.mark.parametrize("host", ["mars", "Laptop", ""])
@@ -373,3 +404,152 @@ def test_the_janitor_clock_on_the_laptop_by_report_age(tmp_path, report_date, st
     got = run_census(root=str(_report(tmp_path, report_date)), as_of=AS_OF,
                      host=HOST_LAPTOP)["detail"]["janitor_ran_nightly"]
     assert got["status"] == status, got
+
+
+# ---------- round 3: the report's table cell stays ONE cell ----------
+def _row_cells(report: str, name: str) -> list:
+    """Split a rendered markdown table row on UNESCAPED pipes, as a renderer does."""
+    import re
+    row = next(line for line in report.splitlines() if line.startswith(f"| {name} |"))
+    return [c.strip() for c in re.split(r"(?<!\\)\|", row)[1:-1]]
+
+
+def test_the_report_cell_is_ONE_cell_and_the_ledger_keeps_every_name(tmp_path, monkeypatch):
+    """The census line's ' | ' separators split the janitor report's table cell: the host
+    clause and the NOT OBSERVABLE list vanished when rendered. The cell is now escaped and
+    short (a count per scope); the ledger row carries the full line, every name in it."""
+    jn = _janitor()
+    monkeypatch.setattr(jn, "REPORT", tmp_path / "out/janitor_report.md")
+    monkeypatch.setattr(jn, "LEDGER", tmp_path / "out/autonomy_ledger.jsonl")
+    chk = jn.check_census(root=_report(tmp_path / "state", dt.date.today().isoformat()))
+    suite = jn.Check("suite", False, "2 failed | failed=2 errors=0")
+    jn.write_report([chk, suite], "checks-only", None, AS_OF)
+    jn.append_ledger(AS_OF, "manual", [chk], "no changes", "checks_only")
+    report = jn.REPORT.read_text()
+    cells = _row_cells(report, "census_review")
+    assert len(cells) == 3 and cells[1] == "PASS", cells
+    assert "NOT OBSERVABLE on host=laptop (22): 22 cloud-only" in cells[2], cells[2]
+    assert f"host=laptop via {SIGNAL_DECLARED}" in cells[2], cells[2]
+    assert "analyst_note_written" not in cells[2], "the 22 names stay out of the table"
+    assert _row_cells(report, "suite") == ["suite", "FAIL", "2 failed \\| failed=2 errors=0"]
+    row = json.loads(jn.LEDGER.read_text().strip().splitlines()[-1])
+    assert "analyst_note_written" in row["detail"]["census_review"]
+    assert row["checks"]["census_review"] == "PASS"
+
+
+def test_a_MISSED_clock_is_always_NAMED_even_in_the_short_cell(tmp_path):
+    stale = (dt.date.today() - dt.timedelta(days=3)).isoformat()
+    chk = _janitor().check_census(root=_report(tmp_path, stale))
+    assert "MISSED: janitor_ran_nightly" in chk.report_detail
+    assert "22 cloud-only" in chk.report_detail
+
+
+@pytest.mark.parametrize("age,rc", [(0, 0), (1, 0), (2, 0), (3, 3)])
+def test_laptop_census_is_nonzero_only_on_a_MISS(tmp_path, capsys, age, rc):
+    """The clock's 2-day budget is the grace: a laptop asleep for one or two 03:00 firings
+    does not page; the third stale day does."""
+    day = (dt.date.today() - dt.timedelta(days=age)).isoformat()
+    assert _janitor().laptop_census(root=_report(tmp_path, day)) == rc
+    out = capsys.readouterr().out
+    assert out.startswith("LAPTOP-CLOCK-CENSUS ")
+    assert ("MISSED: janitor_ran_nightly" in out) == bool(rc)
+
+
+def test_a_laptop_census_that_cannot_run_is_nonzero(tmp_path, monkeypatch, capsys):
+    jn = _janitor()
+    monkeypatch.setattr(jn, "PY", shutil.which("false") or "/usr/bin/false")
+    assert jn.laptop_census(root=tmp_path) != 0
+    assert "UNVERIFIED" in capsys.readouterr().out
+
+
+# ---------- round 3 REQUIRED: a laptop MISS reaches the notify channel ----------
+DIRECTOR_WRAPPER = ROOT / "scripts/run_director_pass.sh"
+ALERT_TOPIC = "arn:aws:sns:us-east-1:407539788432:archondex-paper-alerts"
+
+
+def _drive_director_wrapper(tmp_path: Path, state_root: Path, extra_env=None):
+    """Run a COPY of run_director_pass.sh in a temp repo. `aws`, `osascript` and `git` are
+    stubs that only record their arguments — nothing is published and no tree is synced;
+    the director pass itself is a stub too. The laptop census is the REAL
+    `director_pass.py --laptop-census` from this checkout, against `state_root`.
+    Returns (the wrapper's log, the recorded calls)."""
+    import os
+    import subprocess
+    repo, stubs = tmp_path / "repo", tmp_path / "stubs"
+    (repo / "scripts").mkdir(parents=True)
+    (repo / ".venv/bin").mkdir(parents=True)
+    stubs.mkdir()
+    calls = tmp_path / "calls.txt"
+    calls.write_text("")
+    for name in ("aws", "osascript", "git"):
+        (stubs / name).write_text(
+            f'#!/bin/bash\necho "{name.upper()} $*" >> "{calls}"\nexit 0\n')
+    (repo / ".venv/bin/python").write_text(
+        "#!/bin/bash\n"
+        f'echo "PY $*" >> "{calls}"\n'
+        'case " $* " in\n'
+        '  *" --laptop-census "*) exec "$T428_REAL_PY" "$T428_WORKTREE/scripts/director_pass.py"'
+        ' --laptop-census --census-root "$T428_STATE_ROOT" ;;\n'
+        "  *) exit 0 ;;\n"
+        "esac\n")
+    for f in (repo / ".venv/bin/python", stubs / "aws", stubs / "osascript", stubs / "git"):
+        f.chmod(0o755)
+    src = DIRECTOR_WRAPPER.read_text()
+    for real_aws in ("/opt/homebrew/bin/aws", "/usr/local/bin/aws", "/usr/bin/aws"):
+        src = src.replace(real_aws, str(stubs / "aws"))
+    (repo / "scripts/run_director_pass.sh").write_text(src)
+    env = {k: v for k, v in os.environ.items() if k != CLOUD_SIGNAL_ENV}
+    env.update({"PATH": f"{stubs}:/usr/bin:/bin:/usr/sbin:/sbin",
+                "T428_REAL_PY": sys.executable, "T428_WORKTREE": str(ROOT),
+                "T428_STATE_ROOT": str(state_root)})
+    env.update(extra_env or {})
+    subprocess.run(["/bin/bash", str(repo / "scripts/run_director_pass.sh")], env=env,
+                   check=True, timeout=300)
+    logs = list((repo / "data/logs/director_pass").glob("director_*.log"))
+    assert len(logs) == 1, logs
+    return logs[0].read_text(), calls.read_text()
+
+
+def _publishes(calls: str) -> list:
+    return [c for c in calls.splitlines() if c.startswith("AWS sns publish")]
+
+
+def test_DIRECTOR_PASS_a_current_janitor_report_publishes_NOTHING(tmp_path):
+    state = _report(tmp_path / "state", dt.date.today().isoformat())
+    log, calls = _drive_director_wrapper(tmp_path, state)
+    assert "LAPTOP-CLOCK-CENSUS PASS" in log, log
+    assert _publishes(calls) == [] and "OSASCRIPT" not in calls, calls
+    assert "PY scripts/director_pass.py --mode observe" in calls, "the pass itself still ran"
+
+
+def test_DIRECTOR_PASS_a_3_day_stale_report_publishes_EXACTLY_ONCE_naming_the_clock(tmp_path):
+    stale = (dt.date.today() - dt.timedelta(days=3)).isoformat()
+    log, calls = _drive_director_wrapper(tmp_path, _report(tmp_path / "state", stale))
+    pubs = _publishes(calls)
+    assert len(pubs) == 1, calls
+    assert "MISSED: janitor_ran_nightly" in pubs[0], pubs[0]
+    # the SAME topic and call shape as the janitor wrapper's — no new channel
+    assert f"--topic-arn {ALERT_TOPIC}" in pubs[0]
+    assert "--profile archondex --region us-east-1" in pubs[0]
+    janitor_wrapper = (ROOT / "scripts/run_janitor_nightly.sh").read_text()
+    assert ALERT_TOPIC in janitor_wrapper and '"$AWS" sns publish' in janitor_wrapper
+    assert "LAPTOP_CLOCK_CENSUS_ALERT" in log
+
+
+def test_DIRECTOR_PASS_one_missed_night_is_GRACE_not_a_page(tmp_path):
+    """The 2-day budget: a laptop asleep for one 03:00 firing does not page at 07:00."""
+    one = (dt.date.today() - dt.timedelta(days=1)).isoformat()
+    _, calls = _drive_director_wrapper(tmp_path, _report(tmp_path / "state", one))
+    assert _publishes(calls) == [], calls
+
+
+def test_DIRECTOR_PASS_an_UNDETERMINED_host_censuses_every_clock_and_says_so(tmp_path):
+    """Today's fail-closed behaviour: a contradicted declaration (the Batch signal on the
+    laptop) is an undetermined host, every clock is censused, and the MISSes publish —
+    loud, never a silent scope-out. The message names the host state."""
+    state = _report(tmp_path / "state", dt.date.today().isoformat())
+    _, calls = _drive_director_wrapper(tmp_path, state, {CLOUD_SIGNAL_ENV: "t428-drill"})
+    pubs = _publishes(calls)
+    assert len(pubs) == 1, calls
+    assert "host=undetermined" in pubs[0] and "analyst_note_written" in pubs[0], pubs[0]
+    assert "NOT OBSERVABLE" not in pubs[0]

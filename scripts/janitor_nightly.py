@@ -98,6 +98,9 @@ class Check:
     detail: str
     mechanical: bool = False        # is this a class the janitor may fix?
     warn: bool = False              # a STATEMENT worth reading, never a failure (ok stays True)
+    # T-428: what the REPORT's table cell shows when the full detail is too long for it.
+    # The ledger row always carries the full `detail`.
+    report_detail: Optional[str] = None
 
     @property
     def status(self) -> str:
@@ -215,18 +218,43 @@ def check_census(root: Optional[Path] = None) -> Check:
     the PREVIOUS nights only — see that clock's CLOCK_NOTES entry."""
     root = CANON if root is None else root
     r = _run([PY, "-c",
-              "import sys;sys.path.insert(0,'.');"
+              "import sys,json;sys.path.insert(0,'.');"
               "from paper_trader.clock_census import HOST_LAPTOP, census_line, run_census;"
               "c=run_census(root=sys.argv[1], host=HOST_LAPTOP);"
-              "print(census_line(c));"
+              "print(json.dumps({'line': census_line(c),"
+              " 'short': census_line(c, name_unobserved=False)}));"
               f"sys.exit({CENSUS_DEGRADED_RC} if c['degraded'] else 0)",
               str(root)])
     out = (r.stdout or "").strip().splitlines()
     if r.returncode in (0, CENSUS_DEGRADED_RC) and out:
-        return Check("census_review", r.returncode == 0, out[-1])
+        try:
+            got = json.loads(out[-1])
+            line, short = str(got["line"]), str(got["short"])
+        except Exception:
+            line = short = ""
+        if line:
+            # The full line (every NOT_OBSERVABLE name) goes to the ledger row; the
+            # report's table cell gets the short form — a count per scope, misses named.
+            return Check("census_review", r.returncode == 0, line, report_detail=short)
     err = ((r.stderr or r.stdout or "").strip().splitlines() or ["no output"])[-1]
     return Check("census_review", False,
                  f"the census itself failed (rc {r.returncode}): {err} — laptop clocks UNVERIFIED")
+
+
+def laptop_census(root: Optional[Path] = None) -> int:
+    """The laptop clock census as a NOTIFYING step, for a job that is not the janitor.
+
+    T-428 review, round 3: a census_review FAIL inside the janitor reaches nobody — the
+    janitor exits 0 on check failures and its wrapper pages only on rc != 0 — and the
+    janitor cannot certify its own death anyway. The 07:00 director pass runs this
+    (`director_pass.py --laptop-census`) and its wrapper publishes on a non-zero rc through
+    the same SNS topic and `aws sns publish` call the janitor wrapper uses. Prints one line
+    (the short census line: misses named, unobserved clocks counted); returns 0 when every
+    laptop clock is in budget, CENSUS_DEGRADED_RC on a MISS or when the census could not
+    run — never 0 for a census that did not happen."""
+    chk = check_census(root)
+    print(f"LAPTOP-CLOCK-CENSUS {chk.status}: {chk.report_detail or chk.detail}")
+    return 0 if chk.ok else CENSUS_DEGRADED_RC
 
 
 #: The janitor's OWN generated artifacts. They are written by the very run doing the
@@ -489,6 +517,13 @@ def run_checks() -> List[Check]:
 
 # ── the record ─────────────────────────────────────────────────────────────────
 
+def _cell(text: str) -> str:
+    """A markdown table cell. A bare `|` ends the cell, so everything after it vanished
+    when rendered — the census line's host clause and NOT OBSERVABLE list (T-428 review),
+    and the suite's `| failed=N errors=N` tail. Escaped, never stripped."""
+    return str(text).replace("|", "\\|").replace("\n", " ")
+
+
 def write_report(checks: List[Check], guard_note: str, branch: Optional[str], as_of: str) -> None:
     lines = [f"# Janitor nightly report — {as_of}", "",
              "Rung-0 autonomous pilot (`docs/Core/autonomous_development_prestatement.md`). "
@@ -496,7 +531,7 @@ def write_report(checks: List[Check], guard_note: str, branch: Optional[str], as
              "written, the census alarms like any dead feed.", "",
              "| check | result | detail |", "|---|---|---|"]
     for c in checks:
-        lines.append(f"| {c.name} | {c.status} | {c.detail} |")
+        lines.append(f"| {c.name} | {c.status} | {_cell(c.report_detail or c.detail)} |")
     lines += ["", f"**Fix phase:** {guard_note}", ""]
     if branch:
         lines.append(f"**Branch offered for merge:** `{branch}` — the janitor NEVER merges; "

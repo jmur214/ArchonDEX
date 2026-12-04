@@ -142,12 +142,16 @@ environment variables") lists it among the variables available in job containers
 the AWS Batch job ID" — and excludes it on no platform (only the EKS node-UID variable is
 platform-restricted). It is set by the platform, not by our job definition, so a template
 that lags the live revision cannot drop it, and a laptop process does not have it.
-NOT YET WITNESSED in our container: `describe-jobs` lists only the job definition's own
-environment. The census records `host`, `host_signal` and `host_basis` in the heartbeat
-block and ends its line with `host=<host> via <signal>`, so the first in-cloud heartbeat
-after a deploy is the witness; if it is absent there, the census fails closed to censusing
-every clock (the laptop clock MISSES again, by name, and the line says `host=undetermined`). Deliberately NOT the state bucket:
-ARCHONDEX_PAPER_STATE_BUCKET is also set on the laptop for local runs against S3."""
+WITNESSED in a real Batch container running the account-1 paper image: the 2026-10-22
+image audit (docs/Audit/paper_image_audit_2026_10_22.md:198, Fargate/ARM64 job
+b0c331bf-0f54-47b6-a9e9-427ceba5977b) lists AWS_BATCH_JOB_ID among the container's env
+var names. (`describe-jobs` lists only the job definition's own environment, so it cannot
+show it.) The LIVE proof is still the first heartbeat after a deploy: the census records
+`host`, `host_signal` and `host_basis` in the heartbeat block and ends its line with
+`host=<host> via <signal>`; if the signal is absent there, the census fails closed to
+censusing every clock (the laptop clock MISSES again, by name, and the line says
+`host=undetermined`). Deliberately NOT the state bucket: ARCHONDEX_PAPER_STATE_BUCKET is
+also set on the laptop for local runs against S3."""
 
 
 SIGNAL_DECLARED = "declared"
@@ -166,7 +170,12 @@ def detect_host(declared: Optional[str] = None, env: Optional[Mapping[str, str]]
     under launchd on the laptop by construction). Without one, only the platform signal can
     establish a host. ``None`` means UNDETERMINED, and an undetermined host censuses every
     clock: a declared host the census does not know, or a declaration the platform signal
-    contradicts, is undetermined too — never a guess."""
+    contradicts, is undetermined too — never a guess.
+
+    A declared CLOUD needs the platform signal as well (T-428 review, round 3): "cloud" is
+    the declaration that scopes the laptop clocks OUT, so a caller saying it without the
+    signal — a laptop script pointed at a cloud mirror, a typo'd environment — would
+    silence a laptop clock with nothing to confirm it. Undetermined instead: fail closed."""
     env = os.environ if env is None else env
     in_batch = bool(env.get(CLOUD_SIGNAL_ENV))
     if declared is None:
@@ -181,6 +190,9 @@ def detect_host(declared: Optional[str] = None, env: Optional[Mapping[str, str]]
     if in_batch and declared != HOST_CLOUD:
         return None, None, (f"declared host {declared!r} but {CLOUD_SIGNAL_ENV} is set — "
                             f"contradictory, every clock censused")
+    if declared == HOST_CLOUD and not in_batch:
+        return None, None, (f"declared host 'cloud' but {CLOUD_SIGNAL_ENV} is unset — "
+                            f"unconfirmed, every clock censused")
     if in_batch:
         return (declared, f"{SIGNAL_DECLARED}+{CLOUD_SIGNAL_ENV}",
                 f"declared by the caller, confirmed by {CLOUD_SIGNAL_ENV}")
@@ -956,15 +968,19 @@ def run_census(root: Optional[str] = None, as_of: Optional[str] = None,
     }
 
 
-def _not_observable_clause(census: Dict[str, Any]) -> str:
-    """The NOT_OBSERVABLE clocks, by name, grouped by where they CAN be seen."""
+def _not_observable_clause(census: Dict[str, Any], names: bool = True) -> str:
+    """The NOT_OBSERVABLE clocks grouped by where they CAN be seen — by name, or (for a
+    surface with no room for 22 names, like a markdown table cell) by count per group."""
     unseen = census.get("not_observable") or []
     if not unseen:
         return ""
     groups: Dict[str, List[str]] = {}
     for u in unseen:
         groups.setdefault("/".join(u.get("observable_on") or ["?"]), []).append(u["clock"])
-    parts = "; ".join(f"{where}-only: {', '.join(names)}" for where, names in groups.items())
+    if names:
+        parts = "; ".join(f"{where}-only: {', '.join(ns)}" for where, ns in groups.items())
+    else:
+        parts = "; ".join(f"{len(ns)} {where}-only" for where, ns in groups.items())
     return (f" | NOT OBSERVABLE on host={census.get('host')} ({len(unseen)}): {parts}")
 
 
@@ -975,17 +991,21 @@ def _host_clause(census: Dict[str, Any]) -> str:
     if "host_signal" not in census:
         return ""
     if census.get("host") is None:
-        return " | host=undetermined (no signal) — every clock censused"
+        # no signal, an unknown or unconfirmed declaration, or a contradiction — the
+        # heartbeat's host_basis says which
+        return " | host=undetermined — every clock censused"
     return f" | host={census['host']} via {census['host_signal']}"
 
 
-def census_line(census: Dict[str, Any]) -> str:
+def census_line(census: Dict[str, Any], name_unobserved: bool = True) -> str:
     """The heartbeat one-liner. Names the failing clock — a count alone isn't actionable.
 
     T-428: clocks this host could not observe are named too, after the verdict, and the
     clean form then claims only "all observable clocks running" — never "all clocks". The
-    line ends with the host and the signal that established it."""
-    unseen = _not_observable_clause(census) + _host_clause(census)
+    line ends with the host and the signal that established it. ``name_unobserved=False``
+    replaces the NOT_OBSERVABLE names with a count per scope (MISSED clocks are always
+    named) — for the janitor's report table; the full line goes to its ledger row."""
+    unseen = _not_observable_clause(census, names=name_unobserved) + _host_clause(census)
     if not census.get("degraded"):
         running = ("all observable clocks running" if census.get("not_observable")
                    else "all clocks running")
