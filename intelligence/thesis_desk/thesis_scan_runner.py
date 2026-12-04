@@ -101,13 +101,28 @@ def _lenient(text: str) -> Any:
     return _loads_lenient(text)
 
 
+# T-429 review: the fallback label — the same value as
+# analyst_service.UNPARSEABLE_LABEL_ERROR (locked equal by test), spelled here so the
+# guard below holds even if that import is what failed.
+_LABEL_ERROR = "label_error"
+
+
 def _unparseable(resp: dict) -> str:
     """T-429: ``"truncated"`` or ``"not_json"`` for a reply that did not parse — the ONE
     shared rule (``analyst_service._unparseable_reason``; its known mislabels are named
     there, and this module parses with the same lenient parser). Call it only after the
-    parse failed. The reply is voided either way; only the label names the cause."""
-    from intelligence.analyst.analyst_service import _unparseable_reason
-    return _unparseable_reason(resp.get("text", ""), resp.get("stop_reason"))
+    parse failed. The reply is voided either way; only the label names the cause.
+
+    GUARDED (T-429 review): both callers reach it after the spend is recorded. In the
+    blind scan a raise here would skip ``record_scan`` — the cadence would not advance
+    and the WEEKLY strong-tier call would repeat on every daily pulse against the budget
+    the analysts share. Any exception reads ``label_error`` and the caller carries on
+    exactly as on any other unparseable reply."""
+    try:
+        from intelligence.analyst.analyst_service import _unparseable_reason
+        return _unparseable_reason(resp.get("text", ""), resp.get("stop_reason"))
+    except Exception:   # noqa: BLE001 — a label must never skip the cadence write
+        return _LABEL_ERROR
 
 
 def _slug(s: str, n: int = 40) -> str:

@@ -117,10 +117,22 @@ def _unparseable_reason(text: Any, stop_reason: Any) -> str:
     return "truncated" if truncated else "not_json"
 
 
+# T-429 review: the label a caller falls back to if naming the parse failure itself
+# raises. The rule above is written never to raise; this is the belt to its braces.
+UNPARSEABLE_LABEL_ERROR = "label_error"
+
+
 def _unparseable_status(text: Any, stop_reason: Any) -> str:
     """T-427: the status form of ``_unparseable_reason`` — ``invalid:truncated`` or
-    ``invalid:not_json``. Either label voids the note (or report, or call)."""
-    return "invalid:" + _unparseable_reason(text, stop_reason)
+    ``invalid:not_json``. Either label voids the note (or report, or call).
+
+    T-429 review: GUARDED. It runs after the call was paid for and the spend recorded,
+    so a raise here must not escape and skip whatever the caller writes next; it reads
+    ``invalid:label_error`` instead, and the reply is voided all the same."""
+    try:
+        return "invalid:" + _unparseable_reason(text, stop_reason)
+    except Exception:   # noqa: BLE001 — a label must never cost the caller its next write
+        return "invalid:" + UNPARSEABLE_LABEL_ERROR
 
 
 def _filter_actions(raw_actions: List[dict], allowlist: set) -> "tuple[List[dict], List[dict]]":

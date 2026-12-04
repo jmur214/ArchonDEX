@@ -628,3 +628,73 @@ def test_the_pulse_reports_watchdog_truncated_and_writes_no_report(tmp_path, mon
     assert not list(tmp_path.rglob("watchdog_2026-12-03.json"))
     raws = list(tmp_path.rglob("watchdog_raw_2026-12-03.json"))
     assert len(raws) == 1 and json.loads(raws[0].read_text())["stop_reason"] == "max_tokens"
+
+
+# ── review round 2: a label that raises can never skip the write after the spend ─────────
+def _raise(*a, **k):
+    raise RuntimeError("the label rule raised")
+
+
+def _spend_rows(root: Path) -> int:
+    p = root / "spend.jsonl"
+    return sum(1 for ln in p.read_text().splitlines() if ln.strip()) if p.exists() else 0
+
+
+def test_the_fallback_label_is_one_value():
+    assert R._LABEL_ERROR == analyst_service.UNPARSEABLE_LABEL_ERROR == "label_error"
+
+
+def test_a_raising_rule_cannot_stop_the_scan_cadence(tmp_path, monkeypatch):
+    """Before the guard: spend recorded, record_scan never reached, scan_state ABSENT,
+    still due — the WEEKLY strong-tier call would repeat on every daily pulse. Now the
+    scan ends exactly as any unparseable reply does, labelled `label_error`."""
+    from intelligence.thesis_desk import thesis_scan
+
+    monkeypatch.setattr(analyst_service, "_unparseable_reason", _raise)
+    r = _run_scan(tmp_path, _reply(SCAN_CUT, "max_tokens"))
+    assert _spend_rows(tmp_path) == 1
+    assert (tmp_path / "scan_state.json").exists()
+    assert thesis_scan.due(TH_AS_OF, path=tmp_path / "scan_state.json") is False
+    assert r.reason == "unparseable_response" and r.rejected[0]["reason"] == "label_error"
+    assert _scan_voided(r, tmp_path)
+    assert _file_raw(r.raw_path)["stop_reason"] == "max_tokens"
+
+
+def test_a_raising_rule_cannot_break_the_weekly_thesis_pulse(tmp_path, monkeypatch):
+    """The scan, then the seed, through run_thesis_pulse: both replies are cut, the rule
+    raises on each, and the pulse still returns, records both spends, advances the
+    cadence and reports both as not filed."""
+    from intelligence.thesis_desk import thesis_scan
+
+    monkeypatch.setattr(analyst_service, "_unparseable_reason", _raise)
+    inbox = tmp_path / "thesis_inbox.md"
+    inbox.write_text("## AI picks and shovels\nThe physical supply chain behind every buildout.\n")
+    out = R.run_thesis_pulse(
+        TH_AS_OF, scan_model_call=_reply(SCAN_CUT, "max_tokens"),
+        seed_model_call=_reply(SEED_CUT, "max_tokens"), governor=_gov(tmp_path),
+        model_id_requested="fake-model", scan_prompt_path=SCAN_PROMPT,
+        seed_prompt_path=SEED_PROMPT, raw_dir=str(tmp_path / "raw"),
+        scan_projected_cost_usd=0.1, seed_projected_cost_usd=0.1, news=NEWS,
+        ledger=tmp_path / "thesis_calls.jsonl", scan_state=tmp_path / "scan_state.json",
+        prov_log=tmp_path / "scan_prov.jsonl", inbox=inbox,
+        now_iso=f"{TH_AS_OF}T13:00:00", today=TH_TODAY, force=True)
+    assert out["scan"]["reason"] == "unparseable_response" and out["scan"]["n_filed"] == 0
+    assert out["seeds"] == [{"seed_id": "ai_picks_and_shovels", "filed": False,
+                             "skip_reason": "invalid:label_error", "reason": None}]
+    assert _spend_rows(tmp_path) == 2
+    assert thesis_scan.due(TH_AS_OF, path=tmp_path / "scan_state.json") is False
+    assert not (tmp_path / "thesis_calls.jsonl").exists()
+
+
+def test_a_raising_rule_reads_label_error_at_every_caller_and_still_voids(tmp_path, monkeypatch):
+    """The other four callers take the guarded status form: the watchdog and the two
+    analysts would otherwise raise into the pulse (status error:<class>), and the event
+    service into run_forward's per-document catch (status invalid:error:<class>, the paid
+    call not counted in n_called). Each now reads label_error, voids, and has recorded
+    its raw reply with the stop_reason."""
+    monkeypatch.setattr(analyst_service, "_unparseable_reason", _raise)
+    for name, run in CALLERS.items():
+        got, voided, raw_stop = run(tmp_path / name, GENERIC_CUT, "max_tokens")
+        assert got == "label_error", f"{name}: {got!r}"
+        assert voided and raw_stop == "max_tokens", name
+        assert _spend_rows(tmp_path / name) == 1, name
