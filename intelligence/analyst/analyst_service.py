@@ -135,6 +135,23 @@ def _unparseable_status(text: Any, stop_reason: Any) -> str:
         return "invalid:" + UNPARSEABLE_LABEL_ERROR
 
 
+def _arm_output_cap(governor_cap: int, arm_cap: Optional[int]) -> int:
+    """T-360 / T-430: the output cap an analyst arm HANDS its model call — its own cap,
+    or the governor's.
+
+    Each arm (constrained and agentic) may carry its own cap (`tiers.daily_constrained` /
+    `tiers.daily_agentic` in config/llm_settings.json), set equal since T-430 so output
+    budget is not a difference between the A/B arms. The arm's cap may only RAISE the
+    governor's per-call cap, never lower it: the governor's cap is a cost control and an
+    arm's cap is a truncation fix. None or 0 means the arm has no cap of its own and hands
+    over the governor's. Both arms call this ONE rule, and each records the result in its
+    raw reply file (``max_output_tokens``). That is the value handed to the model call; the
+    live adapter puts it on the wire as ``max_tokens`` unless it is 0, which the adapter
+    replaces with ``tiers.<tier>.max_output_tokens`` (anthropic_adapter.make_model_call /
+    make_agentic_call)."""
+    return max(int(governor_cap), int(arm_cap or 0)) or int(governor_cap)
+
+
 def _filter_actions(raw_actions: List[dict], allowlist: set) -> "tuple[List[dict], List[dict]]":
     """The semantic firewall over shadow actions. Each action is validated
     INDEPENDENTLY so a single malformed/out-of-bounds/non-allowlisted action is
@@ -162,7 +179,11 @@ def run_daily_note(as_of, *, portfolios, allowlist, prompt_path,
                    model_id_requested: str, prompt_version: str,
                    projected_cost_usd: float, raw_dir: str,
                    watchlist=None, event_state=None, load_panel=None,
-                   now_iso: str = "1970-01-01T00:00:00") -> AnalystResult:
+                   now_iso: str = "1970-01-01T00:00:00",
+                   max_output_tokens: Optional[int] = None) -> AnalystResult:
+    """``max_output_tokens`` (T-430): this arm's OWN output cap, as the agentic arm has had
+    since T-360 — it may raise the governor's per-call cap, never lower it
+    (``_arm_output_cap``); None hands the model call the governor's cap."""
     month = str(now_iso)[:7]
 
     # 1. governor / kill switch — fail-closed, no call on refusal
@@ -182,8 +203,9 @@ def run_daily_note(as_of, *, portfolios, allowlist, prompt_path,
     prompt, prompt_sha = _prompt_text(prompt_path)
 
     # 3. ONE structured call (no tools, no loop); raw always archived
+    cap = _arm_output_cap(decision.max_output_tokens, max_output_tokens)
     try:
-        resp = model_call(prompt, bundle_json, decision.max_output_tokens)
+        resp = model_call(prompt, bundle_json, cap)
     except Exception as e:   # noqa: BLE001
         return AnalystResult(None, f"skipped:model_call_error:{type(e).__name__}")
 
@@ -195,6 +217,10 @@ def run_daily_note(as_of, *, portfolios, allowlist, prompt_path,
          # T-427: the API's own stop verdict — "max_tokens" makes a cut-off
          # reply diagnosable from the archive at a glance
          "stop_reason": resp.get("stop_reason"),
+         # T-430: the output cap HANDED to the model call (the adapter sends it
+         # as max_tokens unless it is 0; see _arm_output_cap) — read beside
+         # stop_reason, it says which cap a "max_tokens" stop hit
+         "max_output_tokens": cap,
          "input_bundle_sha256": bundle_sha256(bundle)}, default=str))
 
     # record spend regardless of validity (the call happened)
