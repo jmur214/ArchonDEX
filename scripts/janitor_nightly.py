@@ -193,15 +193,39 @@ def check_index_drift() -> Check:
                  mechanical=False)
 
 
-def check_census() -> Check:
-    """Read-only census review. The census is the referee — the janitor READS it and
-    never edits it (clock_census.py is on the guard's denylist)."""
+#: census_review's subprocess exit code for "the census ran and found a MISS" — distinct
+#: from a crash (a traceback exits 1), so the two are never reported as each other.
+CENSUS_DEGRADED_RC = 3
+
+
+def check_census(root: Optional[Path] = None) -> Check:
+    """The LAPTOP's clock census (T-428). Read-only; the census is the referee — the
+    janitor READS it and never edits it (clock_census.py is on the guard's denylist).
+
+    Until T-428 this only counted the registry, so the clocks whose artifacts exist only
+    on this machine (the janitor's own report, the similarity panel's receipt) were
+    censused NOWHERE: the cloud container cannot see them (it now reports them
+    NOT_OBSERVABLE), and nothing here ran them. This runs the real census against the
+    canonical tree as host=laptop: the laptop-scoped clocks are checked, the cloud-scoped
+    ones are named NOT_OBSERVABLE. A MISS fails the check and the census line names it; a
+    census that cannot run fails it too (laptop clocks UNVERIFIED), never a pass.
+
+    It runs before tonight's report is written, so `janitor_ran_nightly` here certifies
+    the PREVIOUS nights only — see that clock's CLOCK_NOTES entry."""
+    root = CANON if root is None else root
     r = _run([PY, "-c",
               "import sys;sys.path.insert(0,'.');"
-              "from paper_trader.clock_census import REGISTRY;"
-              "print(f'{len(REGISTRY)} clocks registered')"])
-    return Check("census_review", r.returncode == 0,
-                 (r.stdout or r.stderr).strip().splitlines()[-1] if (r.stdout or r.stderr) else "no output")
+              "from paper_trader.clock_census import HOST_LAPTOP, census_line, run_census;"
+              "c=run_census(root=sys.argv[1], host=HOST_LAPTOP);"
+              "print(census_line(c));"
+              f"sys.exit({CENSUS_DEGRADED_RC} if c['degraded'] else 0)",
+              str(root)])
+    out = (r.stdout or "").strip().splitlines()
+    if r.returncode in (0, CENSUS_DEGRADED_RC) and out:
+        return Check("census_review", r.returncode == 0, out[-1])
+    err = ((r.stderr or r.stdout or "").strip().splitlines() or ["no output"])[-1]
+    return Check("census_review", False,
+                 f"the census itself failed (rc {r.returncode}): {err} — laptop clocks UNVERIFIED")
 
 
 #: The janitor's OWN generated artifacts. They are written by the very run doing the
