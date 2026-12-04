@@ -762,15 +762,19 @@ ones. Equal caps take output budget out of the constrained-vs-agentic comparison
 That key is unchanged, so they keep 1,500. The constrained arm now reads its own key,
 `tiers.daily_constrained` (4,000), as the agentic arm has read `tiers.daily_agentic` since
 T-360 (now 4,000). Both arms apply one rule (`analyst_service._arm_output_cap`: an arm's cap may
-raise the governor's, never lower it). Each raw reply records the cap it was sent with:
-`raw_<date>.json` and `agentic_raw_<date>.json` gain `max_output_tokens`. The agentic cap binds
-each hop of its tool loop, as before.
+raise the governor's, never lower it). Each raw reply records the cap handed to its model
+call: `raw_<date>.json` and `agentic_raw_<date>.json` gain `max_output_tokens`. The live adapter
+puts that value on the wire as `max_tokens` unless it is 0, which it replaces with
+`tiers.daily.max_output_tokens`; an arm's own cap is always a positive integer (a present
+malformed value — 0, -1, `true`, `"4000"`, `4000.9`, `null` — makes that arm's step
+`error:ValueError` with no call, never a silent fallback). The agentic cap binds each hop of
+its tool loop, as before.
 
 **Pre-stated outcome measure** (written 2026-12-03, before any reply under the new cap):
 
 1. **The artifact.** The first cloud `raw_<date>.json` and `agentic_raw_<date>.json` on the
-   T-430 image both carry `"max_output_tokens": 4000`; a 1,500 or 3,000 there means the image
-   or the settings file is not the one shipped.
+   T-430 image both carry `"max_output_tokens": 4000` (the cap handed to the model call); a
+   1,500 or 3,000 there means the image or the settings file is not the one shipped.
 2. **Truncation stops.** Over the first 20 sessions on the new image, no note in either arm is
    voided `invalid:truncated`. A reply that stops at `max_tokens` with a 4,000 cap means the
    replies have changed character, and the question is then why, not a higher cap.
