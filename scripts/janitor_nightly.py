@@ -203,9 +203,10 @@ def check_census(root: Optional[Path] = None) -> Check:
     janitor READS it and never edits it (clock_census.py is on the guard's denylist).
 
     Until T-428 this only counted the registry, so the clocks whose artifacts exist only
-    on this machine (the janitor's own report, the similarity panel's receipt) were
-    censused NOWHERE: the cloud container cannot see them (it now reports them
-    NOT_OBSERVABLE), and nothing here ran them. This runs the real census against the
+    on this machine were censused NOWHERE: the cloud container cannot see them (it now
+    reports them NOT_OBSERVABLE), and nothing here ran them. Today that is
+    `janitor_ran_nightly` alone (the similarity-panel clock was retired by T-428 — see
+    clock_census.RETIRED_CLOCKS). This runs the real census against the
     canonical tree as host=laptop: the laptop-scoped clocks are checked, the cloud-scoped
     ones are named NOT_OBSERVABLE. A MISS fails the check and the census line names it; a
     census that cannot run fails it too (laptop clocks UNVERIFIED), never a pass.

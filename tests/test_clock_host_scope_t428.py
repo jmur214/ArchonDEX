@@ -5,8 +5,12 @@ janitor_ran_nightly, fleet_mirror_slice_rolled`. None was a real stall:
 
   * `fleet_mirror_slice_rolled` read a SNAPSHOT through the dated-series reader and could
     never advance ("no dated rows" on every run of its life);
-  * the other two watch files that exist only on the laptop, which the container's state
-    root never holds, so they MISSED forever in the cloud and were censused nowhere else.
+  * `janitor_ran_nightly` watches a file that exists only on the laptop, which the
+    container's state root never holds — so it MISSED forever in the cloud and was
+    censused nowhere else. It is now host-scoped and censused by the laptop janitor;
+  * `similarity_panel_refreshed` watched a feed nothing schedules and nothing consumes —
+    so it was RETIRED (round 2), not scoped: on the laptop it would only have swapped one
+    nightly false alarm for another.
 
 These tests drive `run_census` on temp roots shaped like the cloud's and the laptop's, and
 the janitor's real `check_census` subprocess. Every scoping rule is checked in its
@@ -15,6 +19,7 @@ pass.
 """
 from __future__ import annotations
 
+import datetime as dt
 import json
 import shutil
 import sys
@@ -28,13 +33,14 @@ sys.path.insert(0, str(ROOT))
 import paper_trader.clock_census as cc  # noqa: E402
 from paper_trader.clock_census import (  # noqa: E402
     ADVANCED, CLOCK_NOTES, CLOUD_SIGNAL_ENV, HOST_CLOUD, HOST_LAPTOP, KNOWN_HOSTS, MISS,
-    NOT_DUE, NOT_OBSERVABLE, REGISTRY, census_line, detect_host, run_census)
+    NOT_DUE, NOT_OBSERVABLE, REGISTRY, RETIRED_CLOCKS, SIGNAL_DECLARED, census_line,
+    detect_host, run_census)
 from paper_trader.cloud_state import DURABLE_DIRS, DURABLE_PATHS  # noqa: E402
 from paper_trader.fleet_mirror import SLICE_REL, MirrorSlice, build_slice  # noqa: E402
 
 AS_OF = "2026-12-03"
 REAL_SLICE = ROOT / "tests/fixtures/t428_cloud_2026_12_03/fleet_mirror_slice.json"
-LAPTOP_CLOCKS = {"janitor_ran_nightly", "similarity_panel_refreshed"}
+LAPTOP_CLOCKS = {"janitor_ran_nightly"}
 JANITOR_REPORT = "data/state/janitor_report.md"
 SIMILARITY_RECEIPT = "data/edgar/similarity_panel_refresh.json"
 # The laptop's real receipt as of 2026-12-03 (data/edgar/similarity_panel_refresh.json).
@@ -114,23 +120,23 @@ def test_the_slice_clock_still_covers_its_durable_path():
     assert clock.covers == (SLICE_REL,) and SLICE_REL in DURABLE_PATHS
 
 
-# ---------- (b) host detection ----------
-@pytest.mark.parametrize("declared,env,want", [
-    (None, {}, None),                                     # no signal: undetermined
-    (None, {CLOUD_SIGNAL_ENV: "abc"}, HOST_CLOUD),        # the Batch platform signal
-    (None, {CLOUD_SIGNAL_ENV: ""}, None),                 # empty is not a signal
-    (HOST_LAPTOP, {}, HOST_LAPTOP),                       # the janitor's declaration
-    (HOST_CLOUD, {}, HOST_CLOUD),
-    (HOST_CLOUD, {CLOUD_SIGNAL_ENV: "abc"}, HOST_CLOUD),
-    (HOST_LAPTOP, {CLOUD_SIGNAL_ENV: "abc"}, None),       # contradiction: undetermined
-    ("mars", {}, None),                                   # unknown host: undetermined
-    ("mars", {CLOUD_SIGNAL_ENV: "abc"}, None),
+# ---------- (b) host detection, and the record of it ----------
+@pytest.mark.parametrize("declared,env,want,signal", [
+    (None, {}, None, None),                                   # no signal: undetermined
+    (None, {CLOUD_SIGNAL_ENV: "abc"}, HOST_CLOUD, CLOUD_SIGNAL_ENV),   # the Batch platform
+    (None, {CLOUD_SIGNAL_ENV: ""}, None, None),               # empty is not a signal
+    (HOST_LAPTOP, {}, HOST_LAPTOP, SIGNAL_DECLARED),          # the janitor's declaration
+    (HOST_CLOUD, {}, HOST_CLOUD, SIGNAL_DECLARED),
+    (HOST_CLOUD, {CLOUD_SIGNAL_ENV: "abc"}, HOST_CLOUD, f"{SIGNAL_DECLARED}+{CLOUD_SIGNAL_ENV}"),
+    (HOST_LAPTOP, {CLOUD_SIGNAL_ENV: "abc"}, None, None),     # contradiction: undetermined
+    ("mars", {}, None, None),                                 # unknown host: undetermined
+    ("mars", {CLOUD_SIGNAL_ENV: "abc"}, None, None),
     # the state bucket is set on the laptop for local runs: it is NOT a cloud signal
-    (None, {"ARCHONDEX_PAPER_STATE_BUCKET": "b", "ARCHONDEX_PAPER_STRATEGY": "x"}, None),
+    (None, {"ARCHONDEX_PAPER_STATE_BUCKET": "b", "ARCHONDEX_PAPER_STRATEGY": "x"}, None, None),
 ])
-def test_detect_host(declared, env, want):
-    host, basis = detect_host(declared, env=env)
-    assert host == want, basis
+def test_detect_host(declared, env, want, signal):
+    host, sig, basis = detect_host(declared, env=env)
+    assert (host, sig) == (want, signal), basis
     assert basis
 
 
@@ -142,15 +148,16 @@ def _cloud_shaped_root(tmp_path: Path) -> Path:
     return tmp_path
 
 
-def test_IN_THE_CLOUD_the_laptop_clocks_are_named_NOT_OBSERVABLE_never_missed(tmp_path,
-                                                                              monkeypatch):
+def test_IN_THE_CLOUD_the_laptop_clock_is_named_NOT_OBSERVABLE_never_missed(tmp_path,
+                                                                            monkeypatch):
     monkeypatch.setenv(CLOUD_SIGNAL_ENV, "job-1")
     c = run_census(root=str(_cloud_shaped_root(tmp_path)), as_of=AS_OF)
-    assert c["host"] == HOST_CLOUD and CLOUD_SIGNAL_ENV in c["host_basis"]
+    assert c["host"] == HOST_CLOUD and c["host_signal"] == CLOUD_SIGNAL_ENV
+    assert CLOUD_SIGNAL_ENV in c["host_basis"]
     unseen = {u["clock"]: u for u in c["not_observable"]}
     assert set(unseen) == LAPTOP_CLOCKS
     assert all(u["observable_on"] == [HOST_LAPTOP] for u in unseen.values())
-    assert c["n_not_observable"] == 2
+    assert c["n_not_observable"] == 1
     missed = {m["clock"] for m in c["missed"]}
     assert not (missed & LAPTOP_CLOCKS), "a clock this host cannot see is not a MISS"
     assert c["detail"]["fleet_mirror_slice_rolled"]["status"] == ADVANCED
@@ -159,8 +166,8 @@ def test_IN_THE_CLOUD_the_laptop_clocks_are_named_NOT_OBSERVABLE_never_missed(tm
             == len(REGISTRY))
     assert c["n_expected"] == c["n_advanced"] + c["n_missed"]
     line = census_line(c)
-    assert "NOT OBSERVABLE on host=cloud (2)" in line
-    assert "similarity_panel_refreshed" in line and "janitor_ran_nightly" in line
+    assert "NOT OBSERVABLE on host=cloud (1): laptop-only: janitor_ran_nightly" in line
+    assert line.endswith(f"host=cloud via {CLOUD_SIGNAL_ENV}"), line
 
 
 def test_a_laptop_clock_is_NEVER_counted_ADVANCED_off_its_host_even_with_a_fresh_file(
@@ -176,13 +183,14 @@ def test_a_laptop_clock_is_NEVER_counted_ADVANCED_off_its_host_even_with_a_fresh
 
 
 def test_UNDETERMINED_host_censuses_every_clock_exactly_as_before(tmp_path):
-    """No platform signal and no declaration: the laptop clocks MISS on a cloud-shaped
-    root, as they did before T-428 — fail-closed, nothing scoped away."""
+    """No platform signal and no declaration: the laptop clock MISSES on a cloud-shaped
+    root, as it did before T-428 — fail-closed, nothing scoped away — and the line says so."""
     c = run_census(root=str(_cloud_shaped_root(tmp_path)), as_of=AS_OF)
-    assert c["host"] is None and c["n_not_observable"] == 0 and c["not_observable"] == []
-    missed = {m["clock"] for m in c["missed"]}
-    assert LAPTOP_CLOCKS <= missed
-    assert "NOT OBSERVABLE" not in census_line(c)
+    assert c["host"] is None and c["host_signal"] is None
+    assert c["n_not_observable"] == 0 and c["not_observable"] == []
+    assert LAPTOP_CLOCKS <= {m["clock"] for m in c["missed"]}
+    line = census_line(c)
+    assert "NOT OBSERVABLE" not in line and "host=undetermined (no signal)" in line
 
 
 @pytest.mark.parametrize("host", ["mars", "Laptop", ""])
@@ -210,7 +218,7 @@ def test_a_clock_with_no_or_an_UNKNOWN_scope_is_censused_on_every_host(tmp_path,
         assert c["detail"]["t428_probe"] == {"status": MISS, "detail": "probe ran"}, (h, c)
 
 
-def test_a_cloud_host_with_nothing_scoped_out_keeps_todays_clean_line():
+def test_a_pre_T428_census_dict_keeps_todays_clean_line():
     line = census_line({"degraded": False, "clocks_advanced": "3/3", "n_not_due": 1,
                         "missed": [], "not_observable": []})
     assert line.endswith("all clocks running")
@@ -218,15 +226,17 @@ def test_a_cloud_host_with_nothing_scoped_out_keeps_todays_clean_line():
 
 def test_the_clean_line_never_claims_ALL_clocks_when_some_were_not_observed():
     line = census_line({"degraded": False, "clocks_advanced": "18/18", "n_not_due": 4,
-                        "missed": [], "host": HOST_CLOUD,
+                        "missed": [], "host": HOST_CLOUD, "host_signal": CLOUD_SIGNAL_ENV,
                         "not_observable": [{"clock": "janitor_ran_nightly",
                                             "observable_on": [HOST_LAPTOP]}]})
     assert "all observable clocks running" in line and "all clocks running" not in line
     assert "laptop-only: janitor_ran_nightly" in line
 
 
-def test_NOT_OBSERVABLE_alone_does_not_page(tmp_path, monkeypatch):
-    """The heartbeat notify fires on a MISS; a clock this host cannot see is not one —
+def test_the_HEARTBEAT_records_the_host_and_the_signal_and_NOT_OBSERVABLE_does_not_page(
+        tmp_path, monkeypatch):
+    """The first in-cloud artifact must prove which host was detected and from what
+    signal. And the notify fires on a MISS; a clock this host cannot see is not one —
     that is the cry-wolf this task removes. The block still carries it, by name."""
     from paper_trader.heartbeat import PaperHeartbeat
     monkeypatch.setenv(CLOUD_SIGNAL_ENV, "job-1")
@@ -238,6 +248,8 @@ def test_NOT_OBSERVABLE_alone_does_not_page(tmp_path, monkeypatch):
     hb.record_clock_census(c)
     st = json.loads((tmp_path / "hb.json").read_text())["clock_census"]
     assert fired == []
+    assert (st["host"], st["host_signal"]) == (HOST_CLOUD, CLOUD_SIGNAL_ENV)
+    assert CLOUD_SIGNAL_ENV in st["host_basis"]
     assert {u["clock"] for u in st["not_observable"]} == LAPTOP_CLOCKS
 
 
@@ -256,7 +268,7 @@ def test_a_clock_over_a_DURABLE_artifact_is_observable_in_the_cloud():
     assert not bad, bad
 
 
-def test_the_laptop_only_clocks_are_exactly_the_two_never_synced_files():
+def test_the_only_laptop_only_clock_is_the_janitors_never_synced_report():
     laptop_only = {c.name for c in REGISTRY if HOST_CLOUD not in c.hosts}
     assert laptop_only == LAPTOP_CLOCKS
     for c in REGISTRY:
@@ -271,26 +283,47 @@ def test_every_clock_the_cloud_cannot_see_says_where_it_IS_censused():
             assert "census_review" in note and "NOT_OBSERVABLE" in note, c.name
 
 
-# ---------- (b) the laptop census exists and runs the laptop clocks ----------
-def _laptop_root(tmp_path: Path, receipt: dict, report_date: str) -> Path:
-    _write(tmp_path, SIMILARITY_RECEIPT, json.dumps(receipt))
-    _write(tmp_path, JANITOR_REPORT, f"# Janitor nightly report — {report_date}\n")
-    return tmp_path
+# ---------- round 2: the similarity clock is RETIRED, and stays retired ----------
+def test_a_RETIRED_clock_stays_retired_until_its_condition_is_met():
+    """Re-registering a retired clock without meeting its condition (a scheduled refresh
+    with a real receipt, then a consumer) must fail here. Meeting it means removing the
+    RETIRED_CLOCKS record in the same change — a decision, never a drift."""
+    live = {c.name for c in REGISTRY}
+    for name, rec in RETIRED_CLOCKS.items():
+        assert name not in live, (f"{name} is RETIRED ({rec['retired']}): re-register only "
+                                  f"when — {rec['reregister_when']}")
+        assert name not in CLOCK_NOTES, f"{name} is retired; its note lives in the record"
+        for key in ("retired", "reason", "reregister_when", "artifact"):
+            assert rec.get(key), f"{name}: retirement record missing {key!r}"
+    assert "similarity_panel_refreshed" in RETIRED_CLOCKS
 
 
-def test_on_the_laptop_the_laptop_clocks_ARE_censused_and_the_cloud_ones_named():
-    names_censused = {c.name for c in REGISTRY if cc._observable_on(c, HOST_LAPTOP)}
-    assert names_censused == LAPTOP_CLOCKS
+def test_the_retired_clock_watched_nothing_durable():
+    """Retiring it drops no durable path from the covered-or-exempt tripwire."""
+    rec = RETIRED_CLOCKS["similarity_panel_refreshed"]
+    assert rec["artifact"] == SIMILARITY_RECEIPT
+    assert SIMILARITY_RECEIPT not in DURABLE_PATHS
 
 
-def test_the_similarity_panels_TRUE_miss_is_reported_on_the_laptop_not_hidden(tmp_path):
-    """The laptop's real receipt (2026-08-15, ran=false, 110 days against 45)."""
-    root = _laptop_root(tmp_path, BOOTSTRAP_RECEIPT, AS_OF)
-    c = run_census(root=str(root), as_of=AS_OF, host=HOST_LAPTOP)
-    sim = c["detail"]["similarity_panel_refreshed"]
-    assert sim["status"] == MISS and "110d ago EXCEEDS the 45d budget" in sim["detail"]
-    assert "EXEMPT-WITH-REASON" in sim["note"]
-    assert c["degraded"] is True and "similarity_panel_refreshed" in census_line(c)
+def test_the_110_day_receipt_no_longer_raises_an_alarm_anywhere(tmp_path, monkeypatch):
+    """The laptop holds the 2026-08-15 bootstrap receipt; nothing censuses it now, on
+    either host — the false alarm is gone rather than moved."""
+    _write(tmp_path, SIMILARITY_RECEIPT, json.dumps(BOOTSTRAP_RECEIPT))
+    _write(tmp_path, JANITOR_REPORT, f"# Janitor nightly report — {AS_OF}\n")
+    for host in (HOST_LAPTOP, None):
+        c = run_census(root=str(tmp_path), as_of=AS_OF, host=host)
+        assert "similarity_panel_refreshed" not in c["detail"]
+        assert "similarity_panel_refreshed" not in census_line(c)
+
+
+# ---------- (b)/(d) the laptop census: the janitor clock, current and stale ----------
+def _report(root: Path, date: str) -> Path:
+    _write(root, JANITOR_REPORT, f"# Janitor nightly report — {date}\n")
+    return root
+
+
+def test_on_the_laptop_exactly_the_laptop_clocks_are_censused():
+    assert {c.name for c in REGISTRY if cc._observable_on(c, HOST_LAPTOP)} == LAPTOP_CLOCKS
 
 
 def _janitor():
@@ -298,25 +331,24 @@ def _janitor():
     return jn
 
 
-def test_the_JANITORS_census_review_runs_the_laptop_clocks_and_FAILS_on_the_true_miss(
-        tmp_path):
-    jn = _janitor()
-    chk = jn.check_census(root=_laptop_root(tmp_path, BOOTSTRAP_RECEIPT, AS_OF))
-    assert chk.name == "census_review" and chk.ok is False
-    assert "MISSED: similarity_panel_refreshed" in chk.detail
-    assert "NOT OBSERVABLE on host=laptop" in chk.detail
-    for name in LAPTOP_CLOCKS:
-        assert name not in chk.detail.split("NOT OBSERVABLE", 1)[1], (
-            f"{name} must be censused on the laptop, not scoped out of it")
-
-
-def test_the_janitors_census_review_PASSES_when_the_laptop_clocks_are_in_budget(tmp_path):
-    import datetime as dt
+def test_the_JANITORS_census_review_PASSES_when_the_report_is_current(tmp_path):
     today = dt.date.today().isoformat()          # the subprocess censuses as of today
-    fresh = {**BOOTSTRAP_RECEIPT, "refreshed_at": f"{today}T03:00:00+00:00", "ran": True}
-    chk = _janitor().check_census(root=_laptop_root(tmp_path, fresh, today))
-    assert chk.ok is True, chk.detail
-    assert "all observable clocks running" in chk.detail
+    chk = _janitor().check_census(root=_report(tmp_path, today))
+    assert chk.name == "census_review" and chk.ok is True, chk.detail
+    assert chk.detail.startswith("CLOCK-CENSUS clocks_advanced=1/1 not_due=0 — all "
+                                 "observable clocks running"), chk.detail
+    assert "NOT OBSERVABLE on host=laptop" in chk.detail
+    assert chk.detail.endswith(f"host=laptop via {SIGNAL_DECLARED}"), chk.detail
+
+
+def test_the_JANITORS_census_review_FAILS_when_the_report_is_3_days_stale(tmp_path):
+    stale = (dt.date.today() - dt.timedelta(days=3)).isoformat()
+    chk = _janitor().check_census(root=_report(tmp_path, stale))
+    assert chk.ok is False, chk.detail
+    assert chk.detail.startswith("[CLOCK-CENSUS][ALERT] clocks_advanced=0/1 MISSED: "
+                                 "janitor_ran_nightly"), chk.detail
+    tail = chk.detail.split("NOT OBSERVABLE", 1)[1]
+    assert "janitor_ran_nightly" not in tail, "censused on the laptop, not scoped out of it"
 
 
 def test_a_census_that_cannot_run_is_a_FAIL_never_a_pass(tmp_path, monkeypatch):
@@ -334,12 +366,10 @@ def test_the_janitor_watch_note_says_it_certifies_only_PREVIOUS_nights():
     assert "asleep or off" in note and "NO row and NO log" in note
 
 
-def test_the_janitor_reads_its_previous_report_as_NOT_DUE_inside_budget(tmp_path):
-    root = _laptop_root(tmp_path, BOOTSTRAP_RECEIPT, "2026-12-02")
-    got = run_census(root=str(root), as_of=AS_OF, host=HOST_LAPTOP)["detail"][
-        "janitor_ran_nightly"]
-    assert got["status"] == NOT_DUE, got
-    root = _laptop_root(tmp_path, BOOTSTRAP_RECEIPT, "2026-11-30")
-    got = run_census(root=str(root), as_of=AS_OF, host=HOST_LAPTOP)["detail"][
-        "janitor_ran_nightly"]
-    assert got["status"] == MISS, got
+@pytest.mark.parametrize("report_date,status", [
+    ("2026-12-03", ADVANCED), ("2026-12-02", NOT_DUE), ("2026-12-01", NOT_DUE),
+    ("2026-11-30", MISS)])
+def test_the_janitor_clock_on_the_laptop_by_report_age(tmp_path, report_date, status):
+    got = run_census(root=str(_report(tmp_path, report_date)), as_of=AS_OF,
+                     host=HOST_LAPTOP)["detail"]["janitor_ran_nightly"]
+    assert got["status"] == status, got

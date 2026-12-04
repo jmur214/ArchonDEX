@@ -113,12 +113,13 @@ def _last_date_in_jsonl(p: Path, fields=("as_of", "date", "trade_date", "timesta
 #
 # The 2026-12-03 cloud census read `clocks_advanced=18/21 MISSED: similarity_panel_refreshed,
 # janitor_ran_nightly, fleet_mirror_slice_rolled` — and had read much the same every day.
-# Two of those clocks watch files that exist only on the owner's laptop (the janitor's
+# Two of those clocks watched files that exist only on the owner's laptop (the janitor's
 # report; the similarity panel's refresh receipt). Neither is in DURABLE_PATHS, so neither
 # ever reaches S3 paper_state/, so in the container they MISSED forever: a structural
-# miss, the cry-wolf shape that buries a real one.
+# miss, the cry-wolf shape that buries a real one. (The similarity clock was then RETIRED
+# outright — it watched a feed nothing schedules and nothing consumes; see RETIRED_CLOCKS.)
 #
-# The fix is not to drop them. Each clock DECLARES its hosts; the census learns which host
+# The fix is not to drop a live clock. Each clock DECLARES its hosts; the census learns which host
 # it is running on; a clock this host cannot see is reported NOT_OBSERVABLE, by name, in
 # the line — and is censused on the host that CAN see it (the laptop's nightly janitor
 # runs the laptop-scoped clocks; see scripts/janitor_nightly.check_census).
@@ -142,15 +143,24 @@ the AWS Batch job ID" — and excludes it on no platform (only the EKS node-UID 
 platform-restricted). It is set by the platform, not by our job definition, so a template
 that lags the live revision cannot drop it, and a laptop process does not have it.
 NOT YET WITNESSED in our container: `describe-jobs` lists only the job definition's own
-environment. The census records `host` and `host_basis`, so the first in-cloud heartbeat
+environment. The census records `host`, `host_signal` and `host_basis` in the heartbeat
+block and ends its line with `host=<host> via <signal>`, so the first in-cloud heartbeat
 after a deploy is the witness; if it is absent there, the census fails closed to censusing
-every clock (the two laptop clocks MISS again, by name). Deliberately NOT the state bucket:
+every clock (the laptop clock MISSES again, by name, and the line says `host=undetermined`). Deliberately NOT the state bucket:
 ARCHONDEX_PAPER_STATE_BUCKET is also set on the laptop for local runs against S3."""
 
 
-def detect_host(declared: Optional[str] = None,
-                env: Optional[Mapping[str, str]] = None) -> Tuple[Optional[str], str]:
-    """The host this census runs on, and how that was established: ``(host | None, basis)``.
+SIGNAL_DECLARED = "declared"
+"""`host_signal` when the caller's declaration established the host."""
+
+
+def detect_host(declared: Optional[str] = None, env: Optional[Mapping[str, str]] = None
+                ) -> Tuple[Optional[str], Optional[str], str]:
+    """The host this census runs on, the SIGNAL that established it, and a sentence saying
+    how: ``(host | None, signal | None, basis)``. ``signal`` is CLOUD_SIGNAL_ENV (the
+    platform), SIGNAL_DECLARED (the caller), ``"declared+" + CLOUD_SIGNAL_ENV`` (both), or
+    None when the host is undetermined — a structured field so the first artifact can prove
+    which branch ran, rather than a reader parsing the sentence.
 
     ``declared`` is the caller's statement (the laptop janitor passes HOST_LAPTOP — it runs
     under launchd on the laptop by construction). Without one, only the platform signal can
@@ -161,17 +171,20 @@ def detect_host(declared: Optional[str] = None,
     in_batch = bool(env.get(CLOUD_SIGNAL_ENV))
     if declared is None:
         if in_batch:
-            return HOST_CLOUD, f"{CLOUD_SIGNAL_ENV} is set (an AWS Batch job container)"
-        return None, (f"no host declared and {CLOUD_SIGNAL_ENV} unset — host undetermined, "
-                      f"every clock censused")
+            return (HOST_CLOUD, CLOUD_SIGNAL_ENV,
+                    f"{CLOUD_SIGNAL_ENV} is set (an AWS Batch job container)")
+        return None, None, (f"no host declared and {CLOUD_SIGNAL_ENV} unset — host "
+                            f"undetermined, every clock censused")
     if declared not in KNOWN_HOSTS:
-        return None, (f"declared host {declared!r} is not one of {list(KNOWN_HOSTS)} — "
-                      f"undetermined, every clock censused")
+        return None, None, (f"declared host {declared!r} is not one of {list(KNOWN_HOSTS)} "
+                            f"— undetermined, every clock censused")
     if in_batch and declared != HOST_CLOUD:
-        return None, (f"declared host {declared!r} but {CLOUD_SIGNAL_ENV} is set — "
-                      f"contradictory, every clock censused")
-    return declared, "declared by the caller" + (f", confirmed by {CLOUD_SIGNAL_ENV}"
-                                                 if in_batch else "")
+        return None, None, (f"declared host {declared!r} but {CLOUD_SIGNAL_ENV} is set — "
+                            f"contradictory, every clock censused")
+    if in_batch:
+        return (declared, f"{SIGNAL_DECLARED}+{CLOUD_SIGNAL_ENV}",
+                f"declared by the caller, confirmed by {CLOUD_SIGNAL_ENV}")
+    return declared, SIGNAL_DECLARED, "declared by the caller"
 
 
 # --------------------------------------------------------------------------------------
@@ -613,6 +626,10 @@ _ROLLED = [
 def _similarity_panel_refreshed(root: Path, as_of: str) -> ClockResult:
     """T-341b: the T-237 similarity panel must be REFRESHED on its cadence.
 
+    RETIRED FROM THE REGISTRY (T-428, 2026-12-03) — see RETIRED_CLOCKS. The check is kept
+    intact and tested (tests/test_similarity_panel_clock_t341b.py) so that re-registering
+    it, once its condition is met, is one line and not a rewrite.
+
     It went 8 weeks stale with no clock at all. The clock ages the refresh RECEIPT,
     not the panel's newest decision_date, because that date conflates two states a
     census must never confuse: "no new 10-Ks were filed" (healthy — filings are
@@ -669,10 +686,7 @@ REGISTRY: List[Clock] = (
      # snapshot job has its own exit-code gate, and the laptop never holds the 8-K files
      # account 1 alone writes, so censusing this there would be a structural miss.
      Clock("archive_feeds_in_budget", _archive_feeds_in_budget, (), _CLOUD),
-     # LAPTOP: written by scripts/refresh_similarity_panel_t341b.py, which runs by hand
-     # against the main checkout; data/edgar/ is not durable-synced.
-     Clock("similarity_panel_refreshed", _similarity_panel_refreshed,
-           ("data/edgar/similarity_panel_refresh.json",), _LAPTOP),
+     # `similarity_panel_refreshed` is RETIRED, not scoped (T-428): see RETIRED_CLOCKS.
      Clock("exec_ledger_on_fill_days", _exec_ledger_on_fill_days,
            ("data/state/exec_cost_ledger.jsonl", "data/paper_state/orders.jsonl"), _CLOUD),
      Clock("digest_written_weekly", _digest_written_weekly,
@@ -713,19 +727,6 @@ CLOCK_NOTES: Dict[str, str] = {
         "night it fires again), never tonight's. A janitor that does not fire cannot "
         "report itself; on a laptop host that silence is the asleep-or-off case above."
     ),
-    "similarity_panel_refreshed": (
-        "EXEMPT-WITH-REASON from the consumer requirement: this dataset currently has NO "
-        "consumer — its intended one is the T-341 filing-change flag, pending the parser "
-        "repair (15.1% of filings fail the section carve; 15 tickers fully blind). The "
-        "clock is forward-correct and stays: it costs nothing and the panel already went "
-        "8 weeks stale once with no clock at all. Re-point this note when T-341 lands. "
-        "HOST SCOPE (T-428): laptop-only — the receipt is written by "
-        "scripts/refresh_similarity_panel_t341b.py, run by hand against the main checkout; "
-        "data/edgar/ is never synced, so the cloud census reports it NOT_OBSERVABLE and the "
-        "laptop janitor's census_review censuses it. Its MISS there is TRUE, not "
-        "structural: the only receipt is the 2026-08-15 receipt-only bootstrap (ran=false), "
-        "a MISS every day since 2026-09-30 (budget 45 days, last in-budget day 09-29). "
-        "Its budget was NOT moved to hide that."),
     "fleet_mirror_slice_rolled": (
         "T-428: censused as a SNAPSHOT (run_date == as_of), not as a dated series. Before "
         "this it read 'no dated rows' on every run of its life; any history before "
@@ -733,6 +734,39 @@ CLOCK_NOTES: Dict[str, str] = {
     "digest_written_weekly": (
         "Registered by T-346 while the generator has ZERO production callers. Until the "
         "digest is wired into the pulse this clock reports a TRUE miss, not a false one."),
+}
+
+# T-428 — clocks RETIRED from the registry, each with the date, the reason, and the
+# condition for re-registering it. Retired is not exempt: EXEMPT says "this artifact needs
+# no clock"; RETIRED says "this clock watched a feed that never landed, so watching it was
+# an alarm about nothing". The rule ("durable-but-never-fed -> retire, don't feed",
+# 2026-09-16): when a feed never lands, retire the watcher. Running a refresh only to turn
+# a clock green would manufacture a channel to satisfy a metric. A test keeps each entry
+# out of REGISTRY and CLOCK_NOTES until its condition is met and this entry is removed.
+RETIRED_CLOCKS: Dict[str, Dict[str, str]] = {
+    "similarity_panel_refreshed": {
+        "retired": "2026-12-03",
+        "ticket": "T-428 (registered by T-341b, 2026-08-15)",
+        "artifact": "data/edgar/similarity_panel_refresh.json",
+        "check": "_similarity_panel_refreshed (kept intact, unregistered)",
+        "reason": (
+            "Never fed and never consumed. scripts/refresh_similarity_panel_t341b.py has "
+            "never been scheduled — no launchd plist, no cron entry and no pulse step "
+            "calls it — and its only receipt is the 2026-08-15 receipt-only bootstrap "
+            "(ran=false). The panel (data/edgar/similarity_panel.parquet) has no "
+            "production consumer: its intended one, the T-341 filing-change flag, was never "
+            "built, and its research use, B-6 Lazy Prices (T-383), was REFUTED in both arms; "
+            "the only readers are the T-237 research scripts. On the laptop the clock read "
+            "a MISS every day since 2026-09-30 (110 days against a 45-day budget on "
+            "2026-12-03), and in the cloud, which never holds data/edgar/, a MISS on every "
+            "run: two alarms about a feed nothing schedules and nothing reads."),
+        "reregister_when": (
+            "Whoever builds a consumer of the similarity panel must FIRST schedule the "
+            "refresh (a launchd job in scripts/launchd_canon.LIVE_JOBS, or a pulse step), "
+            "observe its first real receipt (ran=true), and THEN re-register this clock: "
+            "restore the Clock entry (host laptop unless the refresh moves to the cloud), "
+            "add its CLOCK_NOTES entry naming the consumer, and remove this record."),
+    },
 }
 
 # Durable paths deliberately NOT clock-censused, each with a REASON. The tripwire test
@@ -881,7 +915,7 @@ def run_census(root: Optional[str] = None, as_of: Optional[str] = None,
     import datetime as dt
     base = Path(root) if root else Path(__file__).resolve().parents[1]
     day = as_of or dt.date.today().isoformat()
-    running, basis = detect_host(host)
+    running, signal, basis = detect_host(host)
     results: List[ClockResult] = []
     scope: Dict[str, Tuple[str, ...]] = {}
     for c in REGISTRY:
@@ -904,7 +938,9 @@ def run_census(root: Optional[str] = None, as_of: Optional[str] = None,
     return {
         "_schema": "clock_census/v1",
         "as_of": day,
-        "host": running, "host_basis": basis,
+        # T-428: which host, from WHICH signal (structured), and the sentence — all three
+        # land in the heartbeat's clock_census block, so the first artifact proves them.
+        "host": running, "host_signal": signal, "host_basis": basis,
         "clocks_advanced": f"{len(advanced)}/{n_expected}",
         "n_advanced": len(advanced), "n_expected": n_expected,
         "n_not_due": len(not_due), "n_missed": len(missed),
@@ -932,14 +968,27 @@ def _not_observable_clause(census: Dict[str, Any]) -> str:
     return (f" | NOT OBSERVABLE on host={census.get('host')} ({len(unseen)}): {parts}")
 
 
+def _host_clause(census: Dict[str, Any]) -> str:
+    """Which host the census decided it ran on, and the SIGNAL that decided it — so the
+    line itself (the CloudWatch log, the janitor report) proves the branch taken. Absent
+    only for a census dict built before T-428 (no `host_signal` key at all)."""
+    if "host_signal" not in census:
+        return ""
+    if census.get("host") is None:
+        return " | host=undetermined (no signal) — every clock censused"
+    return f" | host={census['host']} via {census['host_signal']}"
+
+
 def census_line(census: Dict[str, Any]) -> str:
     """The heartbeat one-liner. Names the failing clock — a count alone isn't actionable.
 
     T-428: clocks this host could not observe are named too, after the verdict, and the
-    clean form then claims only "all observable clocks running" — never "all clocks"."""
-    unseen = _not_observable_clause(census)
+    clean form then claims only "all observable clocks running" — never "all clocks". The
+    line ends with the host and the signal that established it."""
+    unseen = _not_observable_clause(census) + _host_clause(census)
     if not census.get("degraded"):
-        running = "all observable clocks running" if unseen else "all clocks running"
+        running = ("all observable clocks running" if census.get("not_observable")
+                   else "all clocks running")
         return (f"CLOCK-CENSUS clocks_advanced={census['clocks_advanced']} "
                 f"not_due={census['n_not_due']} — {running}{unseen}")
     names = ", ".join(m["clock"] for m in census["missed"])
