@@ -81,15 +81,55 @@ def test_the_override_can_RAISE_the_cap_but_never_LOWER_the_governors():
     assert "max(int(decision.max_output_tokens)" in src
 
 
-def test_truncation_reports_itself_as_TRUNCATED_not_as_not_json():
-    """A truncated note and a malformed one need opposite fixes. Filing both as
-    `not_json` is what sent four sessions of diagnosis nowhere."""
-    import inspect
+def _run_agentic(tmp_path, text, stop_reason):
+    """The REAL agentic entrypoint with a fake tool-loop reply (no network, no key)."""
+    import datetime as dt
 
-    import intelligence.analyst.analyst_agentic as ag
-    src = inspect.getsource(ag.run_agentic_note)
-    assert "invalid:truncated" in src
-    assert 'stop_reason' in src
+    import pandas as pd
+
+    from intelligence.analyst.agentic_tools import AgenticTools
+    from intelligence.analyst.analyst_agentic import run_agentic_note
+    from intelligence.analyst.cost_governor import CostGovernor, GovernorConfig
+
+    def agentic_call(prompt, bundle_json, max_tokens, tools, execute, max_calls):
+        return {"text": text, "model_id_served": "fake-model", "stop_reason": stop_reason,
+                "n_tool_calls": 5, "stopped": "end_turn",
+                "usage": {"input_tokens": 1, "output_tokens": 1, "cost_usd": 0.0}}
+
+    return run_agentic_note(
+        dt.date(2026, 9, 18), portfolios={"sleeve": {"SPY": 0.30, "AGG": 0.10}},
+        allowlist=("SPY", "AGG"), prompt_path="config/prompts/analyst/daily_agentic_v2.md",
+        agentic_call=agentic_call, tools=AgenticTools(readers={}),
+        governor=CostGovernor(GovernorConfig(), str(tmp_path / "spend.jsonl")),
+        model_id_requested="fake-model", prompt_version="daily_agentic/v2",
+        projected_cost_usd=0.02, raw_dir=str(tmp_path / "raw"),
+        load_panel=lambda *a, **k: pd.DataFrame(
+            columns=["created_at", "symbols", "headline", "content"]),
+        now_iso="2026-09-18T16:30:00")
+
+
+def test_truncation_reports_itself_as_TRUNCATED_not_as_not_json(tmp_path):
+    """A truncated note and a malformed one need opposite fixes. Filing both as
+    `not_json` is what sent four sessions of diagnosis nowhere.
+
+    T-429: a BEHAVIOURAL lock (it was a text match on the source, which a comment
+    satisfied while the label itself read not_json). The real arm is driven with the
+    measured 09-18 cut and with a cap-cut preamble, and its raw file must carry the
+    API's stop_reason. The rule's full table across every caller is locked in
+    tests/test_t429_truncation_label_all_callers.py."""
+    import json
+    from pathlib import Path
+
+    # the brace half: the measured 09-18 cut, whatever the API said
+    r = _run_agentic(tmp_path / "a", _TRUNCATED, None)
+    assert r.note is None and r.status == "invalid:truncated"
+    # the stop_reason half: balanced (no JSON yet) but the API says it hit the cap
+    r = _run_agentic(tmp_path / "b", "Good context from Sep 15-17. The tape", "max_tokens")
+    assert r.note is None and r.status == "invalid:truncated"
+    assert json.loads(Path(r.raw_path).read_text())["stop_reason"] == "max_tokens"
+    # a complete but malformed reply is still not_json
+    r = _run_agentic(tmp_path / "c", "{'single': 'quoted'}", "end_turn")
+    assert r.note is None and r.status == "invalid:not_json"
 
 
 def test_the_adapter_records_the_APIs_OWN_stop_reason():

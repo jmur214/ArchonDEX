@@ -299,8 +299,10 @@ def test_end_to_end_adapter_into_service_names_the_truncation(tmp_path, monkeypa
         "KNOWN_MISLABEL_brace_in_string", "KNOWN_MISLABEL_fenced_stopped_short"])
 def test_the_constrained_and_agentic_arms_label_the_same_reply_the_same(
         tmp_path, text, stop_reason, expected):
-    """The agentic arm keeps its T-360 rule inline (its T-360 lock reads that source);
-    this binds the two arms so the rule cannot drift between control and treatment."""
+    """Since T-429 both arms call the ONE shared rule (analyst_service._unparseable_reason);
+    this binds the two arms by behaviour so the rule cannot drift between control and
+    treatment even if one arm stops calling it. tests/test_t429_truncation_label_all_callers.py
+    extends the same binding to every model caller."""
     ag = _run_agentic(tmp_path, text, stop_reason)
     co = _run(tmp_path, _fake_call(text, stop_reason))
     assert co.status == ag.status == expected
