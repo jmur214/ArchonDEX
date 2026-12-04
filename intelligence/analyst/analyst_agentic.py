@@ -103,8 +103,10 @@ def run_agentic_note(as_of, *, portfolios, allowlist, prompt_path,
          # the API's own verdict, distinct from our loop's — "max_tokens" here is
          # the single fact that makes a truncated note diagnosable at a glance
          "stop_reason": resp.get("stop_reason"),
-         # T-430: the per-hop output cap this loop was SENT with — read beside
-         # stop_reason, it says which cap a "max_tokens" stop hit
+         # T-430: the per-hop output cap HANDED to the tool loop (the adapter
+         # sends it as max_tokens on every hop unless it is 0; see
+         # analyst_service._arm_output_cap) — read beside stop_reason, it says
+         # which cap a "max_tokens" stop hit
          "max_output_tokens": _cap,
          "tool_trace": tools.trace_dicts(),
          "input_bundle_sha256": bundle_sha256(bundle)}, default=str))

@@ -136,15 +136,19 @@ def _unparseable_status(text: Any, stop_reason: Any) -> str:
 
 
 def _arm_output_cap(governor_cap: int, arm_cap: Optional[int]) -> int:
-    """T-360 / T-430: the output cap an analyst arm SENDS — its own cap, or the governor's.
+    """T-360 / T-430: the output cap an analyst arm HANDS its model call — its own cap,
+    or the governor's.
 
     Each arm (constrained and agentic) may carry its own cap (`tiers.daily_constrained` /
     `tiers.daily_agentic` in config/llm_settings.json), set equal since T-430 so output
     budget is not a difference between the A/B arms. The arm's cap may only RAISE the
     governor's per-call cap, never lower it: the governor's cap is a cost control and an
-    arm's cap is a truncation fix. None or 0 means the arm has no cap of its own and sends
-    the governor's. Both arms call this ONE rule, and each records the result in its raw
-    reply file (``max_output_tokens``)."""
+    arm's cap is a truncation fix. None or 0 means the arm has no cap of its own and hands
+    over the governor's. Both arms call this ONE rule, and each records the result in its
+    raw reply file (``max_output_tokens``). That is the value handed to the model call; the
+    live adapter puts it on the wire as ``max_tokens`` unless it is 0, which the adapter
+    replaces with ``tiers.<tier>.max_output_tokens`` (anthropic_adapter.make_model_call /
+    make_agentic_call)."""
     return max(int(governor_cap), int(arm_cap or 0)) or int(governor_cap)
 
 
@@ -179,7 +183,7 @@ def run_daily_note(as_of, *, portfolios, allowlist, prompt_path,
                    max_output_tokens: Optional[int] = None) -> AnalystResult:
     """``max_output_tokens`` (T-430): this arm's OWN output cap, as the agentic arm has had
     since T-360 — it may raise the governor's per-call cap, never lower it
-    (``_arm_output_cap``); None sends the governor's cap."""
+    (``_arm_output_cap``); None hands the model call the governor's cap."""
     month = str(now_iso)[:7]
 
     # 1. governor / kill switch — fail-closed, no call on refusal
@@ -213,7 +217,8 @@ def run_daily_note(as_of, *, portfolios, allowlist, prompt_path,
          # T-427: the API's own stop verdict — "max_tokens" makes a cut-off
          # reply diagnosable from the archive at a glance
          "stop_reason": resp.get("stop_reason"),
-         # T-430: the output cap this call was SENT with — read beside
+         # T-430: the output cap HANDED to the model call (the adapter sends it
+         # as max_tokens unless it is 0; see _arm_output_cap) — read beside
          # stop_reason, it says which cap a "max_tokens" stop hit
          "max_output_tokens": cap,
          "input_bundle_sha256": bundle_sha256(bundle)}, default=str))
