@@ -66,4 +66,25 @@ SNS_TOPIC="arn:aws:sns:us-east-1:407539788432:archondex-paper-alerts"
     osascript -e "display notification \"director pass FAILED rc=$RC — see log\" with title \"ArchonDEX ALERT\" sound name \"Basso\"" \
       2>&1 || echo "DIRECTOR_LOCAL_NOTIFY_FAILED"
   fi
+
+  # T-428: THE LAPTOP CLOCK CENSUS — from a job that is NOT the janitor. The janitor
+  # cannot certify its own death: it exits 0 on a check failure and its wrapper pages
+  # only on rc != 0, so a laptop MISS (a janitor that stopped firing) reached nobody.
+  # Independent of the pass's own rc above. Exit non-zero = a MISS, or a census that
+  # could not run; either one publishes through the SAME topic and the SAME call the
+  # janitor wrapper uses (no new topic, service or subscription). The clock's 2-day
+  # budget is the grace: one missed night (laptop asleep) does not page.
+  CENSUS_OUT="$("$PY" scripts/director_pass.py --laptop-census 2>&1)"
+  CRC=$?
+  echo "$CENSUS_OUT"
+  if [ "$CRC" -ne 0 ]; then
+    echo "LAPTOP_CLOCK_CENSUS_ALERT rc=$CRC"
+    "$AWS" sns publish --profile archondex --region us-east-1 \
+      --topic-arn "$SNS_TOPIC" \
+      --subject "ArchonDEX laptop clock census MISS (launchd)" \
+      --message "run_director_pass.sh $(date '+%Y-%m-%d %H:%M %Z'): $(printf '%s\n' "$CENSUS_OUT" | tail -1). See $LOG" \
+      2>&1 || echo "LAPTOP_CENSUS_SNS_PUBLISH_FAILED (falling back to local notification)"
+    osascript -e "display notification \"laptop clock census MISS rc=$CRC — see log\" with title \"ArchonDEX ALERT\" sound name \"Basso\"" \
+      2>&1 || echo "LAPTOP_CENSUS_LOCAL_NOTIFY_FAILED"
+  fi
 } >> "$LOG" 2>&1
