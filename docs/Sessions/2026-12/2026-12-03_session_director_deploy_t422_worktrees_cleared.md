@@ -87,3 +87,23 @@ tests/test_archive_kalshi_series.py, tests/test_archive_altdata_prediction_marke
   - Both were fixed in follow-up commits before merge.
 - **T-429 builder** (`b2950900`): one shared rule across six callers; 36 new tests; 16 of 16 reversions caught. Reviewer running.
 - **T-428 builder:** running.
+
+## Evening addendum (2026-12-03, 22:15 CT)
+
+- **T-428 MERGED `3edf70ba`** (6,919 passed, 0 failed) and **T-429 MERGED `58fa0e8d`** (6,844 passed, 0 failed), each after a review by execution. The "pick up" items above for both are done.
+- **The user said YES to both batched questions.**
+  - The next image (T-427 + T-428 + T-429) deploys on 2026-12-04 afternoon, after the 10:23 check reads clean.
+  - The constrained analyst's cap goes up: "especially 2. we could raise it even more".
+- **T-430: both analyst arms to 4,000 tokens, matched. MERGED `0ae4cb95`** (6,969 passed, 0 failed).
+  - The director's reading of "more" came from 78 cloud days per arm:
+    - above ~3,000 the constrained arm gains nothing (its longest complete reply is ≈ 1,450 tokens);
+    - the agentic arm's longest is ≈ 2,200 of its 3,000;
+    - so both arms go to 4,000, and the watchdog and event interpreter keep 1,500.
+  - Review by execution: APPROVE WITH REQUIRED FIXES (a malformed cap failed silently; the agentic arm's refusal under its own cap was unlocked), then the round-2 fixes, then a delta APPROVE.
+  - It rides the same image.
+- **Learned:** a lock on two values that are equal by design cannot see a swapped wiring between them. Drive the test with deliberately different values (my swapped-key mutant survived round 1 for exactly this reason).
+- **Pick up next:**
+  - 2026-12-04 07:17: T-428 on the laptop.
+  - 10:23: the first artifact of `paper-sha-1e9be9c1`.
+  - 13:07: the next-image deploy, if 10:23 reads clean.
+  - 2026-12-07 10:27 / 10:33: the exhibit stamp and the new image's first artifact (`max_output_tokens` 4000 in both raw files, `stop_reason` in the raw files, the cloud census `host: cloud`).
