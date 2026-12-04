@@ -60,25 +60,71 @@ def test_truncation_is_DETECTABLE_by_unbalanced_braces():
 
 
 def test_the_agentic_cap_is_SEPARATE_from_the_control_arms():
-    """The fix must not touch the CONTROL arm mid-experiment: the constrained
-    analyst is the A/B's control and is at 100% coverage. Raising the shared
-    `daily` tier would have changed both."""
+    """T-360: the agentic cap lives in its OWN key so that fix could not touch the
+    CONTROL arm mid-experiment (raising the shared cap would have changed both).
+
+    UPDATED ON PURPOSE by T-430 (the user's word, 2026-12-03): the control arm now
+    has its own key too (`tiers.daily_constrained`), and the two are set EQUAL
+    (4000), so output budget is not a difference between the arms. The keys stay
+    separate — each arm's cap is still its own — and the SHARED caps the watchdog
+    and the event interpreter send (`llm.max_output_tokens`, and the adapter's
+    `tiers.daily` fallback) stay at 1500. This lock used to read "the control
+    arm's output budget must not move" against `tiers.daily`, a key the control
+    arm never sent (it sent the governor's `llm.max_output_tokens`); it now pins
+    the keys each caller actually reads. tests/test_t430_analyst_output_cap.py
+    drives the real pulse to prove which cap each caller is handed."""
     s = json.load(open("config/llm_settings.json"))
-    assert s["tiers"]["daily"]["max_output_tokens"] == 1500, (
-        "the control arm's output budget must not move")
-    assert s["tiers"]["daily_agentic"]["max_output_tokens"] > 1500
+    assert "daily_agentic" in s["tiers"] and "daily_constrained" in s["tiers"]
+    assert (s["tiers"]["daily_agentic"]["max_output_tokens"]
+            == s["tiers"]["daily_constrained"]["max_output_tokens"] == 4000), (
+        "T-430: the two arms' caps are matched")
+    assert s["llm"]["max_output_tokens"] == 1500, (
+        "the watchdog and the event interpreter keep the shared cap")
+    assert s["tiers"]["daily"]["max_output_tokens"] == 1500
     assert s["tiers"]["daily_agentic"]["model_id"] == s["tiers"]["daily"]["model_id"] \
         if "model_id" in s["tiers"]["daily_agentic"] else True
 
 
-def test_the_override_can_RAISE_the_cap_but_never_LOWER_the_governors():
+@pytest.mark.parametrize("arm_cap,expected", [(3000, 3000), (1000, 1500), (None, 1500)],
+                         ids=["raise", "never_lower", "none"])
+def test_the_override_can_RAISE_the_cap_but_never_LOWER_the_governors(
+        tmp_path, arm_cap, expected):
     """The governor's cap is a COST control; this is a truncation fix. It may
-    only raise the ceiling, or a config typo becomes a budget bypass."""
-    import inspect
+    only raise the ceiling, or a config typo becomes a budget bypass.
 
-    import intelligence.analyst.analyst_agentic as ag
-    src = inspect.getsource(ag.run_agentic_note)
-    assert "max(int(decision.max_output_tokens)" in src
+    UPDATED ON PURPOSE by T-430: this was a text match on run_agentic_note's
+    source (`max(int(decision.max_output_tokens)`); T-430 moved the rule into
+    ONE shared function (`analyst_service._arm_output_cap`) that both arms call,
+    so the lock is now behavioural — the REAL agentic arm, a governor cap of 1500,
+    and the cap the fake model is actually handed."""
+    import datetime as dt
+
+    import pandas as pd
+
+    from intelligence.analyst.agentic_tools import AgenticTools
+    from intelligence.analyst.analyst_agentic import run_agentic_note
+    from intelligence.analyst.cost_governor import CostGovernor, GovernorConfig
+
+    handed = []
+
+    def agentic_call(prompt, bundle_json, max_tokens, tools, execute, max_calls):
+        handed.append(max_tokens)
+        return {"text": _GOOD, "model_id_served": "fake-model", "stop_reason": "end_turn",
+                "n_tool_calls": 0, "stopped": "end_turn",
+                "usage": {"input_tokens": 1, "output_tokens": 1, "cost_usd": 0.0}}
+
+    run_agentic_note(
+        dt.date(2026, 9, 18), portfolios={"sleeve": {"SPY": 0.30}}, allowlist=("SPY",),
+        prompt_path="config/prompts/analyst/daily_agentic_v2.md",
+        agentic_call=agentic_call, tools=AgenticTools(readers={}),
+        governor=CostGovernor(GovernorConfig(max_output_tokens=1500),
+                              str(tmp_path / "spend.jsonl")),
+        model_id_requested="fake-model", prompt_version="daily_agentic/v2",
+        projected_cost_usd=0.02, raw_dir=str(tmp_path / "raw"),
+        load_panel=lambda *a, **k: pd.DataFrame(
+            columns=["created_at", "symbols", "headline", "content"]),
+        now_iso="2026-09-18T16:30:00", max_output_tokens=arm_cap)
+    assert handed == [expected]
 
 
 def _run_agentic(tmp_path, text, stop_reason):

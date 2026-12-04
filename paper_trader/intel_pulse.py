@@ -37,7 +37,14 @@ EVENT_LEDGER_REL = "data/intel/event_calls.jsonl"  # D's event-call ledger (clou
 STAGE2_LEDGER = "data/state/stage2_clock.jsonl"   # T-325 #5: the readiness record
 RAW_DIR = "data/intel/llm_raw"
 MONTHLY_BUDGET_USD = 30.0
+# The shared governor's per-call cap when config/llm_settings.json is absent. The
+# watchdog and the event interpreter send it; the two analyst arms send their own
+# matched caps (`tiers.daily_constrained` / `tiers.daily_agentic`, T-360/T-430).
 DAILY_MAX_OUTPUT_TOKENS = 1500
+# T-430: the settings keys that carry each analyst arm's OWN output cap. Equal values
+# by design (a lock holds it): output budget is not a difference between the A/B arms.
+CONSTRAINED_CAP_TIER = "daily_constrained"
+AGENTIC_CAP_TIER = "daily_agentic"
 AGENTIC_MAX_TOOL_CALLS = 8       # hard investigation-depth cap (also budget-gated)
 
 # projected per-step costs (governor gates on the running monthly total; these
@@ -119,6 +126,15 @@ def _scan_model_call_or_none(settings: Optional[dict]) -> Optional[Callable]:
         return None
     from intelligence.analyst.anthropic_adapter import make_model_call
     return make_model_call("weekly", settings=settings)
+
+
+def _arm_cap(settings: Optional[dict], tier_key: str) -> Optional[int]:
+    """T-360 / T-430: an analyst arm's OWN output cap, ``tiers.<tier_key>.max_output_tokens``.
+    None when absent (the arm then sends the shared governor's cap — and its raw reply file
+    records which cap it sent, so the fallback is visible). A malformed value raises, which
+    the arm's step reports as ``error:<type>``, never a silent default."""
+    tiers = (settings or {}).get("tiers", {}) or {}
+    return int((tiers.get(tier_key, {}) or {}).get("max_output_tokens", 0)) or None
 
 
 def _model_id(settings: Optional[dict], tier: str) -> str:
@@ -261,7 +277,12 @@ def run_intel_pulse(as_of, *, portfolios: Dict[str, Dict[str, float]],
                 model_call=model_call, governor=gov,
                 model_id_requested=model_id, prompt_version="daily/v4",
                 projected_cost_usd=_PROJ_ANALYST, raw_dir=raw_dir,
-                load_panel=load_panel, now_iso=now_iso)
+                load_panel=load_panel, now_iso=now_iso,
+                # T-430: the control arm's OWN output cap (`tiers.daily_constrained`),
+                # equal to the agentic arm's, so output budget is not a difference
+                # between the arms. The watchdog and the event interpreter keep the
+                # shared governor cap (`llm.max_output_tokens`).
+                max_output_tokens=_arm_cap(settings, CONSTRAINED_CAP_TIER))
             res.analyst = {"status": r.status,
                            "firewall_rejections": r.firewall_rejections}
             if r.note is not None:
@@ -308,11 +329,11 @@ def run_intel_pulse(as_of, *, portfolios: Dict[str, Dict[str, float]],
                 # tier's model with the constrained arm but narrates its tool
                 # trace before the note, and that preamble grew until the 1500-
                 # token cap cut the JSON mid-value on three consecutive sessions.
-                # Read from `tiers.daily_agentic` so raising it CANNOT touch the
-                # control arm mid-experiment.
-                max_output_tokens=int(
-                    ((settings.get("tiers", {}) or {}).get("daily_agentic", {})
-                     or {}).get("max_output_tokens", 0)) or None)
+                # T-360 put it in its own key so that fix could not touch the
+                # control arm mid-experiment. T-430 (the user's word): both arms
+                # now read their own keys, set EQUAL (4000), so the arms are
+                # deliberately matched on output budget.
+                max_output_tokens=_arm_cap(settings, AGENTIC_CAP_TIER))
             res.agentic = {"status": ar.status, "n_tool_calls": ar.n_tool_calls,
                            "firewall_rejections": ar.firewall_rejections}
             if ar.note is not None:

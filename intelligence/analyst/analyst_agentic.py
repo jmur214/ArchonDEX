@@ -31,7 +31,7 @@ from intelligence.analyst.context_builder import build_bundle, bundle_sha256, ca
 from intelligence.analyst.cost_governor import CostGovernor
 from intelligence.analyst.note_schema import validate_note
 from intelligence.analyst.analyst_service import (
-    _prompt_text, _loads_lenient, _filter_actions, _unparseable_status)
+    _prompt_text, _loads_lenient, _filter_actions, _unparseable_status, _arm_output_cap)
 
 
 # the tool loop's ceiling on investigation depth (also budget-gated). ~3-5× a
@@ -81,12 +81,13 @@ def run_agentic_note(as_of, *, portfolios, allowlist, prompt_path,
 
     # 3. the capped tool-use loop (raw REST, no SDK). Raw always archived.
     try:
-        # T-360: the agentic arm needs MORE output budget than the constrained
-        # one because it narrates its tool trace before the note. The override is
-        # never allowed to LOWER the governor's cap — the governor is a cost
-        # control and this is a truncation fix, so it may only raise the ceiling.
-        _cap = max(int(decision.max_output_tokens),
-                   int(max_output_tokens or 0)) or decision.max_output_tokens
+        # T-360: the arm's OWN output cap (it narrates its tool trace before the
+        # note, which pushed the JSON past the shared 1500 cap). T-430: the
+        # constrained arm now has its own cap too, set EQUAL to this one, and both
+        # arms apply the ONE rule — the arm's cap may raise the governor's per-call
+        # cap, never lower it (the governor is a cost control; this is a truncation
+        # fix). The cap binds EACH hop of the tool loop.
+        _cap = _arm_output_cap(decision.max_output_tokens, max_output_tokens)
         resp = agentic_call(prompt, bundle_json, _cap,
                             tools.specs(), tools.execute, max_tool_calls)
     except Exception as e:   # noqa: BLE001
@@ -102,6 +103,9 @@ def run_agentic_note(as_of, *, portfolios, allowlist, prompt_path,
          # the API's own verdict, distinct from our loop's — "max_tokens" here is
          # the single fact that makes a truncated note diagnosable at a glance
          "stop_reason": resp.get("stop_reason"),
+         # T-430: the per-hop output cap this loop was SENT with — read beside
+         # stop_reason, it says which cap a "max_tokens" stop hit
+         "max_output_tokens": _cap,
          "tool_trace": tools.trace_dicts(),
          "input_bundle_sha256": bundle_sha256(bundle)}, default=str))
 
