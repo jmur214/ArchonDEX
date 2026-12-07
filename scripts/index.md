@@ -1259,7 +1259,8 @@
 - **Function `check_suite()`**: Run the fast tier; on FAILURE, persist WHICH tests failed.
 - **Function `check_doc_lint()`**: No docstring
 - **Function `check_index_drift()`**: The sync_docs index drift: index.md auto-generated sections that no longer match the code's
-- **Function `check_census()`**: Read-only census review. The census is the referee — the janitor READS it and
+- **Function `check_census()`**: The LAPTOP's clock census (T-428). Read-only; the census is the referee — the
+- **Function `laptop_census()`**: The laptop clock census as a NOTIFYING step, for a job that is not the janitor.
 - **Function `check_worktree_canon()`**: Worktree hygiene: is this worktree clean — apart from what this run wrote —
 - **Function `check_launchd_canon()`**: Registered launchd jobs must map to LIVE tasks, or carry an exemption.
 - **Function `check_relay_gap()`**: WHICH TREE DO TONIGHT'S CHECKS CERTIFY? A statement, never a gate (2026-10-14).

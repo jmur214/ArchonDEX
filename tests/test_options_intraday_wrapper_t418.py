@@ -15,12 +15,19 @@ from pathlib import Path
 
 import pytest
 
+from scripts.janitor_nightly import CANON
 from scripts.launchd_canon import LIVE_JOBS
 
 REPO = Path(__file__).resolve().parent.parent
 WRAPPER = REPO / "scripts/run_options_intraday.sh"
 PLIST = REPO / "scripts/launchd/com.archondex.options-intraday.plist"
 LABEL = "com.archondex.options-intraday"
+# T-428: what launchd must run is the MAIN checkout's wrapper, wherever this test runs.
+# `WRAPPER` above is THIS checkout's copy (the one `_run` drives); the plist rightly names
+# main's, so comparing the plist to `WRAPPER` failed in the janitor's runner and in every
+# worktree. `CANON` is the janitor's git-derived main worktree (also the director pass's),
+# reused here rather than hard-coding another copy of the path.
+CANON_WRAPPER = CANON / "scripts/run_options_intraday.sh"
 
 
 def _run(tmp_path: Path, body: str, now_et: str, *, drill: bool = False,
@@ -99,13 +106,49 @@ def test_the_drill_takes_the_alarm_branch_and_runs_nothing(tmp_path: Path) -> No
     assert "PY " not in calls and "AWS sns publish" in calls
 
 
+def _program_problems(pl: dict) -> list:
+    """Why this plist would NOT run main's wrapper (empty = it would)."""
+    problems = []
+    if pl.get("ProgramArguments") != ["/bin/bash", str(CANON_WRAPPER)]:
+        problems.append(f"ProgramArguments {pl.get('ProgramArguments')!r} != "
+                        f"['/bin/bash', {str(CANON_WRAPPER)!r}]")
+    if pl.get("WorkingDirectory") != str(CANON):
+        problems.append(f"WorkingDirectory {pl.get('WorkingDirectory')!r} != {str(CANON)!r}")
+    return problems
+
+
+def test_canon_is_the_main_worktree_not_a_fallback_to_this_checkout() -> None:
+    """`CANON` degrades to the running checkout when git cannot resolve the main worktree.
+    A linked worktree's `.git` is a FILE; only the main worktree's is a directory — so a
+    silent fallback here would bring back the own-checkout comparison this fix removes."""
+    assert (CANON / ".git").is_dir(), f"CANON={CANON} is not the main worktree"
+
+
 def test_the_plist_fires_on_weekdays_inside_every_session_and_is_registered() -> None:
     pl = plistlib.loads(PLIST.read_bytes())
     assert pl["Label"] == LABEL and LABEL in LIVE_JOBS
-    assert pl["ProgramArguments"] == ["/bin/bash", str(WRAPPER)]
+    assert _program_problems(pl) == []
     slots = pl["StartCalendarInterval"]
     assert sorted(s["Weekday"] for s in slots) == [1, 2, 3, 4, 5]
     # 11:30 Central = 12:30 Eastern: before the 13:00 ET half-day close.
     assert {(s["Hour"], s["Minute"]) for s in slots} == {(11, 30)}
     assert "ARCHONDEX_ALARM_DRILL" not in PLIST.read_text()
     assert "ARCHONDEX_INTRADAY_NOW_ET" not in PLIST.read_text()
+
+
+@pytest.mark.parametrize("field,value", [
+    # the shape of the original defect: an agent worktree's (or the runner's) own copy
+    ("ProgramArguments", ["/bin/bash", str(CANON / ".claude/worktrees/agent-x/scripts/"
+                                                   "run_options_intraday.sh")]),
+    ("ProgramArguments", ["/bin/bash", "/Users/jacksonmurphy/Dev/trading_machine-janitor/"
+                                       "scripts/run_options_intraday.sh"]),
+    ("ProgramArguments", ["/bin/bash", str(CANON / "scripts/run_altdata_archivers.sh")]),
+    ("ProgramArguments", [str(CANON_WRAPPER)]),
+    ("WorkingDirectory", "/Users/jacksonmurphy/Dev/trading_machine-janitor"),
+])
+def test_a_plist_naming_anything_but_mains_wrapper_is_caught(field: str, value) -> None:
+    """The checker the real plist passes must still refuse a wrong path (T-428)."""
+    pl = plistlib.loads(PLIST.read_bytes())
+    assert _program_problems(pl) == []
+    pl[field] = value
+    assert _program_problems(pl), f"mutant {field}={value!r} was accepted"

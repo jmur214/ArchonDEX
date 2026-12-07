@@ -22,14 +22,16 @@ import pathlib
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Set
 
-from intelligence.analyst.analyst_service import _strip_json_fence
+from intelligence.analyst.analyst_service import _strip_json_fence, _unparseable_status
 from intelligence.analyst.cost_governor import CostGovernor
 from intelligence.analyst.eval_harness import render_claim
 from intelligence.event_call import eightk_body
 from intelligence.event_call.eightk_feed import EventDocument
 from intelligence.event_call.event_schema import sha256_text, validate_event_call
 
-# The model-adapter seam — identical to analyst_service.ModelCall (one source of truth).
+# The model-adapter seam — identical to analyst_service.ModelCall (one source of truth):
+#   model_call(prompt_text, bundle_json, max_output_tokens)
+#     -> {"text","model_id_served","usage","stop_reason"}   (stop_reason may be absent/None)
 ModelCall = Callable[[str, str, int], Dict[str, Any]]
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -168,7 +170,8 @@ def _parse_reply(text: str) -> Any:
 
     The fence is removed by the analyst path's own helper (one definition), and nothing else
     is tolerated — this is NOT ``_loads_lenient``. Prose before or after the fence, a second
-    fenced block, or a fence that is opened and never closed all raise here (→ ``not_json``);
+    fenced block, or a fence that is opened and never closed all raise here (→ ``not_json``,
+    or ``truncated`` by the shared rule when the reply was cut off: T-429);
     a fence around anything but an object is caught by the caller (→ ``not_an_object``)."""
     s = (text or "").strip()
     if s.startswith("```") and not (len(s) >= 6 and s.endswith("```")):
@@ -279,6 +282,11 @@ def run_event_call(doc: EventDocument, *, as_of: str, prompt_path: str,
         fh.write(json.dumps(
             {"document_ref": doc.document_ref, "as_of": as_of,
              "response": resp.get("text", ""), "model_id_served": resp.get("model_id_served"),
+             # T-429: the API's own stop verdict ("max_tokens" = cut off at the cap),
+             # additive, on the RAW row only. The ledger row (event_calls.jsonl) is
+             # unchanged: a reply that fails to parse never reaches it, and a kept reply's
+             # stop_reason is here, keyed by document_ref.
+             "stop_reason": resp.get("stop_reason"),
              "input_bundle_sha256": bundle_sha}, default=str) + "\n")
 
     # record spend regardless of validity (the call happened)
@@ -289,7 +297,18 @@ def run_event_call(doc: EventDocument, *, as_of: str, prompt_path: str,
     try:
         payload = _parse_reply(resp.get("text", ""))
     except Exception:
-        return EventCallResult(None, "invalid:not_json", document_ref=doc.document_ref, raw_path=raw_path)
+        # T-429: `invalid:truncated` or `invalid:not_json` by the ONE shared rule
+        # (analyst_service._unparseable_reason, whose known mislabels apply here too).
+        # NO call either way; only the label names the cause. This site's parser is
+        # STRICT, which adds its own imprecise cases:
+        #   * a complete object followed by prose that opens an unclosed `{` reads
+        #     truncated (it is malformed: prose after the object);
+        #   * a complete object in a fence whose closing ``` the cap cut off reads
+        #     truncated only on stop_reason "max_tokens" (braces balance) — with no
+        #     stop_reason recorded it reads not_json.
+        return EventCallResult(
+            None, _unparseable_status(resp.get("text", ""), resp.get("stop_reason")),
+            document_ref=doc.document_ref, raw_path=raw_path)
     if not isinstance(payload, dict):      # valid JSON, wrong shape — one bad reply, not a crash
         return EventCallResult(None, "invalid:not_an_object", document_ref=doc.document_ref,
                                raw_path=raw_path)

@@ -45,3 +45,23 @@
 ## Kept, waiting on the user's word
 
 The other 15 (`agent-a18f7db7c35d30253`, `agent-a47e8c7870f99f4f9`, `agent-a4f4830cb5fb16aad`, `agent-a54e66fe284ca7e7d`, `agent-a5e8ffc7fc694fd5c`, `agent-a62bf3ef7547c4b13`, `agent-a6d5e4942e16b1bb2`, `agent-a75b2661740803404`, `agent-aa4ddacbaef3725c9`, `agent-af7c67b1dd11f03f0`, `trading_machine-agent-a` … `-e`) hold real unique files or uncommitted edits. Removing them needs `--force`, which deletes those local files (archived above). That is a deletion, so it is propose-first.
+
+## Removed on 2026-12-03, on the user's word
+
+The user said yes on 2026-12-03 ("yes you can clear AS LONG AS you think it is completely safe"). The 15 kept above were removed, plus `agent-ae2050e7a9e0c6bdc`, the T-427 reviewer's detached checkout at `6a7afaf5`, which is on main and holds no unique file. Each check below was run first; every one passed.
+
+- **Nothing points into them.** No launchd plist, no crontab entry, no process with its working directory inside. The only plist paths into a worktree are the janitor's and director-pass's, into `trading_machine-janitor`, which stays.
+- **Nothing in them is only there.** Each walk listed every untracked and ignored file, skipping caches and symlinks. Each file was in the S3 archive's census and unchanged since the upload, or it was byte-identical (md5) to main's file at the same path. Zero files were new or changed after the archive, in all 16.
+- **The edits are kept as commits.** Uncommitted edits matched each census exactly, and were saved as WIP commits on their own branches:
+  - `worktree-agent-a5e8ffc7fc694fd5c` @ `b64a3127`, 5 code files;
+  - `fix/corporate-action-feed-2026-11-10` @ `c347ce73`, performance_digest.md;
+  - `docs/wash-guard-docstring-record` @ `7953ae23`, janitor_report.md.
+  They were scanned for secrets first, and none were found.
+- **No commit is lost.** Every head, including the three detached ones, is on at least one branch. All 716 branches are byte-identical before and after.
+- **No symlink was followed.** Each worktree's `data/` holds about 800 symlinks into main's `data/`. A drill on a throwaway repo proved this: removing a LOCKED worktree with symlinked directories, symlinked files and an untracked file leaves every link target intact and keeps the branch. Main's `data/` was 32,317 files and 10,286,388 KB before and after.
+
+Free disk went from 8.5 GiB to 14 GiB.
+
+**Still present:**
+- `agent-ac16388efe0dcfd43`, the T-427 builder, merged. It is locked by a live Claude Code process (the harness), so the harness owns its cleanup.
+- `trading_machine-janitor`, the janitor's checkout, which launchd runs nightly.

@@ -738,3 +738,62 @@ hash above is the FIRST text's; the file is now
   `run_intel_pulse`.
 - **Pre-stated outcome measures: unchanged**, with `empty` counted as read for measure 1 —
   the exhibit was fetched; what it shows is not text.
+
+---
+
+## Evolution #6 — 2026-12-03 (T-430): both analyst arms' output cap to 4,000 tokens, matched
+
+**Not a prompt change and not an information-set change.** Both arms see what they saw
+yesterday: same prompts (`daily/v4`, `daily_agentic/v2`), same tools, same bundle, same model.
+Only how much each arm is permitted to WRITE changes: the constrained arm 1,500 → 4,000, the
+agentic arm 3,000 → 4,000. Logged here for the reason Evolution #4 was: a generation parameter
+is provenance for every note produced after it. On the user's word (2026-12-03).
+
+**Why.** Measured on the cloud raw replies 2026-08-14 → 12-03, 78 days per arm: the
+constrained arm's reply was cut off at 1,500 on 5 days (08-27, 09-08, 10-15, 11-03, 12-02),
+each note voided; its median complete reply is ~3,300 characters and its longest ~4,700, so
+1,500 binds at the tail. The agentic arm has not been cut off since 09-28, but its longest reply
+(11-30, 7,212 characters ≈ 2,200 tokens) was ~75 % of its 3,000 cap. The model does not see the
+cap, so a higher one cannot make a reply longer or different; it only stops voiding the long
+ones. Equal caps take output budget out of the constrained-vs-agentic comparison.
+
+**How.** Before T-430 the constrained arm sent the shared governor cap
+(`llm.max_output_tokens`, 1,500), which the watchdog and the 8-K event interpreter also send.
+That key is unchanged, so they keep 1,500. The constrained arm now reads its own key,
+`tiers.daily_constrained` (4,000), as the agentic arm has read `tiers.daily_agentic` since
+T-360 (now 4,000). Both arms apply one rule (`analyst_service._arm_output_cap`: an arm's cap may
+raise the governor's, never lower it). Each raw reply records the cap handed to its model
+call: `raw_<date>.json` and `agentic_raw_<date>.json` gain `max_output_tokens`. The live adapter
+puts that value on the wire as `max_tokens` unless it is 0, which it replaces with
+`tiers.daily.max_output_tokens`; an arm's own cap is always a positive integer (a present
+malformed value — 0, -1, `true`, `"4000"`, `4000.9`, `null` — makes that arm's step
+`error:ValueError` with no call, never a silent fallback). The agentic cap binds each hop of
+its tool loop, as before.
+
+**Pre-stated outcome measure** (written 2026-12-03, before any reply under the new cap):
+
+1. **The artifact.** The first cloud `raw_<date>.json` and `agentic_raw_<date>.json` on the
+   T-430 image both carry `"max_output_tokens": 4000` (the cap handed to the model call); a
+   1,500 or 3,000 there means the image or the settings file is not the one shipped.
+2. **Truncation stops.** Over the first 20 sessions on the new image, no note in either arm is
+   voided `invalid:truncated`. A reply that stops at `max_tokens` with a 4,000 cap means the
+   replies have changed character, and the question is then why, not a higher cap.
+3. **Nothing else moves.** The typical reply is not longer: the median constrained reply stays
+   near ~3,300 characters (a higher cap the model does not see cannot lengthen it).
+4. **Timeout watch.** The adapter's 60-second request timeout (`api.timeout_seconds`, shared by
+   every caller) now bounds a reply up to 4,000 tokens on one non-streaming call. A
+   `skipped:model_call_error:ReadTimeout` in either arm's INTEL status is the sign it binds; it
+   voids the note (no raw file), and if the provider completes and bills a call the client gave
+   up on, the spend ledger does not record it (not established either way here). That knob is
+   shared and is not changed here.
+
+**Revert ID:** in `config/llm_settings.json` set `tiers.daily_constrained.max_output_tokens`
+to 1500 (or delete the block: the arm then sends the governor's 1,500 with no code change) and
+`tiers.daily_agentic.max_output_tokens` to 3000. Each raw file then records the reverted cap.
+
+**Cohort note.** No new prompt version and no new information set. A note that now completes
+where it was voided is the same arm answering the same question with the same inputs — the
+counterfactual is no note at all — but the coverage of the constrained arm steps up on the long
+days, so the boundary is stamped by the director in `config/information_cohorts.json` at the
+first-artifact read (the first run on the T-430 image, read from the recorded cap). This entry
+does not edit that file.
