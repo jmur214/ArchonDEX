@@ -1,0 +1,7 @@
+{
+ "_doc": "The rule book (intelligence/rule_book) — the PM desk's no-model CONTROL: the 15 S&P 500 stocks with the highest 12-1 price momentum, equal weight, re-ranked once a calendar month, fully invested. Built 2026-12-07 on the owner's word (audit proposal 2). Pre-registration: docs/Sources/prereg_rule_book_control_2026-12-07.md. NOT DEPLOYED: no scheduled job reads this file. The rule's own numbers (15 names, 252/21 sessions, 50% stop) are constants in intelligence/rule_book/rule_book.py and are part of the rule's version, not settings.",
+ "enabled": false,
+ "benchmark": "SPY",
+ "universe": {"source": "sp500_pit", "extra": []},
+ "paths": {"calls_dir": "data/intel/rule_book/calls"}
+}

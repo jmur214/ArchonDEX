@@ -19,6 +19,12 @@ start?", accepted the recommendation (a real AI trader on paper), and said "yes,
   reads at 4 weeks / 3 / 6 / 12 months, stop conditions, and an explicit statement of how
   little one year can prove.
 
+- **The rule book built** (`intelligence/rule_book/`, `scripts/run_rule_book.py`), on the
+  owner's "yes" the same afternoon: the PM desk's no-model control — the 15 highest 12-1
+  momentum S&P 500 stocks, equal weight, monthly. It files the desk's own call format, so the
+  desk's record and order builder read it unchanged. Pre-registered
+  (`docs/Sources/prereg_rule_book_control_2026-12-07.md`). Not deployed; no account trades it.
+
 ## What was decided
 
 - **The desk is `[NN-AI-GATE]` exploration**: forward-only, paper-only, no engine or real-money
@@ -129,6 +135,11 @@ config/pm_desk.json
 config/prompts/pm/pm_v1.md
 config/llm_settings.json                       (new `pm` tier only)
 tests/test_pm_desk.py
+intelligence/rule_book/{__init__,rule_book}.py
+scripts/run_rule_book.py
+config/rule_book.json
+tests/test_rule_book.py
+docs/Sources/prereg_rule_book_control_2026-12-07.md
 docs/Sources/prereg_pm_desk_scorecard_2026-12-07.md
 docs/Core/execution_manual.md                  (PM desk section)
 ```

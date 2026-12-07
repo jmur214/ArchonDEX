@@ -2322,3 +2322,22 @@ exit code 1 for the `error:*` ones:
   (`pm_raw_<as_of>.json`, then `pm_raw_<as_of>.2.json`).
 One call's own spend is bounded by `budget.max_cost_usd` in `config/pm_desk.json` ($6 a weekly
 review, $2 a daily check): past it the model is told to answer with what it has.
+
+## Rule book — the PM desk's no-model control (added 2026-12-07, NOT deployed)
+
+```bash
+python -m scripts.run_rule_book                        # DRY RUN (default): print this month's 15 picks, file nothing
+python -m scripts.run_rule_book --file                 # file the call if none is filed this calendar month
+python -m scripts.run_rule_book --report               # the record so far, against SPY
+python -m scripts.run_rule_book --plan --equity 100000 # the orders the call in force implies — printed, NOT sent
+python -m pytest tests/test_rule_book.py -q            # its tests (offline, synthetic prices)
+```
+
+What it is: the 15 S&P 500 stocks with the highest 12-1 price momentum, equal weight, re-ranked
+once a calendar month, with no model and no spend. It exists so the PM desk's result can be read
+against a simple fixed rule as well as against SPY. Code `intelligence/rule_book/`; config
+`config/rule_book.json`; pre-registration `docs/Sources/prereg_rule_book_control_2026-12-07.md`.
+It files `data/intel/rule_book/calls/call_<as_of>.json` in the desk's own call format, so the
+desk's record and order builder read it unchanged. It needs the paper data keys (prices) and the
+S&P 500 membership file; with fewer than 200 rankable names it files nothing
+(`error:no_call`). No scheduled job runs it and no account trades it.

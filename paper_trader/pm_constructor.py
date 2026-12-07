@@ -77,8 +77,9 @@ class PMConstructor:
                  universe: Optional[Tuple[str, ...]] = None,
                  max_call_age_days: int = pm_book.MAX_CALL_AGE_DAYS,
                  band: float = pm_book.REBALANCE_BAND,
-                 calls: Optional[List[dict]] = None):
+                 calls: Optional[List[dict]] = None, edge: str = EDGE):
         self.trade_date = str(trade_date)[:10]
+        self.edge = edge            # the order label; the rule book passes its own
         self.root = root
         self.calls_dir = calls_dir
         self.tif = tif
@@ -213,6 +214,6 @@ class PMConstructor:
                 continue
             plan.orders.append(OrderSpec(
                 ticker=t, side=("buy" if delta > 0 else "sell"), qty=abs(delta),
-                tif=self.tif, engine_side=("long" if delta > 0 else "exit"), edge=EDGE))
+                tif=self.tif, engine_side=("long" if delta > 0 else "exit"), edge=self.edge))
         plan.unfilled_weight = round(plan.unfilled_weight, 4)
         return plan
