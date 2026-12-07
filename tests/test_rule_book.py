@@ -276,3 +276,16 @@ def test_rehearsal_three_months_the_account_matches_the_replayed_record(root, cl
     for s in acct_w:
         assert acct_w[s] == pytest.approx(book_w[s], abs=0.01), s
     assert equity / 1_000_000.0 == pytest.approx(float(book.nav.iloc[-1]), abs=0.005)
+
+
+def test_the_command_line_flags_reach_their_commands_without_a_network(root, capsys):
+    """--report and --compare with nothing filed must say so and exit 0 — they return
+    before any price fetch, so this also proves no flag falls through to a live call."""
+    shutil.copy(REPO / "config/pm_desk.json", root / "config/pm_desk.json")
+    assert runner.main(["--root", str(root), "--report"]) == 0
+    assert "no calls filed yet" in capsys.readouterr().out
+    assert runner.main(["--root", str(root), "--compare"]) == 0
+    assert "nothing to compare yet" in capsys.readouterr().out
+    from scripts import run_pm_desk
+    assert run_pm_desk.main(["--root", str(root), "--report"]) == 0
+    assert "no calls filed yet" in capsys.readouterr().out
