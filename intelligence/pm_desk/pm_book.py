@@ -89,6 +89,18 @@ def effective_call(calls: List[Dict[str, Any]], day: Any) -> Optional[Dict[str, 
     return max(elig, key=lambda c: str(c["as_of"])) if elig else None
 
 
+def last_specs(calls: List[Dict[str, Any]], day: Any) -> Dict[str, Dict[str, Any]]:
+    """{symbol: the position spec it was LAST listed with} over calls filed strictly before
+    ``day``. A held name keeps its exit rule after a later call stops listing it."""
+    d = str(day)[:10]
+    out: Dict[str, Dict[str, Any]] = {}
+    for c in sorted((c for c in calls if str(c.get("as_of", ""))[:10] < d),
+                    key=lambda c: str(c["as_of"])):
+        for p in c.get("positions", []) or []:
+            out[str(p["symbol"]).upper()] = p
+    return out
+
+
 def live_targets(call: Dict[str, Any], closes: Dict[str, pd.Series],
                  upto: Any) -> Tuple[Dict[str, float], Dict[str, str]]:
     """(targets, stopped) for a call given closes through ``upto``:

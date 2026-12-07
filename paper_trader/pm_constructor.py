@@ -144,6 +144,13 @@ class PMConstructor:
         held = {t.upper(): int(q) for t, q in (current_positions or {}).items()
                 if int(q or 0) != 0}
         targets, plan.stopped = pm_book.live_targets(call, closes, upto)
+        # a held name the call no longer lists still answers to the exit rule it was last
+        # filed with (the same rule the record applies — pm_book.replay)
+        specs = pm_book.last_specs(self._calls(), self.trade_date)
+        for t in held:
+            sd = pm_book.stop_date(specs.get(t) or {}, closes.get(t), upto)
+            if sd is not None and t not in targets:
+                plan.stopped.setdefault(t, sd)
 
         need = set(targets) | set(plan.stopped) | set(held)
         px = {t: pm_book.last_close(closes.get(t), upto) for t in need}

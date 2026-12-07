@@ -51,6 +51,16 @@ start?", accepted the recommendation (a real AI trader on paper), and said "yes,
 - The membership file spells share classes `BRK-B`; the broker spells them `BRK.B`, and one
   unrecognised symbol fails a whole price batch. The desk's universe is spelled the broker's way
   at the source.
+- **A rehearsal found what unit tests had not.** Running three weeks end to end (runner →
+  ledger → constructor → a toy account, against the replayed record) showed the post-stop
+  cool-off was dead: the desk's own firewall drops a stopped name from the next call, and the
+  record then closed it as an ordinary sale, so the model could buy it straight back. Fixed
+  (`466a855`): a held name keeps the exit rule it was last filed with. The rehearsal is now a
+  test. Its first failure was also instructive — the budget governor refused calls once the
+  fake usage had "spent" the month, and the book correctly went to stops-only.
+- Correction to a commit message: `466a855` lists three hardening items (moving-average
+  windows, pre-call checks, broker spelling). They are in the code with their locks, but they
+  landed one commit earlier, in `4b6fbfd`.
 - This container lacks `pyarrow` and `scipy` by default; with them installed the AI-track suites
   run clean. The 24–25 "failures" seen without them are environmental.
 

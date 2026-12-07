@@ -698,6 +698,21 @@ def test_constructor_on_a_stale_call_trades_stops_only(closes):
     assert plan.orders == []                                 # no buys, no sells, no re-size
 
 
+def test_constructor_on_a_stale_call_still_stops_a_name_the_call_no_longer_lists(closes):
+    """The held name was dropped by the latest call but never sold (say the account was
+    halted that day). Weeks later the call is stale and the name falls through the stop it
+    was last filed with: it is sold, and nothing else moves."""
+    d0, d1 = DAYS[-40], DAYS[-39]
+    closes["CCC"][closes["CCC"].index >= pd.Timestamp("2026-11-25")] = \
+        float(closes["CCC"][d0]) * 0.8
+    first = _stamped(str(d0.date()), [_pos("AAA", 0.2), _pos("CCC", 0.1, stop=0.15)], closes)
+    second = _stamped(str(d1.date()), [_pos("AAA", 0.2)], closes)
+    plan = PMConstructor(trade_date=TRADE, calls=[first, second]).construct(
+        100_000, {"AAA": 10, "CCC": 50}, closes)
+    assert plan.stops_only and plan.stopped == {"CCC": "2026-11-25"}
+    assert [(o.ticker, o.side, o.qty) for o in plan.orders] == [("CCC", "sell", 50)]
+
+
 def test_constructor_holds_when_a_name_cannot_be_priced(closes):
     call = _stamped(AS_OF, [_pos("AAA", 0.2)], closes)
     closes.pop("AAA")
