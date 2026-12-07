@@ -169,12 +169,11 @@ def plan(root: Path = ROOT, *, equity: float, client: Any = None,
          closes: Optional[Dict] = None, positions: Optional[Dict[str, int]] = None,
          trade_date: Optional[str] = None, out=print):
     """The orders the call in force implies — printed, never sent."""
-    from paper_trader.pm_constructor import PMConstructor
+    from paper_trader.pm_constructor import rule_book_constructor
     root = Path(root)
     trade_date = trade_date or str(dt.datetime.now(dt.timezone.utc).date())
-    con = PMConstructor(trade_date=trade_date, root=str(root),
-                        calls_dir=load_config(root)["paths"]["calls_dir"],
-                        max_call_age_days=rb.MAX_CALL_AGE_DAYS, band=rb.BAND, edge=EDGE)
+    con = rule_book_constructor(trade_date=trade_date, root=str(root),
+                                calls_dir=load_config(root)["paths"]["calls_dir"])
     if closes is None:
         if client is None:
             from paper_trader.paper_client import AlpacaPaperClient

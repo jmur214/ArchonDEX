@@ -217,3 +217,17 @@ class PMConstructor:
                 tif=self.tif, engine_side=("long" if delta > 0 else "exit"), edge=self.edge))
         plan.unfilled_weight = round(plan.unfilled_weight, 4)
         return plan
+
+
+def rule_book_constructor(*, trade_date: str, root: Optional[str] = None,
+                          calls_dir: str = "data/intel/rule_book/calls",
+                          **kw: Any) -> PMConstructor:
+    """The same order builder with the RULE BOOK's settings (intelligence/rule_book), in
+    one place so the daily job and the ``--plan`` command cannot drift apart: a monthly
+    call stays in force until the next one (with the desk's 10 days it would go to
+    stops-only for most of every month), and nothing is re-sized between calls (with the
+    desk's band it would trade drift daily). NOT WIRED into any scheduled job."""
+    from intelligence.rule_book import rule_book as rb
+    return PMConstructor(trade_date=trade_date, root=root, calls_dir=calls_dir,
+                         max_call_age_days=rb.MAX_CALL_AGE_DAYS, band=rb.BAND,
+                         edge="rule_book", **kw)

@@ -155,8 +155,8 @@ Ranked by how much each moves the goal — a book that beats SPY — per hour of
    known limit 6). Fine for a first year; a delisting rule is the eventual fix.
 6. **Wiring the rule book** (after the desk, same propose-first path): an idle paper account;
    each morning `run_rule_book.run(file=True)` then
-   `PMConstructor(calls_dir="data/intel/rule_book/calls", max_call_age_days=45, band=1.0,
-   edge="rule_book")`; its calls directory in that account's durable state. At a $10k cap
+   `pm_constructor.rule_book_constructor(trade_date=..., root=...)` (the order builder
+   with the rule book's settings, kept in one place); its calls directory in that account's durable state. At a $10k cap
    fifteen equal weights are $666 each and several S&P names round to zero shares — it wants a
    larger notional than account 3's.
 7. **The owner's ruling on the bet track** (`docs/Audit/bet_track_proposal_2026-12-07.md`).

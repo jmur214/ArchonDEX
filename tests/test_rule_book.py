@@ -17,7 +17,7 @@ import pytest
 
 from intelligence.pm_desk import pm_book, pm_service
 from intelligence.rule_book import rule_book as rb
-from paper_trader.pm_constructor import PMConstructor
+from paper_trader.pm_constructor import PMConstructor, rule_book_constructor
 from scripts import run_rule_book as runner
 
 REPO = Path(__file__).resolve().parents[1]
@@ -249,8 +249,7 @@ def test_rehearsal_three_months_the_account_matches_the_replayed_record(root, cl
         if st["status"] == "ok":
             filed.append(st["as_of"])
         equity = cash + sum(q * float(panel[s].iloc[-1]) for s, q in qty.items())
-        plan = PMConstructor(trade_date=str(day.date()), root=str(root),
-                             calls_dir="data/intel/rule_book/calls", **kw).construct(
+        plan = rule_book_constructor(trade_date=str(day.date()), root=str(root)).construct(
             equity, qty, panel)
         assert not plan.degraded and plan.reject_reason is None, plan.reject_reason
         if plan.orders:
