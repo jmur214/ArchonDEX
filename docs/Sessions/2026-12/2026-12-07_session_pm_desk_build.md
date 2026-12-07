@@ -61,6 +61,32 @@ start?", accepted the recommendation (a real AI trader on paper), and said "yes,
 - Correction to a commit message: `466a855` lists three hardening items (moving-average
   windows, pre-call checks, broker spelling). They are in the code with their locks, but they
   landed one commit earlier, in `4b6fbfd`.
+- **An independent review found seven defects the tests and the rehearsal had passed.** All
+  seven were reproduced by the reviewer on the pushed code and are fixed, each with a lock that
+  fails on the old file:
+  1. an account value of zero (or negative, or not a number) made the constructor sell the
+     whole account, on a stale call too — now a HOLD with `bad_equity`;
+  2. the no-trade band could ask for 105 % of the book (winners left alone, a loser topped up),
+     so the record's cash went negative and the constructor bought with money the account did
+     not have — now the book is traded to its targets whenever the banded weights do not fit;
+  3. a tool loop that failed part-way (five paid turns, then an overloaded response) recorded
+     no spend and kept no reply — the spend is now recorded first, the failure carries what was
+     billed, transient failures are retried twice, and each call has its own cost ceiling;
+  4. the record silently left out any called name missing from the price panel, and the runner
+     did not fetch a holding that had left the index — the replay now refuses, and the runner
+     fetches every name a filed call ever held;
+  5. once the first call was older than the 400-day panel the record came back empty — the
+     panel now reaches back to the first call, and the replay refuses a panel that does not;
+  6. `--as-of` accepted a future date or a weekend, and a call filed that way outranked every
+     real call after it — a call date must be a completed session, and a paid call must be for
+     the last one;
+  7. a reply that filed nothing was paid for again on every re-run and its raw reply was
+     overwritten — two paid attempts a date, each with its own archive.
+  Three smaller ones went with them: weekly bars dated with a Friday still to come, a flat 0.0
+  return for a symbol that had stopped trading, and an empty paused turn sent back to the API.
+- The same zero-equity arithmetic is in the LIVE analyst constructor
+  (`paper_trader/llm_analyst_constructor.py`), and the daily job reads the account value with a
+  default of 0.0. Not changed (account 3's paper path); logged in `health_check.md`.
 - This container lacks `pyarrow` and `scipy` by default; with them installed the AI-track suites
   run clean. The 24–25 "failures" seen without them are environmental.
 
@@ -83,7 +109,11 @@ start?", accepted the recommendation (a real AI trader on paper), and said "yes,
      the account when any held or target name has no bar for 5 days;
    - on its first day the constructor sells whatever the account held before (SPY/AGG/GLD on
      account 3).
-4. Still open from the audit: the "bet track" rule change (a referee change, the owner's), the
+4. **The zero-equity sell-all in the live analyst constructor** (`health_check.md`, MEDIUM,
+   OPEN): a four-line guard, the director's to apply and deploy.
+5. A held name whose prices stop arriving halts the desk until a person resolves it (scorecard,
+   known limit 6). Fine for a first year; a delisting rule is the eventual fix.
+6. Still open from the audit: the "bet track" rule change (a referee change, the owner's), the
    honest rule-based stock book for the idle account, the per-event shortlist.
 
 ## Files touched
@@ -106,12 +136,18 @@ docs/Core/execution_manual.md                  (PM desk section)
 ## Subagents invoked
 
 - One general-purpose reviewer, read-only, on the new PM-desk code (no conclusions handed to
-  it). Its confirmed findings were fixed before the push; see the commit message.
+  it). It returned AFTER the first push (`9106ec7`) with seven confirmed findings and three
+  minor ones, listed above; all are fixed in the commit that follows. It checked and found
+  nothing in: look-ahead in the replay and the constructor, the stop surviving a dividend
+  re-adjustment, the firewall order, the adapter's conversation history, the request shape
+  against the API reference, the filing-date filter, and the `agentic_tools.py` diff.
 
 ## Verification
 
-- `tests/test_pm_desk.py`: all pass, offline (fake model session, synthetic prices, SEC as a dict).
-- AI-track neighbours (agentic, analyst, t429, t430, thesis, provider-refusal, news, t412,
-  account-3 integration) with `pyarrow` installed: 446 passed.
+- `tests/test_pm_desk.py`: 87 pass, offline (fake model session, synthetic prices, SEC as a
+  dict). Each lock added for a review finding was run against the old version of the file it
+  guards and failed there.
+- The desk's tests together with the AI-track neighbours (agentic, analyst, t429, t430, thesis,
+  provider-refusal, news, t412, account-3 integration), `pyarrow` installed: 531 passed.
 - `scripts/doc_lint.py`: exit 0.
 - NOT verified: anything live. No model call was made and no order placed.

@@ -20,8 +20,11 @@ orders and the record cannot disagree:
     fire. A halt never liquidates.
   * NO-TRADE BAND — a held name is re-sized only when it is more than the band off
     target, so price drift does not send an order in every name every day.
-  * FAIL-CLOSED — no call, or any name we would trade or hold that cannot be priced →
-    HOLD with a stated reason. Never a blind order.
+  * FAIL-CLOSED — no call, an account value that is not a positive number, or any name
+    we would trade or hold that cannot be priced → HOLD with a stated reason. Never a
+    blind order.
+  * FUNDED — the weights traded to never sum above 1: when leaving drifted names alone
+    would not leave room for a top-up, the book is traded to its targets instead.
   * A held name that the call does not list is SOLD. On the day this constructor first
     takes over an account, that includes whatever the account held before.
 
@@ -31,6 +34,7 @@ plan reports the weight lost to rounding (``unfilled_weight``) rather than hidin
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -137,6 +141,18 @@ class PMConstructor:
         plan.signals = {str(p["symbol"]).upper(): round(float(p["target_weight"]), 4)
                         for p in call.get("positions", []) or []}
 
+        # An account value that is zero, negative or not a number is a broken input, not a
+        # book to size: every target quantity would come out 0 and the whole account would
+        # be sold — on a stale call too. Hold instead ("a halt never liquidates").
+        try:
+            budget = float(equity) * self.sub_budget
+        except (TypeError, ValueError):
+            budget = float("nan")
+        if not math.isfinite(budget) or budget <= 0.0:
+            plan.degraded = True
+            plan.reject_reason = f"bad_equity:{equity!r} — no order is sized on it"
+            return plan
+
         # completed sessions only, whatever the caller passed
         cut = pd.Timestamp(self.trade_date)
         closes = {t: s[s.index < cut] for t, s in (closes or {}).items() if s is not None}
@@ -160,8 +176,7 @@ class PMConstructor:
             plan.reject_reason = f"missing_price:{missing}"
             return plan
 
-        budget = float(equity) * self.sub_budget
-        held_w = {t: (q * px[t] / budget if budget > 0 else 0.0) for t, q in held.items()}
+        held_w = {t: q * px[t] / budget for t, q in held.items()}
 
         age = pm_book.call_age_days(call, self.trade_date)
         if age is None or age > self.max_call_age_days:
@@ -188,7 +203,7 @@ class PMConstructor:
                 qty = have                            # inside the band: leave it alone
             else:
                 qty = int(budget * w / px[t]) if w > 0 else 0
-                if w > 0 and budget > 0:
+                if w > 0:
                     plan.unfilled_weight += max(0.0, w - qty * px[t] / budget)
             plan.targets[t] = round(w, 4)
             plan.target_qty[t] = qty

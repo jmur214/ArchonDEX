@@ -14,14 +14,18 @@
   "_doc": "The desk's OWN monthly budget and spend ledger, separate from the $30 the analyst, watchdog and event desk share (config/llm_settings.json `llm.monthly_budget_usd`), so this desk cannot starve them and they cannot starve it. The shared `llm.kill_switch` stops this desk too. Fail-closed: a call whose projected cost would breach the budget is refused. Projected costs are deliberately high; the real cost of each call is what gets recorded.",
   "monthly_budget_usd": 30.0,
   "ledger_rel": "data/intel/pm_desk/spend.jsonl",
-  "projected_cost_usd": {"weekly_review": 2.5, "daily_check": 0.75}
+  "projected_cost_usd": {"weekly_review": 2.5, "daily_check": 0.75},
+  "_doc_max_cost": "The ceiling on ONE call's own spend. The projection above is only what the governor checks before the call; this is what bounds the call while it runs: past it, every further tool request is answered 'answer now', and at most three more turns are allowed.",
+  "max_cost_usd": {"weekly_review": 6.0, "daily_check": 2.0}
  },
  "limits": {
   "max_tool_calls": {"weekly_review": 36, "daily_check": 10},
   "daily_max_turnover": 0.3,
   "_doc": "weekly_review_weekday is the weekday of the call's as_of (0 = Monday): 4 means the review reads Friday's close and its orders go in on Monday. Any other session gets the daily check, unless the last review is older than weekly_review_max_gap_days.",
   "weekly_review_weekday": 4,
-  "weekly_review_max_gap_days": 6
+  "weekly_review_max_gap_days": 6,
+  "_doc_attempts": "How many PAID attempts one call date may have. A reply that files nothing (not JSON, voided by the firewall, a loop that failed part-way) was still paid for; after this many, the date is skipped rather than paid for again.",
+  "max_attempts_per_as_of": 2
  },
  "paths": {
   "calls_dir": "data/intel/pm_desk/calls",

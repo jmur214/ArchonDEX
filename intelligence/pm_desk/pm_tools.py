@@ -137,6 +137,9 @@ PM_TOOL_SPECS: Dict[str, Dict[str, Any]] = {
 
 
 # ── price statistics ───────────────────────────────────────────────────────────
+STALE_SESSIONS = 5      # a symbol this far behind the panel has no current statistics
+
+
 def _std_ok(x: Any) -> bool:
     """[NN-FP-GUARDS]: a sample std is usable only above tolerance and finite."""
     return x is not None and np.isfinite(x) and x >= 1e-12
@@ -145,7 +148,9 @@ def _std_ok(x: Any) -> bool:
 def stats_table(closes: Dict[str, pd.Series], as_of: Any,
                 benchmark: str = BENCHMARK) -> pd.DataFrame:
     """One row of price statistics per symbol, vectorised over the panel. A window with
-    too little history is NaN (shown as null), never zero."""
+    too little history is NaN (shown as null), never zero — and so is every statistic of a
+    symbol whose last bar is more than ``STALE_SESSIONS`` behind the panel: a carried-forward
+    price would otherwise report a flat 0.0 return that reads like a real one."""
     px = pd.DataFrame({s: v for s, v in closes.items() if v is not None and len(v)})
     px = px[px.index <= pd.Timestamp(str(as_of)[:10])].sort_index()
     if px.empty:
@@ -172,6 +177,8 @@ def stats_table(closes: Dict[str, pd.Series], as_of: Any,
     vol = rets.std() * np.sqrt(252.0)
     out["vol_3m"] = vol.where(vol.map(_std_ok))
     out["max_dd_12m"] = (yr / yr.cummax() - 1.0).min()
+    stale = out["last_date"] < px.index[max(0, len(px) - 1 - STALE_SESSIONS)]
+    out.loc[stale, [c for c in out.columns if c not in ("last", "last_date")]] = np.nan
     return out
 
 
@@ -468,7 +475,9 @@ def build_pm_readers(data: PMData) -> Dict[str, Reader]:
         if inp.get("bars") == "daily":
             s = s.tail(_limit(inp.get("n"), 30, 60))
         else:
-            s = s.resample("W-FRI").last().dropna().tail(_limit(inp.get("n"), 52, 80))
+            # the last close of each week, under the date it actually traded — a resample
+            # would label a part-week with a Friday that has not happened yet
+            s = s.groupby(s.index.to_period("W-FRI")).tail(1).tail(_limit(inp.get("n"), 52, 80))
         return {"symbol": t, "closes": [[str(d.date()), round(float(v), 4)]
                                         for d, v in s.items()]}
 

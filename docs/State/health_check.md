@@ -131,6 +131,11 @@ then LOW. Within each severity, list newest at the top.
 - Status: OPEN, not changed — it is the running A/B's transport. The PM desk's own loop (`intelligence/pm_desk/pm_adapter.py`) does it the well-formed way (every `tool_use` answered with an error `tool_result`, tools kept) and is the pattern for a fix.
 - Anchor: `intelligence/analyst/anthropic_adapter.py:219` contains `if n_tool_calls >= max_calls:`
 
+### [MEDIUM] A paper account whose equity reads as zero would have its whole book sold by the analyst constructor (cloud session, 2026-12-07; found by the PM desk's independent reviewer in the desk's own constructor, the same arithmetic then read in the live one — reasoned, NOT reproduced on the live path)
+- `scripts/run_paper_cloud_day.py` `_run_family_strategy` reads the account value with a default of 0.0, so an account reply that carries no `equity` key becomes zero equity. `LLMAnalystConstructor.construct` then sizes every target as `int(0 × w / price) = 0` and returns a SELL for every held name, with `degraded=False` and no reject reason. Whether a gate further down the pipeline would stop those orders was not checked.
+- Status: OPEN, not changed — it is account 3's live paper path (propose-first). The PM desk's constructor had the same defect and now HOLDS with `bad_equity` on a zero, negative or non-finite account value (lock: `tests/test_pm_desk.py::test_constructor_holds_on_an_account_value_it_cannot_size`). The same guard, at the top of `construct`, is the fix here.
+- Anchor: `scripts/run_paper_cloud_day.py:242` contains `equity = float(client.get_account().get("equity", 0.0))`
+
 ### [MEDIUM] The project bootstrap returns a clean all-zero result for a series shorter than 4, and its block length is a fixed n^(1/3) rule, not the Politis–White selection the rulebook names (director, 2026-11-30; found by the T-421 builder, the size measured again by its independent reviewer)
 - Engine: measurement path — `core/metrics_engine.py` `MetricsEngine.bootstrap_distribution`, the function `[NN-SHARPE-CI]` names as the project standard.
 - Description:

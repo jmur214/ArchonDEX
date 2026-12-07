@@ -43,6 +43,7 @@ LLM_SETTINGS_REL = "config/llm_settings.json"
 TICKER_MAP_REL = "data/macro_data/alt/edgar_company_tickers.json"
 NEWS_PANEL_REL = "data/intel/news_panel"
 PRICE_CHUNK = 120
+PANEL_LOOKBACK_DAYS = 400
 
 
 def load_config(root: Path) -> Dict[str, Any]:
@@ -65,15 +66,33 @@ def resolve_universe(cfg: Dict[str, Any], root: Path, as_of: str) -> List[str]:
     return sorted({b for b in map(broker_symbol, set(members) | set(extra)) if b})
 
 
-def fetch_panel(client: Any, symbols: List[str], *, before: str) -> Dict[str, pd.Series]:
+def fetch_panel(client: Any, symbols: List[str], *, before: str,
+                lookback_days: int = PANEL_LOOKBACK_DAYS) -> Dict[str, pd.Series]:
     """Completed daily closes (strictly before ``before``) for the universe, in chunks, via
-    the fetch that isolates a bad symbol instead of losing the batch."""
+    the fetch that isolates a bad symbol instead of losing the batch. A symbol that could
+    not be fetched is simply absent: a universe name then shows as unpriced, and a name a
+    filed call holds stops the record from being built (``pm_book.replay`` raises)."""
     from paper_trader.report_prices import fetch_closes
     closes: Dict[str, pd.Series] = {}
     for i in range(0, len(symbols), PRICE_CHUNK):
-        got = fetch_closes(client, symbols[i:i + PRICE_CHUNK], lookback_days=400, before=before)
+        got = fetch_closes(client, symbols[i:i + PRICE_CHUNK], lookback_days=lookback_days,
+                           before=before)
         closes.update({k.upper(): v for k, v in got.closes.items()})
     return closes
+
+
+def panel_lookback_days(calls: List[dict], today: str) -> int:
+    """Far enough back to carry the whole record: the default, or to the first filed call
+    (plus a month), whichever is longer. A panel that starts after the first call cannot
+    replay it."""
+    if not calls:
+        return PANEL_LOOKBACK_DAYS
+    first = dt.date.fromisoformat(min(c["as_of"] for c in calls)[:10])
+    return max(PANEL_LOOKBACK_DAYS, (dt.date.fromisoformat(today) - first).days + 30)
+
+
+def called_symbols(calls: List[dict]) -> set:
+    return {str(p["symbol"]).upper() for c in calls for p in c.get("positions", []) or []}
 
 
 def pick_mode(cfg: Dict[str, Any], calls: List[dict], as_of: str) -> str:
@@ -89,6 +108,14 @@ def pick_mode(cfg: Dict[str, Any], calls: List[dict], as_of: str) -> str:
         return "weekly_review"
     return "weekly_review" if day.weekday() == int(lim["weekly_review_weekday"]) and gap > 0 \
         else "daily_check"
+
+
+def news_cutoff(as_of: str, last_session: str, now: dt.datetime) -> Any:
+    """News is read up to the run's own clock — but a look back at an earlier date must not
+    see what was published after it: there the cut is the end of ``as_of`` (UTC)."""
+    if str(as_of)[:10] == str(last_session)[:10]:
+        return now
+    return pd.Timestamp(str(as_of)[:10]) + pd.Timedelta(days=1)
 
 
 def _news_fn(root: Path, cutoff: Any) -> Optional[Callable]:
@@ -147,29 +174,50 @@ def run(root: Path = ROOT, *, as_of: Optional[str] = None, mode: str = "auto",
     now = now or dt.datetime.now(dt.timezone.utc)
     today = str(now.date())
 
-    # prices first: the call's date is the last COMPLETED session in the panel
+    calls_dir = str(root / cfg["paths"]["calls_dir"])
+    raw_dir = str(root / cfg["paths"]["raw_dir"])
+    calls, bad = pm_service.load_calls(calls_dir)
+
+    def stop(status: str, why: str) -> Dict[str, Any]:
+        out(f"PM-DESK  {status} — {why}; no call")
+        return {"as_of": as_of, "status": status, "bad_call_files": bad}
+
+    # prices first: the call's date is the last COMPLETED session in the panel. The panel
+    # carries every name a filed call ever held (a holding may have left the index since),
+    # back to the first call — the record is replayed from it.
     if universe is None:
         universe = resolve_universe(cfg, root, as_of or today)
     if closes is None:
         if client is None:
             from paper_trader.paper_client import AlpacaPaperClient
             client = AlpacaPaperClient()
-        closes = fetch_panel(client, sorted(set(universe) | {cfg["benchmark"]}), before=today)
+        closes = fetch_panel(
+            client, sorted(set(universe) | called_symbols(calls) | {cfg["benchmark"]}),
+            before=today, lookback_days=panel_lookback_days(calls, today))
     bench = closes.get(cfg["benchmark"])
-    if bench is None or len(bench) == 0:
+    if bench is None or len(bench.dropna()) == 0:
         raise RuntimeError(f"no {cfg['benchmark']} prices — the PM desk cannot run")
-    last_session = str(bench.index[-1].date())
+    sessions = bench.dropna().index
+    last_session = str(sessions[-1].date())
     as_of = str(as_of or last_session)[:10]
+    # A call's date must be a session the panel has completed: a future date or a weekend
+    # would file a call that outranks every real one filed after it.
+    if pd.Timestamp(as_of) not in sessions:
+        return stop("error:as_of_not_a_session",
+                    f"{as_of} is not a completed session (the last one is {last_session})")
+    backdated = as_of != last_session
     closes = pm_service.closes_upto(closes, as_of)
     stale_days = (dt.date.fromisoformat(today) - dt.date.fromisoformat(as_of)).days
 
-    calls_dir = str(root / cfg["paths"]["calls_dir"])
-    calls, bad = pm_service.load_calls(calls_dir)
     prior = [c for c in calls if c["as_of"] < as_of]
     prev_call = prior[-1] if prior else None
-    book = pm_book.replay(prior, closes, upto=as_of, benchmark=cfg["benchmark"])
+    try:
+        book = pm_book.replay(prior, closes, upto=as_of, benchmark=cfg["benchmark"])
+    except ValueError as e:        # the model must not be shown a record that is wrong
+        return stop("error:record_unbuildable", str(e))
     if mode == "auto":
         mode = pick_mode(cfg, prior, as_of)
+    news_cut = news_cutoff(as_of, last_session, now)
 
     sec_fn, cik_of = _sec_readers(root, sec_get_json)
     try:
@@ -178,12 +226,15 @@ def run(root: Path = ROOT, *, as_of: Optional[str] = None, mode: str = "auto",
     except Exception:   # noqa: BLE001
         shared = {}
     data = PMData(as_of=as_of, closes=closes, universe=universe, benchmark=cfg["benchmark"],
-                  book=book, news_fn=_news_fn(root, now), sec_get_json=sec_fn, cik_of=cik_of,
+                  book=book, news_fn=_news_fn(root, news_cut), sec_get_json=sec_fn,
+                  cik_of=cik_of,
                   rates_reader=shared.get("query_rate_path"),
                   events_reader=shared.get("query_events"))
     tools = build_pm_tools(data)
     projected = float(cfg["budget"]["projected_cost_usd"][mode])
     governor = build_governor(cfg, root, tier)
+    paid_attempts = len(pm_service.attempts(raw_dir, as_of))
+    max_attempts = int(cfg["limits"].get("max_attempts_per_as_of", 2))
     status: Dict[str, Any] = {
         "as_of": as_of, "mode": mode, "universe": len(universe),
         "priced": len([s for s in universe if s in closes and len(closes[s])]),
@@ -192,6 +243,7 @@ def run(root: Path = ROOT, *, as_of: Optional[str] = None, mode: str = "auto",
         "prior_calls": len(prior), "bad_call_files": bad,
         "book": book.summary(), "projected_cost_usd": projected,
         "month_to_date_usd": round(governor.month_to_date_usd(today[:7]), 4),
+        "paid_attempts": paid_attempts,
     }
     out(f"PM-DESK  as_of={as_of} mode={mode} universe={status['universe']} "
         f"priced={status['priced']} prior_calls={len(prior)}")
@@ -204,6 +256,20 @@ def run(root: Path = ROOT, *, as_of: Optional[str] = None, mode: str = "auto",
     if pm_service.call_path(calls_dir, as_of).exists():
         status["status"] = "skipped:already_filed"
         out(f"PM-DESK  a call for {as_of} is already filed; nothing to do")
+        return status
+    if make_call and backdated:
+        # forward-only: the record is credited from the session after as_of, so a call
+        # filed late for an earlier date would be paid for days it never traded
+        status["status"] = "error:backdated_call"
+        out(f"PM-DESK  {status['status']} — a paid call is always for the last completed "
+            f"session ({last_session}), not {as_of}; no call")
+        return status
+    if make_call and paid_attempts >= max_attempts:
+        # a reply that filed nothing was still paid for; a job that keeps re-running must
+        # not keep paying for the same date
+        status["status"] = f"skipped:attempts_exhausted({paid_attempts})"
+        out(f"PM-DESK  {status['status']} — {paid_attempts} paid attempt(s) for {as_of} "
+            f"filed nothing (see {raw_dir}); no further call for this date")
         return status
     if not make_call:
         bundle = pm_service.build_pm_bundle(as_of=as_of, mode=mode, data=data, tools=tools,
@@ -219,10 +285,11 @@ def run(root: Path = ROOT, *, as_of: Optional[str] = None, mode: str = "auto",
     res = pm_service.run_portfolio_call(
         as_of, mode=mode, data=data, tools=tools, prev_call=prev_call,
         prompt_path=str(root / cfg["prompt_path"]),
-        pm_call=make_pm_call(cfg["tier"], settings=settings, session=session),
+        pm_call=make_pm_call(cfg["tier"], settings=settings, session=session,
+                             max_cost_usd=float(cfg["budget"]["max_cost_usd"][mode])),
         governor=governor, model_id_requested=tier["model_id"],
         prompt_version=cfg["prompt_version"], projected_cost_usd=projected,
-        raw_dir=str(root / cfg["paths"]["raw_dir"]),
+        raw_dir=raw_dir,
         max_tool_calls=int(cfg["limits"]["max_tool_calls"][mode]),
         max_output_tokens=int(tier["max_output_tokens"]),
         daily_max_turnover=float(cfg["limits"]["daily_max_turnover"]),
@@ -253,8 +320,8 @@ def report(root: Path = ROOT, *, client: Any = None, closes: Optional[Dict] = No
         if client is None:
             from paper_trader.paper_client import AlpacaPaperClient
             client = AlpacaPaperClient()
-        syms = {p["symbol"] for c in calls for p in c["positions"]} | {cfg["benchmark"]}
-        closes = fetch_panel(client, sorted(syms), before=today)
+        closes = fetch_panel(client, sorted(called_symbols(calls) | {cfg["benchmark"]}),
+                             before=today, lookback_days=panel_lookback_days(calls, today))
     upto = str(closes[cfg["benchmark"]].index[-1].date())
     book = pm_book.replay(calls, closes, upto=upto, benchmark=cfg["benchmark"])
     s = book.summary()

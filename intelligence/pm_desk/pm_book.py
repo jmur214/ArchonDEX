@@ -134,6 +134,12 @@ def banded_weights(targets: Dict[str, float], current: Dict[str, float],
             new = cur
         if new > 0.0:
             out[sym] = new
+    if sum(out.values()) > 1.0 + 1e-9:
+        # Winners left alone inside the band plus a loser topped up to its full target can
+        # ask for more than the book holds (five names at 20%, one falls 30%: 105%). The
+        # targets themselves always fit (the schema caps their sum at 1), so when the banded
+        # book does not, trade to the targets — the top-up is funded by trimming the rest.
+        return {s: float(w) for s, w in targets.items() if float(w) > 0.0}
     return out
 
 
@@ -187,8 +193,13 @@ def replay(calls: List[Dict[str, Any]], closes: Dict[str, pd.Series], *, upto: A
            max_age_days: int = MAX_CALL_AGE_DAYS) -> BookState:
     """Replay every filed call through the close panel and return the book at ``upto``.
 
-    RAISES ValueError when the benchmark has no prices — the record is "against SPY" and
-    a record with no SPY is not one ([NN-FAIL-CLOSED])."""
+    RAISES ValueError ([NN-FAIL-CLOSED]) when the panel cannot carry the record:
+      * the benchmark has no prices — the record is "against SPY";
+      * the panel starts after the first call — the book would read as empty and the model
+        would be told it holds nothing;
+      * a called name has no close at its call date — replaying around it would leave the
+        name out of the book and silently rewrite the return.
+    A caller that wants a record fetches every called name back to the first call."""
     bench = closes.get(benchmark)
     if bench is None or len(bench.dropna()) == 0:
         raise ValueError(f"no {benchmark} closes — the PM record cannot be built")
@@ -201,7 +212,15 @@ def replay(calls: List[Dict[str, Any]], closes: Dict[str, pd.Series], *, upto: A
     start = [s for s in sessions if s <= first]
     run = [s for s in sessions if s > first]
     if not start:
-        return state
+        raise ValueError(f"the price panel starts after the first call "
+                         f"({calls[0]['as_of']}) — the PM record cannot be built")
+    unpriced = sorted({str(p["symbol"]).upper()
+                       for c in calls if _ts(c["as_of"]) <= _ts(upto)
+                       for p in c.get("positions", []) or []
+                       if last_close(closes.get(str(p["symbol"]).upper()), c["as_of"]) is None})
+    if unpriced:
+        raise ValueError(f"no closes for called names {unpriced} — the PM record cannot "
+                         f"be built")
     nav, cash = 1.0, 1.0
     val: Dict[str, float] = {}
     opened: Dict[str, Dict[str, Any]] = {}
@@ -241,8 +260,6 @@ def replay(calls: List[Dict[str, Any]], closes: Dict[str, pd.Series], *, upto: A
                 targets = {s: w for s, w in cur_w.items() if s not in stopped}
                 new_w = dict(targets)
             else:
-                # a name with no price today cannot be opened
-                targets = {s: w for s, w in targets.items() if s in cur_w or px(s, day)}
                 new_w = banded_weights(targets, cur_w, band)
         # 3. trade at today's close, charge turnover
         turnover = sum(abs(new_w.get(s, 0.0) - cur_w.get(s, 0.0))

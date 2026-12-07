@@ -2305,3 +2305,20 @@ nothing and say why; `rejections=` lists names the firewall dropped, with the re
 Turning a filed call into paper orders is `paper_trader/pm_constructor.PMConstructor`, which
 the daily run (`scripts/run_paper_cloud_day.py`) does not build — wiring it to an account is a
 deploy and needs the owner's word.
+
+```bash
+python -m scripts.run_pm_desk --as-of 2026-11-25       # DRY RUN of an earlier session (news cut at that date)
+```
+
+Refusals added after the 2026-12-07 review, each printed on a `PM-DESK` line and returned with
+exit code 1 for the `error:*` ones:
+- `error:as_of_not_a_session` — `--as-of` is a future date, a weekend or a holiday.
+- `error:backdated_call` — `--call` with an `--as-of` that is not the last completed session.
+  A paid call is always for the last completed session; an earlier date can only be dry-run.
+- `error:record_unbuildable` — a name a filed call holds has no prices, or the price panel
+  starts after the first call. No call is made on a record that would be wrong.
+- `skipped:attempts_exhausted(n)` — the date already has `limits.max_attempts_per_as_of` (2)
+  paid attempts that filed nothing. Each attempt keeps its own raw reply
+  (`pm_raw_<as_of>.json`, then `pm_raw_<as_of>.2.json`).
+One call's own spend is bounded by `budget.max_cost_usd` in `config/pm_desk.json` ($6 a weekly
+review, $2 a daily check): past it the model is told to answer with what it has.

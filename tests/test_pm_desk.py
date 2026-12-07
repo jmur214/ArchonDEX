@@ -20,10 +20,11 @@ import json
 import numpy as np
 import pandas as pd
 import pytest
+import requests
 
 from intelligence.analyst.cost_governor import CostGovernor, GovernorConfig
 from intelligence.pm_desk import pm_book, pm_service
-from intelligence.pm_desk.pm_adapter import CAP_MESSAGE, make_pm_call
+from intelligence.pm_desk.pm_adapter import CAP_MESSAGE, PMCallError, make_pm_call
 from intelligence.pm_desk.pm_schema import validate_portfolio_call
 from intelligence.pm_desk.pm_tools import (
     PMData, build_pm_tools, filings_from_submissions, fundamentals_from_facts,
@@ -117,6 +118,31 @@ def test_banded_weights_trades_opens_closes_and_only_large_drifts():
     assert out == {"A": 0.11, "B": 0.10, "C": 0.10}       # A inside band; B re-sized; D sold
 
 
+def test_banded_weights_never_ask_for_more_than_the_book_holds():
+    """Five names at 20%; one falls 30%. Leaving the four winners alone (21.3% each, inside
+    the band) AND topping the loser up to 20% would be 105% of the book. The targets fit,
+    so the book is traded to them."""
+    targets = {s: 0.2 for s in "ABCDE"}
+    drifted = {**{s: 0.2 / 0.94 for s in "ABCD"}, "E": 0.14 / 0.94}
+    out = pm_book.banded_weights(targets, drifted, band=0.02)
+    assert out == targets and sum(out.values()) <= 1.0 + 1e-12
+    # with room to spare the band still applies
+    roomy = pm_book.banded_weights({s: 0.15 for s in "ABCDE"},
+                                   {**{s: 0.16 for s in "ABCD"}, "E": 0.10}, band=0.02)
+    assert roomy["A"] == 0.16 and roomy["E"] == 0.15
+
+
+def test_replay_cash_never_goes_negative_when_a_holding_falls(closes):
+    d0, fall = DAYS[-8], DAYS[-4]
+    for i, sym in enumerate("VWXYZ"):
+        closes[sym] = _series(30.0 + i, 0.0)
+    closes["Z"][closes["Z"].index >= fall] *= 0.70          # −30%, inside its 50% stop
+    call = _stamped(str(d0.date()), [_pos(s, 0.2, stop=0.5) for s in "VWXYZ"], closes)
+    book = pm_book.replay([call], closes, upto=DAYS[-1])
+    assert book.cash_weight >= -1e-9
+    assert sum(p["weight"] for p in book.positions) <= 1.0 + 1e-6
+
+
 def test_stop_fires_on_the_first_close_at_or_below_the_level(closes):
     s = closes["AAA"].copy()
     ref_day, hit_day = DAYS[-30], DAYS[-20]
@@ -146,7 +172,11 @@ def test_replay_measures_the_book_against_spy(closes):
     # entered at the close of the session after as_of, so 38 sessions are earned
     n = 38
     exp = 1 + 0.2 * (1.0015 ** n - 1) + 0.2 * (1.0008 ** n - 1)
-    assert book.nav.iloc[-1] == pytest.approx(exp * (1 - 0.4 * 5e-4), rel=2e-4)
+    # the turnover cost is charged once, at entry, and nothing is re-sized afterwards —
+    # tight enough that half the cost, or none, would fail
+    assert book.nav.iloc[-1] == pytest.approx(exp * (1 - 0.4 * 5e-4), rel=1e-9)
+    free = pm_book.replay([call], closes, upto=DAYS[-1], cost_bps=0.0)
+    assert free.nav.iloc[-1] == pytest.approx(exp, rel=1e-9)
     assert s["spy_return"] == pytest.approx(1.0004 ** 39 - 1, abs=1e-4)
     assert s["excess_return"] == pytest.approx(s["book_return"] - s["spy_return"], abs=1e-4)
     assert book.cash_weight == pytest.approx(0.6, abs=0.02)
@@ -193,6 +223,21 @@ def test_replay_refuses_a_record_with_no_spy(closes):
         pm_book.replay([], closes, upto=DAYS[-1])
 
 
+def test_replay_refuses_a_panel_that_cannot_carry_the_record(closes):
+    """A called name with no prices must not be replayed around (the book would simply not
+    hold it and the return would be a different number), and a panel that starts after the
+    first call must not read as an empty book."""
+    call = _stamped(str(DAYS[-40].date()), [_pos("AAA", 0.2), _pos("CCC", 0.2)], closes)
+    whole = pm_book.replay([call], closes, upto=DAYS[-1]).summary()
+    assert whole["n_open"] == 2
+    with pytest.raises(ValueError, match=r"no closes for called names \['AAA'\]"):
+        pm_book.replay([call], {k: v for k, v in closes.items() if k != "AAA"},
+                       upto=DAYS[-1])
+    late = {k: v[v.index > DAYS[-30]] for k, v in closes.items()}
+    with pytest.raises(ValueError, match="starts after the first call"):
+        pm_book.replay([call], late, upto=DAYS[-1])
+
+
 def test_stamp_entries_carries_fresh_stamps_blocks_and_refuses_the_unpriceable(closes):
     prev = _stamped(str(DAYS[-10].date()), [_pos("AAA", 0.1)], closes)
     kept, rej = pm_book.stamp_entries(
@@ -227,6 +272,26 @@ def test_stats_short_history_is_missing_not_zero(closes):
     # 30 bars are not a 50- or 200-day average
     assert np.isnan(st.loc["NEW", "vs_200d"]) and np.isnan(st.loc["NEW", "vs_50d"])
     assert np.isfinite(st.loc["AAA", "vs_200d"])
+
+
+def test_stats_of_a_symbol_that_stopped_trading_are_missing_not_a_flat_zero(closes):
+    closes["HALT"] = _series(10.0, 0.001, DAYS[:-60])        # last bar 60 sessions ago
+    st = stats_table(closes, DAYS[-1])
+    assert str(st.loc["HALT", "last_date"].date()) == str(DAYS[-61].date())
+    assert np.isfinite(st.loc["HALT", "last"])
+    for k in ("ret_1w", "ret_1m", "ret_12m", "rel_6m", "vs_50d", "from_52w_high", "max_dd_12m"):
+        assert np.isnan(st.loc["HALT", k]), k
+    assert np.isfinite(st.loc["AAA", "ret_1m"])
+
+
+def test_weekly_history_is_dated_by_the_session_it_closed_on(closes):
+    wed = "2026-12-02"
+    data = PMData(as_of=wed, closes=pm_service.closes_upto(closes, wed),
+                  universe=["AAA"])
+    out, err = build_pm_tools(data).execute("price_history", {"ticker": "AAA", "n": 3})
+    assert not err
+    dates = [d for d, _ in json.loads(out)["closes"]]
+    assert dates == ["2026-11-20", "2026-11-27", wed]        # never a Friday still to come
 
 
 def _data(closes, **kw):
@@ -382,6 +447,8 @@ class FakeSession:
         self.bodies.append(copy.deepcopy(json))
         self.timeouts.append(timeout)
         r = self.replies.pop(0)
+        if isinstance(r, Exception):
+            raise r
         return r if isinstance(r, _Resp) else _Resp(r)
 
 
@@ -401,7 +468,7 @@ def _final(text, stop="end_turn"):
                       "cache_read_input_tokens": 1_000_000}}
 
 
-def _call_adapter(replies, max_calls=5, monkeypatch=None):
+def _call_adapter(replies, max_calls=5, monkeypatch=None, waits=None, **kw):
     monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
     sess = FakeSession(replies)
     ran = []
@@ -410,7 +477,8 @@ def _call_adapter(replies, max_calls=5, monkeypatch=None):
         ran.append(name)
         return f"result of {name}", False
 
-    call = make_pm_call("pm", settings=SETTINGS, session=sess)
+    call = make_pm_call("pm", settings=SETTINGS, session=sess,
+                        sleep=(waits if waits is not None else []).append, **kw)
     out = call("PROMPT", "{}", 16000, [{"name": "news"}], execute, max_calls)
     return out, sess, ran
 
@@ -460,13 +528,71 @@ def test_adapter_refusal_and_runaway_loops_return_no_text(monkeypatch):
     assert len(sess.bodies) == 2 + 3 + 1                     # bounded
 
 
-def test_adapter_resumes_a_paused_turn_and_raises_on_a_bad_status(monkeypatch):
+def test_adapter_resumes_a_paused_turn_and_never_sends_an_empty_one(monkeypatch):
     paused = {"model": "m", "stop_reason": "pause_turn",
               "content": [{"type": "text", "text": "working"}], "usage": {}}
     out, sess, _ = _call_adapter([paused, _final("{}")], monkeypatch=monkeypatch)
     assert out["text"] == "{}" and sess.bodies[1]["messages"][1]["role"] == "assistant"
-    with pytest.raises(RuntimeError, match="anthropic 529"):
-        _call_adapter([_Resp({"error": "overloaded"}, 529)], monkeypatch=monkeypatch)
+    empty = {**paused, "content": []}
+    out, sess, _ = _call_adapter([empty, _final("{}")], monkeypatch=monkeypatch)
+    assert out["text"] == "{}" and len(sess.bodies[1]["messages"]) == 1
+
+
+def test_adapter_retries_a_transient_failure_and_keeps_the_paid_hops(monkeypatch):
+    """One overloaded response must not throw away the hops already paid for."""
+    busy = _Resp({"error": "overloaded"}, 529)
+    waits = []
+    out, sess, ran = _call_adapter([_tool_turn("news"), busy, busy, _final("{}")],
+                                   monkeypatch=monkeypatch, waits=waits)
+    assert out["text"] == "{}" and ran == ["news"] and len(sess.bodies) == 4
+    assert waits == [5.0, 20.0]
+    # the same request is re-sent, not a new conversation
+    assert sess.bodies[1]["messages"] == sess.bodies[2]["messages"] == sess.bodies[3]["messages"]
+
+
+def test_adapter_failure_carries_what_the_earlier_hops_cost(monkeypatch):
+    busy = _Resp({"error": "overloaded"}, 529)
+    with pytest.raises(PMCallError, match="anthropic 529") as e:
+        _call_adapter([_tool_turn("news"), busy, busy, busy], monkeypatch=monkeypatch)
+    assert e.value.usage["cost_usd"] == pytest.approx((100 * 4 + 50 * 20) / 1e6)
+    assert e.value.n_tool_calls == 1 and e.value.n_hops == 2
+    # a request the API rejects outright is not retried
+    waits = []
+    with pytest.raises(PMCallError, match="anthropic 400"):
+        _call_adapter([_Resp({"error": "bad"}, 400), _final("{}")], monkeypatch=monkeypatch,
+                      waits=waits)
+    assert waits == []
+    # a 200 that cannot be read still reports what the hops before it cost
+    class _Garbled(_Resp):
+        def json(self):
+            raise ValueError("not json")
+    with pytest.raises(PMCallError, match="unreadable body") as e:
+        _call_adapter([_tool_turn("news"), _Garbled({})], monkeypatch=monkeypatch)
+    assert e.value.usage["cost_usd"] > 0
+    # a connection that never opened is retried; a read timeout (possibly billed) is not
+    out, sess, _ = _call_adapter([requests.exceptions.ConnectionError("reset"), _final("{}")],
+                                 monkeypatch=monkeypatch)
+    assert out["text"] == "{}" and len(sess.bodies) == 2
+    with pytest.raises(PMCallError, match="ReadTimeout"):
+        _call_adapter([requests.exceptions.ReadTimeout("slow"), _final("{}")],
+                      monkeypatch=monkeypatch)
+
+
+def test_adapter_past_its_cost_ceiling_runs_no_more_tools(monkeypatch):
+    """The governor checks a projection before the call; this bounds the call itself."""
+    dear = _tool_turn("news", usage={"input_tokens": 0, "output_tokens": 100_000})   # $2.00
+    out, sess, ran = _call_adapter([dear, _final("{}")], monkeypatch=monkeypatch,
+                                   max_cost_usd=1.5)
+    assert ran == [] and out["n_tool_calls"] == 0 and out["stopped"] == "cost_cap"
+    told = sess.bodies[1]["messages"][2]["content"][0]
+    assert told["is_error"] and told["content"] == CAP_MESSAGE and out["text"] == "{}"
+    # ...and a model that keeps asking anyway is cut off after three more turns
+    out, sess, ran = _call_adapter([dear] * 20, max_calls=50, monkeypatch=monkeypatch,
+                                   max_cost_usd=1.5)
+    assert out["stopped"] == "loop_exhausted" and ran == [] and len(sess.bodies) == 4
+    # under the ceiling nothing changes
+    out, _, ran = _call_adapter([dear, _final("{}")], monkeypatch=monkeypatch, max_cost_usd=5.0)
+    assert ran == ["news"] and out["stopped"] == "end_turn"
 
 
 def test_adapter_needs_a_key_and_refuses_a_live_call_under_pytest(monkeypatch):
@@ -618,6 +744,39 @@ def test_service_never_raises_into_the_caller(tmp_path, closes):
     assert res.status == "skipped:model_call_error:TimeoutError" and res.call is None
 
 
+def test_service_records_the_spend_of_a_loop_that_failed_part_way(tmp_path, closes):
+    """Five paid hops and then an overloaded response: nothing is filed, but the money was
+    spent, so it is on the ledger and the attempt has a raw archive."""
+    def failed(*a, **k):
+        raise PMCallError("anthropic 529: overloaded", n_tool_calls=5, n_hops=6,
+                          model_id_served="claude-opus-5-5",
+                          usage={"input_tokens": 50_000, "output_tokens": 4_000,
+                                 "cost_usd": 0.9})
+    data = _data(closes)
+    (tmp_path / "p.md").write_text("P")
+    gov = _governor(tmp_path)
+    res = pm_service.run_portfolio_call(
+        AS_OF, mode="weekly_review", data=data, tools=build_pm_tools(data), prev_call=None,
+        prompt_path=str(tmp_path / "p.md"), pm_call=failed, governor=gov,
+        model_id_requested="m", prompt_version="pm/v1", projected_cost_usd=1.0,
+        raw_dir=str(tmp_path / "raw"), max_tool_calls=3,
+        now_iso="2026-11-28T14:00:00+00:00")
+    assert res.status == "skipped:model_call_error:PMCallError" and res.call is None
+    assert res.cost_usd == 0.9 and gov.month_to_date_usd("2026-11") == 0.9
+    raw = json.loads(Path(res.raw_path).read_text())
+    assert raw["stopped"] == "model_call_error" and raw["usage"]["cost_usd"] == 0.9
+
+
+def test_every_paid_attempt_keeps_its_own_raw_archive(tmp_path, closes):
+    a, _, gov = _service(tmp_path, closes, "first reply, not json")
+    b, _, _ = _service(tmp_path, closes, "second reply, not json", governor=gov)
+    assert a.raw_path != b.raw_path
+    assert json.loads(Path(a.raw_path).read_text())["response"] == "first reply, not json"
+    assert json.loads(Path(b.raw_path).read_text())["attempt"] == 2
+    assert len(pm_service.attempts(str(tmp_path / "raw"), AS_OF)) == 2
+    assert gov.month_to_date_usd("2026-11") == 2.5
+
+
 def test_the_ledger_is_append_only_and_names_a_file_that_does_not_validate(tmp_path, closes):
     call = _stamped(AS_OF, [_pos("AAA", 0.2)], closes)
     d = str(tmp_path / "calls")
@@ -691,11 +850,47 @@ def test_constructor_sells_a_stopped_name_by_rule(closes):
 
 def test_constructor_on_a_stale_call_trades_stops_only(closes):
     old = str(DAYS[-40].date())
-    call = _stamped(old, [_pos("AAA", 0.2), _pos("CCC", 0.1)], closes)
+    call = _stamped(old, [_pos("AAA", 0.2), _pos("CCC", 0.1, stop=0.15)], closes)
     plan = PMConstructor(trade_date=TRADE, calls=[call]).construct(
         100_000, {"AAA": 10, "DDD": 5}, closes)
     assert plan.reject_reason.startswith("stale_call") and plan.stops_only
     assert plan.orders == []                                 # no buys, no sells, no re-size
+    # ...and when a listed name falls through its stop, that — and only that — is sold
+    closes["CCC"][closes["CCC"].index >= pd.Timestamp("2026-11-25")] = \
+        float(closes["CCC"][DAYS[-40]]) * 0.8
+    plan = PMConstructor(trade_date=TRADE, calls=[call]).construct(
+        100_000, {"AAA": 10, "CCC": 50, "DDD": 5}, closes)
+    assert plan.stops_only and plan.stopped == {"CCC": "2026-11-25"}
+    assert [(o.ticker, o.side, o.qty) for o in plan.orders] == [("CCC", "sell", 50)]
+
+
+@pytest.mark.parametrize("equity", [0.0, -5.0, float("nan"), float("inf"), None])
+def test_constructor_holds_on_an_account_value_it_cannot_size(closes, equity):
+    """Zero equity used to make every target quantity 0 and sell the whole account — on a
+    stale call too. A broken account value is a HOLD, never a liquidation."""
+    held = {"AAA": 400, "CCC": 1000}
+    fresh = _stamped(AS_OF, [_pos("AAA", 0.2), _pos("CCC", 0.1)], closes)
+    stale = _stamped(str(DAYS[-60].date()), [_pos("AAA", 0.2), _pos("CCC", 0.1)], closes)
+    for call in (fresh, stale):
+        plan = PMConstructor(trade_date=TRADE, calls=[call]).construct(equity, held, closes)
+        assert plan.orders == [] and plan.degraded
+        assert plan.reject_reason.startswith("bad_equity")
+
+
+def test_constructor_never_buys_more_than_the_account_holds(closes):
+    """Five names at 20%, no cash, one down 30%: the top-up is paid for by trimming the
+    other four, not by spending money the account does not have."""
+    for i, sym in enumerate("VWXYZ"):
+        closes[sym] = _series(30.0 + i, 0.0)
+    call = _stamped(AS_OF, [_pos(s, 0.2, stop=0.5) for s in "VWXYZ"], closes)
+    held = {s: int(20_000 / _px(closes, s)) for s in "VWXYZ"}
+    closes["Z"][closes["Z"].index >= pd.Timestamp(AS_OF)] *= 0.70
+    px = {s: _px(closes, s) for s in "VWXYZ"}
+    equity = sum(held[s] * px[s] for s in held)              # fully invested
+    plan = PMConstructor(trade_date=TRADE, calls=[call]).construct(equity, held, closes)
+    assert sum(plan.target_qty[s] * px[s] for s in "VWXYZ") <= equity
+    sides = {o.ticker: o.side for o in plan.orders}
+    assert sides["Z"] == "buy" and all(sides[s] == "sell" for s in "VWXY")
 
 
 def test_constructor_on_a_stale_call_still_stops_a_name_the_call_no_longer_lists(closes):
@@ -836,6 +1031,90 @@ def test_runner_makes_no_call_on_stale_prices(root, closes):
     st = runner.run(root, closes=old, universe=UNIVERSE, session=sess, now=NOW,
                     make_call=True, out=lambda *_: None)
     assert st["status"].startswith("skipped:stale_prices") and sess.bodies == []
+
+
+@pytest.mark.parametrize("as_of", ["2026-12-31", "2026-11-29"])      # the future; a Sunday
+def test_runner_refuses_a_call_date_that_is_not_a_completed_session(root, closes,
+                                                                    monkeypatch, as_of):
+    """A call filed for a date that has not happened would outrank every real call filed
+    after it, and the real run for that date would then be skipped as already filed."""
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    st, sess, _ = _run(root, closes, [_final(_reply([_pos("AAA", 0.2)]))], make_call=True,
+                       as_of=as_of)
+    assert st["status"] == "error:as_of_not_a_session" and sess.bodies == []
+    assert not (root / "data" / "intel" / "pm_desk").exists()
+
+
+def test_runner_pays_only_for_the_last_completed_session(root, closes, monkeypatch):
+    """Forward-only. An earlier date can be looked at (a dry run, with the news cut at that
+    date), but never bought into the record after the fact."""
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    early = "2026-11-25"
+    st, sess, _ = _run(root, closes, [_final(_reply([_pos("AAA", 0.2)]))], make_call=True,
+                       as_of=early)
+    assert st["status"] == "error:backdated_call" and sess.bodies == []
+    assert not (root / "data" / "intel" / "pm_desk").exists()
+    st, _, _ = _run(root, closes, as_of=early)
+    assert st["status"] == "dry_run" and st["as_of"] == early
+    assert runner.news_cutoff(early, AS_OF, NOW) == pd.Timestamp("2026-11-26")
+    assert runner.news_cutoff(AS_OF, AS_OF, NOW) is NOW
+
+
+def test_runner_stops_paying_for_a_date_whose_replies_file_nothing(root, closes, monkeypatch):
+    """A voided reply was still paid for. Two attempts, then the date is left alone — a job
+    that keeps re-running must not keep paying — and each attempt's reply is kept."""
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    costs = []
+    for text in ("no json here", "still no json"):
+        st, sess, _ = _run(root, closes, [_final(text)], make_call=True)
+        assert st["status"].startswith("invalid") and len(sess.bodies) == 1
+        costs.append(st["cost_usd"])
+    st, sess, lines = _run(root, closes, [_final("a third try")], make_call=True)
+    assert st["status"] == "skipped:attempts_exhausted(2)" and sess.bodies == []
+    assert st["month_to_date_usd"] == pytest.approx(sum(costs), abs=1e-3)
+    raws = pm_service.attempts(str(root / "data/intel/pm_desk/raw"), AS_OF)
+    assert [json.loads(p.read_text())["response"] for p in raws] == [
+        "no json here", "still no json"]
+    assert not (root / "data/intel/pm_desk/calls").exists()
+
+
+class FakeClient:
+    def __init__(self, closes):
+        self.closes, self.asked = closes, []
+
+    def fetch_daily_closes(self, symbols, lookback_days):
+        self.asked.append((list(symbols), lookback_days))
+        return {s: self.closes[s] for s in symbols if s in self.closes}
+
+
+def test_runner_prices_every_name_a_filed_call_holds_back_to_the_first_call(root, closes):
+    """A holding that has since left the index is still in the book, and a record that
+    began more than the default look-back ago must still be replayed from its start."""
+    closes["GONE"] = _series(60.0, 0.0003)
+    first = "2025-06-16"                                     # 532 days before the run
+    pm_service.persist_call(
+        _stamped(first, [_pos("GONE", 0.2, review="2025-09-30")], closes),
+        str(root / "data/intel/pm_desk/calls"))
+    client = FakeClient(closes)
+    lines = []
+    st = runner.run(root, client=client, universe=UNIVERSE, now=NOW, out=lines.append)
+    asked = {s for syms, _ in client.asked for s in syms}
+    assert "GONE" in asked and set(UNIVERSE) <= asked
+    assert all(days >= 532 + 30 for _, days in client.asked)
+    assert st["status"] == "dry_run" and st["book"]["n_open"] == 1
+    assert st["book"]["since"] == first
+
+
+def test_runner_makes_no_call_when_the_record_cannot_be_built(root, closes, monkeypatch):
+    """A held name whose prices did not arrive: the model is not shown a book without it."""
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    with_gone = {**closes, "GONE": _series(60.0, 0.0003)}
+    pm_service.persist_call(
+        _stamped("2026-11-20", [_pos("GONE", 0.2), _pos("AAA", 0.2)], with_gone),
+        str(root / "data/intel/pm_desk/calls"))
+    st, sess, lines = _run(root, closes, [_final(_reply([_pos("AAA", 0.2)]))], make_call=True)
+    assert st["status"] == "error:record_unbuildable" and sess.bodies == []
+    assert any("GONE" in ln for ln in lines)
 
 
 def test_runner_refuses_to_run_on_the_etf_list_alone(root, monkeypatch):

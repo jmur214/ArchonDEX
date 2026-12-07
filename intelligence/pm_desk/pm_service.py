@@ -6,6 +6,12 @@ reply is archived whatever happens next; the spend is recorded; the reply is par
 leniently and validated strictly; a reply that fails validation files NOTHING and the
 previous call stands. It never raises into the caller.
 
+Money first: the spend is written to the ledger BEFORE anything else is done with the
+reply, and a loop that fails part-way still records what its earlier hops cost. Every
+attempt keeps its own raw archive (``pm_raw_<as_of>.json``, then ``.2.json`` …) — a
+re-run never overwrites the reply an earlier attempt paid for, and the count of those
+files is what lets the runner refuse to pay for the same date again and again.
+
 What is specific to a portfolio:
   * the model's reply is the whole target book, so a firewall that silently dropped
     names would silently sell them. Names outside the universe, unpriceable names and
@@ -153,22 +159,34 @@ def _run(as_of, *, mode, data, tools, prev_call, prompt_path, pm_call, governor,
         resp = pm_call(prompt, canonical_json(bundle), cap, tools.specs(),
                        tools.execute, max_tool_calls)
     except Exception as e:   # noqa: BLE001
+        # a loop that failed part-way has still been billed for the hops before the failure
+        usage = getattr(e, "usage", None) or {}
+        cost = float(usage.get("cost_usd", 0.0) or 0.0)
+        raw_path = None
+        if cost > 0:
+            governor.record_spend(now_iso, cost)
+            raw_path = _archive(raw_dir, as_of, {
+                "as_of": as_of, "mode": mode, "response": "", "error": str(e)[:300],
+                "model_id_served": getattr(e, "model_id_served", None),
+                "n_tool_calls": getattr(e, "n_tool_calls", None),
+                "n_hops": getattr(e, "n_hops", None), "stopped": "model_call_error",
+                "max_output_tokens": cap, "usage": usage,
+                "tool_trace": tools.trace_dicts(), "input_bundle_sha256": sha})
         return PMResult(None, f"skipped:model_call_error:{type(e).__name__}",
-                        tool_trace=tools.trace_dicts())
+                        raw_path=raw_path, tool_trace=tools.trace_dicts(),
+                        n_tool_calls=int(getattr(e, "n_tool_calls", 0) or 0), cost_usd=cost)
     usage = resp.get("usage", {}) or {}
     cost = float(usage.get("cost_usd", 0.0) or 0.0)
     n_calls = int(resp.get("n_tool_calls", 0) or 0)
 
-    Path(raw_dir).mkdir(parents=True, exist_ok=True)
-    raw_path = str(Path(raw_dir) / f"pm_raw_{as_of}.json")
-    Path(raw_path).write_text(json.dumps(
-        {"as_of": as_of, "mode": mode, "response": resp.get("text", ""),
-         "model_id_served": resp.get("model_id_served"), "n_tool_calls": n_calls,
-         "n_hops": resp.get("n_hops"), "stopped": resp.get("stopped"),
-         "stop_reason": resp.get("stop_reason"), "max_output_tokens": cap,
-         "usage": usage, "tool_trace": tools.trace_dicts(),
-         "input_bundle_sha256": sha}, default=str))
-    governor.record_spend(now_iso, cost)
+    governor.record_spend(now_iso, cost)          # the money first, whatever happens next
+    raw_path = _archive(raw_dir, as_of, {
+        "as_of": as_of, "mode": mode, "response": resp.get("text", ""),
+        "model_id_served": resp.get("model_id_served"), "n_tool_calls": n_calls,
+        "n_hops": resp.get("n_hops"), "stopped": resp.get("stopped"),
+        "stop_reason": resp.get("stop_reason"), "max_output_tokens": cap,
+        "usage": usage, "tool_trace": tools.trace_dicts(),
+        "input_bundle_sha256": sha})
 
     def done(call, status, rejections=None) -> PMResult:
         return PMResult(call, status, raw_path=raw_path, rejections=rejections or None,
@@ -236,6 +254,28 @@ def _run(as_of, *, mode, data, tools, prev_call, prompt_path, pm_call, governor,
     if final is None:                       # defensive: stamping broke the contract
         return done(None, f"invalid:post_firewall:{err}", rejected)
     return done(final.model_dump(), "ok", rejected)
+
+
+# ── the raw archive: one file per ATTEMPT, never overwritten ───────────────────
+def attempts(raw_dir: str, as_of: str) -> List[Path]:
+    """The raw archives already written for ``as_of`` — one per paid attempt, oldest first
+    (``pm_raw_<as_of>.json``, then ``.2.json``, ``.3.json`` …)."""
+    d = Path(raw_dir)
+    if not d.is_dir():
+        return []
+    return sorted(d.glob(f"pm_raw_{str(as_of)[:10]}*.json"), key=lambda f: (len(f.name), f.name))
+
+
+def _archive(raw_dir: str, as_of: str, record: Dict[str, Any]) -> str:
+    Path(raw_dir).mkdir(parents=True, exist_ok=True)
+    n = len(attempts(raw_dir, as_of)) + 1
+    while True:
+        path = Path(raw_dir) / (f"pm_raw_{as_of}.json" if n == 1 else f"pm_raw_{as_of}.{n}.json")
+        if not path.exists():
+            break
+        n += 1
+    path.write_text(json.dumps({**record, "attempt": n}, default=str))
+    return str(path)
 
 
 # ── the calls ledger: one file per as_of, never overwritten ────────────────────

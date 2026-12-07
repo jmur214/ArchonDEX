@@ -16,6 +16,8 @@
 
 **Primary:** the replayed book (`pm_book.replay`) against SPY, both on split- and dividend-adjusted closes, from the first filed call. A call dated *d* is marked at the close of the next session; turnover is charged 5 bps. Metric: cumulative log return of the book minus SPY's.
 
+The record is forward-only and fails closed. A paid call is always for the last completed session; none is ever filed for an earlier date. The replay refuses to produce a number when a called name has no prices or the price panel starts after the first call. The weights traded to never sum above 1: when leaving drifted holdings alone would not leave room to top another up, the book is traded to its targets.
+
 **Beside it, once a paper account trades the calls:** that account's equity against SPY. A gap of more than 1 percentage point a quarter between the account and the replay is itself a finding to explain (whole-share rounding, fills, a missed day) before either number is quoted.
 
 Any Sharpe, Sortino or other risk-adjusted figure is quoted only with its block-bootstrap confidence interval (`[NN-SHARPE-CI]`). Before the six-month read, only plain returns are reported.
@@ -67,10 +69,13 @@ No outcome on this card authorises real money. That is a separate decision of th
 3. **What the model cannot see.** No analyst estimates, earnings-call transcripts, options or short interest. Fundamentals are as reported to the SEC; fourth quarters are not broken out; valuation uses the last fiscal year.
 4. **Whole shares.** On a small account a high-priced stock can round to zero shares; the plan reports the weight lost.
 5. **The replay is not the account.** It marks at closes and assumes a flat 5 bps.
-6. **The model's training knowledge** ends before this record starts, so it cannot have seen these prices; its background knowledge of companies is dated and the prompt tells it so.
+6. **A holding whose prices stop arriving halts the desk.** If the data source stops returning a held name (a delisting it drops, a failed fetch), no call is made and the paper account holds until a person resolves it. After ten days without a call only the stops trade.
+7. **The model's training knowledge** ends before this record starts, so it cannot have seen these prices; its background knowledge of companies is dated and the prompt tells it so.
 
 ## Cohort log
 
 | Cohort | From | Model / prompt | Why |
 |---|---|---|---|
 | 1 | first filed call (not yet) | `claude-opus-5-5` high effort / `pm/v1` | initial |
+
+Amended 2026-12-07, before any call was filed (so no cohort boundary): the three sentences on forward-only filing, the fail-closed replay and the funded rebalance in "The record", and known limit 6, were added after an independent review of the code. Nothing in the reads, the decision table or the stop conditions changed.

@@ -21,13 +21,23 @@ What differs, and why:
   * ``stop_reason`` "refusal" and "pause_turn" are handled, and the timeout is the
     tier's own (a reasoning call outlasts the 60 s the small-model tiers use).
 
-Fail-LOUD: a non-200 or a missing key raises; the service records
-``skipped:model_call_error`` and files nothing.
+  * a transient failure (429 / 5xx / 529, or a connection that never opened) is retried
+    a bounded number of times — a loop of thirty paid hops must not be thrown away for
+    one overloaded response. A read timeout is NOT retried: that request may have been
+    billed, and a second one would pay for the hop twice;
+  * the loop has a COST ceiling as well as a tool-call cap (``max_cost_usd``). The
+    governor only checks a projection before the call; this is what bounds the call
+    itself. Past the ceiling every further tool request is answered "answer now".
+
+Fail-LOUD: a missing key raises ``RuntimeError``; a failed request raises
+``PMCallError``, which CARRIES what the earlier hops already cost so the service can
+record it — a failed hop does not un-spend the ones before it.
 """
 from __future__ import annotations
 
 import os
-from typing import Any, Callable, Dict, List
+import time
+from typing import Any, Callable, Dict, List, Optional
 
 import requests
 
@@ -36,17 +46,36 @@ from intelligence.analyst.anthropic_adapter import (
 
 CAP_MESSAGE = ("Tool-call budget reached; this call was not run. Write your final "
                "portfolio JSON now with what you have.")
-EXTRA_HOPS = 3     # hops allowed after the cap (and for pause_turn) before giving up
+EXTRA_HOPS = 3     # hops allowed after a cap (and for pause_turn) before giving up
+RETRY_STATUS = (429, 500, 502, 503, 504, 529)
+RETRY_WAITS = (5.0, 20.0)      # seconds before the first and second retry of one hop
+
+
+class PMCallError(RuntimeError):
+    """A request failed. ``usage`` is what the hops before it had already been billed."""
+
+    def __init__(self, message: str, *, usage: Dict[str, Any], n_tool_calls: int,
+                 n_hops: int, model_id_served: str):
+        super().__init__(message)
+        self.usage = dict(usage)
+        self.n_tool_calls = n_tool_calls
+        self.n_hops = n_hops
+        self.model_id_served = model_id_served
 
 
 def make_pm_call(tier_name: str = "pm", *, settings: Dict[str, Any] | None = None,
                  api_key_env: str = "ANTHROPIC_API_KEY",
-                 session: "requests.Session | None" = None) -> Callable:
+                 session: "requests.Session | None" = None,
+                 max_cost_usd: Optional[float] = None,
+                 sleep: Optional[Callable[[float], None]] = None) -> Callable:
     """Build the PM desk's tool-loop call, bound to ``tiers.<tier_name>``.
 
         call(prompt_text, bundle_json, max_output_tokens, tools, execute, max_calls)
           -> {"text", "model_id_served", "usage", "n_tool_calls", "stopped",
               "stop_reason", "n_hops"}
+
+    ``stopped`` is "end_turn", "max_calls" or "cost_cap" (a cap was reached and the model
+    was told to answer), or "refusal" / "loop_exhausted" (no answer text).
     """
     cfg = settings or load_settings()
     api = cfg["api"]
@@ -67,7 +96,28 @@ def make_pm_call(tier_name: str = "pm", *, settings: Dict[str, Any] | None = Non
         messages: List[Dict[str, Any]] = [{"role": "user", "content": bundle_json}]
         agg = {"input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0}
         served, n_tool_calls, stopped, stop_reason = tier["model_id"], 0, "end_turn", None
-        hop = 0
+        hop, capped_hops = 0, 0
+
+        def fail(message: str) -> PMCallError:
+            return PMCallError(message, usage=agg, n_tool_calls=n_tool_calls,
+                               n_hops=hop, model_id_served=served)
+
+        def send(body: Dict[str, Any]):
+            for wait in (*RETRY_WAITS, None):
+                try:
+                    resp = post(url, headers=headers, json=body, timeout=timeout)
+                except requests.exceptions.ConnectionError as e:
+                    if wait is None:
+                        raise fail(f"anthropic connection failed: {type(e).__name__}") from e
+                except requests.exceptions.RequestException as e:   # read timeout: no retry
+                    raise fail(f"anthropic request failed: {type(e).__name__}") from e
+                else:
+                    if resp.status_code == 200:
+                        return resp
+                    if resp.status_code not in RETRY_STATUS or wait is None:
+                        raise fail(f"anthropic {resp.status_code}: {resp.text[:200]}")
+                (sleep or time.sleep)(wait)
+
         for hop in range(1, int(max_calls) + EXTRA_HOPS + 2):
             body: Dict[str, Any] = {
                 "model": tier["model_id"],
@@ -80,10 +130,10 @@ def make_pm_call(tier_name: str = "pm", *, settings: Dict[str, Any] | None = Non
                 body["tools"] = tools
             if tier.get("effort"):
                 body["output_config"] = {"effort": tier["effort"]}
-            resp = post(url, headers=headers, json=body, timeout=timeout)
-            if resp.status_code != 200:
-                raise RuntimeError(f"anthropic {resp.status_code}: {resp.text[:200]}")
-            data = resp.json()
+            try:
+                data = send(body).json()
+            except ValueError as e:                # a 200 whose body is not JSON
+                raise fail("anthropic 200 with an unreadable body") from e
             u = data.get("usage", {}) or {}
             # input_tokens is the uncached remainder; report everything the model read
             agg["input_tokens"] += (int(u.get("input_tokens", 0) or 0)
@@ -98,7 +148,8 @@ def make_pm_call(tier_name: str = "pm", *, settings: Dict[str, Any] | None = Non
                 stopped = "refusal"
                 break
             if stop_reason == "pause_turn":        # resume: send the turn back as it is
-                messages.append({"role": "assistant", "content": content})
+                if content:                        # an empty assistant turn is a 400
+                    messages.append({"role": "assistant", "content": content})
                 continue
             tool_uses = [b for b in content if b.get("type") == "tool_use"]
             if stop_reason != "tool_use" or not tool_uses:
@@ -108,10 +159,12 @@ def make_pm_call(tier_name: str = "pm", *, settings: Dict[str, Any] | None = Non
                         "stop_reason": stop_reason, "n_hops": hop}
             # the assistant turn goes back UNCHANGED (thinking blocks included)
             messages.append({"role": "assistant", "content": content})
-            results = []
+            over_cost = max_cost_usd is not None and agg["cost_usd"] >= float(max_cost_usd)
+            results, capped = [], False
             for tu in tool_uses:
-                if n_tool_calls >= max_calls:
-                    stopped = "max_calls"
+                if over_cost or n_tool_calls >= max_calls:
+                    stopped = "cost_cap" if over_cost else "max_calls"
+                    capped = True
                     results.append({"type": "tool_result", "tool_use_id": tu.get("id"),
                                     "content": CAP_MESSAGE, "is_error": True})
                     continue
@@ -120,6 +173,10 @@ def make_pm_call(tier_name: str = "pm", *, settings: Dict[str, Any] | None = Non
                 results.append({"type": "tool_result", "tool_use_id": tu.get("id"),
                                 "content": out, "is_error": is_err})
             messages.append({"role": "user", "content": results})
+            capped_hops += capped
+            if capped_hops > EXTRA_HOPS:           # told to answer, and still asking
+                stopped = "loop_exhausted"
+                break
         else:
             stopped = "loop_exhausted"
         # refusal or an exhausted loop: no answer text; the service files nothing
