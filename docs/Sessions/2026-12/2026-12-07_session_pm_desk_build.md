@@ -98,6 +98,11 @@ start?", accepted the recommendation (a real AI trader on paper), and said "yes,
 - The same zero-equity arithmetic is in the LIVE analyst constructor
   (`paper_trader/llm_analyst_constructor.py`), and the daily job reads the account value with a
   default of 0.0. Not changed (account 3's paper path); logged in `health_check.md`.
+- **The rule book's own three-month rehearsal found a second-order effect of fix 2.** A fully
+  invested book bought at a close slightly above the price it was sized at leaves the account a
+  fraction of a percent overdrawn; the new "stay funded" rule then re-traded all fifteen names
+  the next day. The rule now acts only when a PURCHASE would be unfunded; a book a hair over
+  100 % with nothing to buy is left alone. Locked in both suites.
 - This container lacks `pyarrow` and `scipy` by default; with them installed the AI-track suites
   run clean. The 24–25 "failures" seen without them are environmental.
 
@@ -126,7 +131,14 @@ start?", accepted the recommendation (a real AI trader on paper), and said "yes,
    analyst constructor was stopped by the permission layer, and no live-path file was changed.
 5. A held name whose prices stop arriving halts the desk until a person resolves it (scorecard,
    known limit 6). Fine for a first year; a delisting rule is the eventual fix.
-6. Still open from the audit: the "bet track" rule change (a referee change, the owner's), the
+6. **Wiring the rule book** (after the desk, same propose-first path): an idle paper account;
+   each morning `run_rule_book.run(file=True)` then
+   `PMConstructor(calls_dir="data/intel/rule_book/calls", max_call_age_days=45, band=1.0,
+   edge="rule_book")`; its calls directory in that account's durable state. At a $10k cap
+   fifteen equal weights are $666 each and several S&P names round to zero shares — it wants a
+   larger notional than account 3's.
+7. **The owner's ruling on the bet track** (`docs/Audit/bet_track_proposal_2026-12-07.md`).
+8. Still open from the audit: the "bet track" rule change (a referee change, the owner's), the
    honest rule-based stock book for the idle account, the per-event shortlist.
 
 ## Files touched
@@ -162,6 +174,8 @@ docs/Core/execution_manual.md                  (PM desk section)
 
 ## Verification
 
+- `tests/test_rule_book.py`: 11 pass, offline, including a three-month end-to-end rehearsal
+  (runner → ledger → order builder → toy account, against the replay).
 - `tests/test_pm_desk.py`: 87 pass, offline (fake model session, synthetic prices, SEC as a
   dict). Each lock added for a review finding was run against the old version of the file it
   guards and failed there.

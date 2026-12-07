@@ -153,6 +153,29 @@ def test_runner_dry_runs_by_default_files_once_a_month_and_reports(root, closes,
     assert len(p.orders) == 15 and all(o.side == "buy" for o in p.orders)
 
 
+def test_compare_puts_the_desk_the_rule_and_spy_on_the_same_window(root, closes):
+    """The desk started two weeks before the rule book; both are measured from the later
+    start, so neither is credited with days the other did not trade."""
+    shutil.copy(REPO / "config/pm_desk.json", root / "config/pm_desk.json")
+    lines = []
+    assert runner.compare(root, closes=closes, out=lines.append) == {
+        "desk_calls": 0, "rule_calls": 0}
+    desk_call = rb.build_rule_call("2026-10-30", closes, NAMES[:20], min_eligible=15)
+    rule_call = rb.build_rule_call("2026-11-13", closes, NAMES, min_eligible=30)
+    pm_service.persist_call(desk_call, str(root / "data/intel/pm_desk/calls"))
+    pm_service.persist_call(rule_call, str(root / "data/intel/rule_book/calls"))
+    res = runner.compare(root, closes=closes, out=lines.append)
+    assert res["since"] == "2026-11-13" and res["through"] == str(DAYS[-1].date())
+    since, end = pd.Timestamp("2026-11-13"), DAYS[-1]
+    assert res["spy"] == pytest.approx(closes["SPY"][end] / closes["SPY"][since] - 1, abs=1e-4)
+    desk_nav = pm_book.replay([desk_call], closes, upto=end).nav
+    assert res["desk"] == pytest.approx(desk_nav[end] / desk_nav[since] - 1, abs=1e-4)
+    # the rule book holds the faster names, so it leads the desk's slower fifteen here
+    assert res["rule_book"] > res["desk"] and res["desk_minus_rule_book"] < 0
+    assert res["sessions"] == len([d for d in DAYS if d > since])
+    assert any("PM desk" in ln and "rule book" in ln and "SPY" in ln for ln in lines)
+
+
 def test_runner_files_nothing_on_a_thin_panel_and_the_shipped_config_is_off(root, closes):
     now = dt.datetime(2026, 11, 30, 14, 0, tzinfo=dt.timezone.utc)
     panel = {k: v[v.index < pd.Timestamp(now.date())] for k, v in closes.items()}
@@ -160,3 +183,53 @@ def test_runner_files_nothing_on_a_thin_panel_and_the_shipped_config_is_off(root
                     out=lambda *_: None)
     assert st["status"] == "error:no_call" and not (root / "data").exists()
     assert runner.load_config(REPO)["enabled"] is False
+
+
+def test_rehearsal_three_months_the_account_matches_the_replayed_record(root, closes,
+                                                                         monkeypatch):
+    """Runner -> ledger -> order builder -> a toy account, every session for three months,
+    against the replay. Five names overtake the bottom five part-way, so one monthly call
+    rotates the book. The account built by the order builder must hold what the record
+    says — the two are computed by different code from the same calls."""
+    monkeypatch.setattr(rb, "MIN_ELIGIBLE", 30)
+    for s in NAMES[:5]:                                   # enters the ranking for November
+        closes[s] = closes[s] * np.where(closes[s].index >= pd.Timestamp("2026-09-15"), 20.0, 1.0)
+    sessions = [d for d in DAYS if pd.Timestamp("2026-09-01") <= d <= pd.Timestamp("2026-11-27")]
+    kw = dict(max_call_age_days=rb.MAX_CALL_AGE_DAYS, band=rb.BAND, edge=runner.EDGE)
+    cash, qty, filed, trade_days = 1_000_000.0, {}, [], []
+    for day in sessions:
+        now = dt.datetime(day.year, day.month, day.day, 14, 0, tzinfo=dt.timezone.utc)
+        panel = {k: v[v.index < day] for k, v in closes.items()}
+        st = runner.run(root, file=True, closes=panel, universe=NAMES + ["SPY"], now=now,
+                        out=lambda *_: None)
+        if st["status"] == "ok":
+            filed.append(st["as_of"])
+        equity = cash + sum(q * float(panel[s].iloc[-1]) for s, q in qty.items())
+        plan = PMConstructor(trade_date=str(day.date()), root=str(root),
+                             calls_dir="data/intel/rule_book/calls", **kw).construct(
+            equity, qty, panel)
+        assert not plan.degraded and plan.reject_reason is None, plan.reject_reason
+        if plan.orders:
+            trade_days.append(str(day.date()))
+        for o in plan.orders:                             # fill at today's close
+            sign = 1 if o.side == "buy" else -1
+            qty[o.ticker] = qty.get(o.ticker, 0) + sign * o.qty
+            cash -= sign * o.qty * float(closes[o.ticker][day])
+        qty = {s: q for s, q in qty.items() if q}
+        assert len(qty) <= 15 and all(q > 0 for q in qty.values())
+
+    # one call per calendar month of its date, and the account traded only on rebalances
+    assert [d[:7] for d in filed] == ["2026-08", "2026-09", "2026-10", "2026-11"]
+    assert trade_days == ["2026-09-01", "2026-11-03"]
+    assert set(NAMES[:5]) <= set(qty)                     # November's rotation happened
+    calls, bad = pm_service.load_calls(str(root / "data/intel/rule_book/calls"))
+    last = sessions[-1]
+    book = pm_book.replay(calls, closes, upto=last, band=rb.BAND,
+                          max_age_days=rb.MAX_CALL_AGE_DAYS)
+    equity = cash + sum(q * float(closes[s][last]) for s, q in qty.items())
+    acct_w = {s: q * float(closes[s][last]) / equity for s, q in qty.items()}
+    book_w = {p["symbol"]: p["weight"] for p in book.positions}
+    assert not bad and set(acct_w) == set(book_w)
+    for s in acct_w:
+        assert acct_w[s] == pytest.approx(book_w[s], abs=0.01), s
+    assert equity / 1_000_000.0 == pytest.approx(float(book.nav.iloc[-1]), abs=0.005)

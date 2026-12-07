@@ -11,7 +11,7 @@ The PM desk (`docs/Sources/prereg_pm_desk_scorecard_2026-12-07.md`) asks whether
 - Universe: the S&P 500 members on the call date (the same point-in-time file the desk uses). Stocks only.
 - Score: the close 21 sessions ago divided by the close 252 sessions ago, minus 1 (12-month return, skipping the last month). A name without the full window, or whose last bar is more than 5 sessions old, is not ranked.
 - Book: the 15 highest scores, equal weight (6.66 % each, 99.9 % invested), ties broken by symbol.
-- Rebalance: one call a calendar month, filed on the first run of the month for the last completed session. Between calls nothing is re-sized.
+- Rebalance: one call a calendar month, filed by the first run whose last completed session falls in that month (in practice the call is dated the month's first session and traded on its second). Between calls nothing is re-sized.
 - Exit: a name leaves when it drops out of the top 15 at the next ranking. The call format requires a stop; it is set at the widest the format allows (50 % below the entry close).
 - Fail-closed: fewer than 200 rankable names files nothing.
 

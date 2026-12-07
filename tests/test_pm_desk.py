@@ -130,6 +130,11 @@ def test_banded_weights_never_ask_for_more_than_the_book_holds():
     roomy = pm_book.banded_weights({s: 0.15 for s in "ABCDE"},
                                    {**{s: 0.16 for s in "ABCD"}, "E": 0.10}, band=0.02)
     assert roomy["A"] == 0.16 and roomy["E"] == 0.15
+    # a full book filled a hair above the price it was sized at, with nothing to buy, is
+    # left alone — not re-traded in every name the next day
+    full = {s: 0.2 for s in "ABCDE"}
+    over = {s: 0.201 for s in "ABCDE"}
+    assert pm_book.banded_weights(full, over, band=0.02) == over
 
 
 def test_replay_cash_never_goes_negative_when_a_holding_falls(closes):

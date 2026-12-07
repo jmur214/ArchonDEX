@@ -134,11 +134,15 @@ def banded_weights(targets: Dict[str, float], current: Dict[str, float],
             new = cur
         if new > 0.0:
             out[sym] = new
-    if sum(out.values()) > 1.0 + 1e-9:
+    buying = any(w > float(current.get(s, 0.0)) + 1e-12 for s, w in out.items())
+    if buying and sum(out.values()) > 1.0 + 1e-9:
         # Winners left alone inside the band plus a loser topped up to its full target can
         # ask for more than the book holds (five names at 20%, one falls 30%: 105%). The
-        # targets themselves always fit (the schema caps their sum at 1), so when the banded
-        # book does not, trade to the targets — the top-up is funded by trimming the rest.
+        # targets themselves always fit (the schema caps their sum at 1), so when a PURCHASE
+        # would not be funded, trade to the targets — the top-up is paid for by trimming the
+        # rest. A book that is a hair over 100% with nothing to buy (a full book filled a
+        # little above the price it was sized at) is left alone: re-trading every name the
+        # next day to recover a fraction of a percent is churn, not a repair.
         return {s: float(w) for s, w in targets.items() if float(w) > 0.0}
     return out
 

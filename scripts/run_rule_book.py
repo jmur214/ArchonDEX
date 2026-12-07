@@ -6,6 +6,7 @@ stocks, equal weight, re-ranked once a calendar month).
     python -m scripts.run_rule_book --file       # file the call if none is filed this month
     python -m scripts.run_rule_book --report     # the record so far, against SPY
     python -m scripts.run_rule_book --plan --equity 100000   # the orders it implies, NOT sent
+    python -m scripts.run_rule_book --compare    # PM desk vs rule book vs SPY, same window
 
 Nothing here places an order or calls a model. A filed call lives under
 ``data/intel/rule_book/calls`` in the PM desk's own format, so the desk's record
@@ -119,6 +120,49 @@ def report(root: Path = ROOT, *, client: Any = None, closes: Optional[Dict] = No
     return {**s, "bad_call_files": bad}
 
 
+def compare(root: Path = ROOT, *, client: Any = None, closes: Optional[Dict] = None,
+            out=print) -> Dict[str, Any]:
+    """The three records side by side — the PM desk, the rule book and SPY — over the SAME
+    window: from the later of the two books' first calls to the last completed session.
+    Plain returns; the pre-registrations say when anything more may be quoted."""
+    root = Path(root)
+    cfg, desk_cfg = load_config(root), desk.load_config(root)
+    rule_calls, _ = pm_service.load_calls(str(root / cfg["paths"]["calls_dir"]))
+    desk_calls, _ = pm_service.load_calls(str(root / desk_cfg["paths"]["calls_dir"]))
+    if not rule_calls or not desk_calls:
+        out(f"COMPARE  nothing to compare yet — PM desk calls: {len(desk_calls)}, "
+            f"rule book calls: {len(rule_calls)}")
+        return {"desk_calls": len(desk_calls), "rule_calls": len(rule_calls)}
+    today = str(dt.datetime.now(dt.timezone.utc).date())
+    if closes is None:
+        closes = _panel(cfg, root, rule_calls + desk_calls, [], today, client)
+    bench = cfg["benchmark"]
+    upto = str(closes[bench].dropna().index[-1].date())
+    books = {
+        "desk": pm_book.replay(desk_calls, closes, upto=upto, benchmark=bench),
+        "rule_book": pm_book.replay(rule_calls, closes, upto=upto, benchmark=bench,
+                                    band=rb.BAND, max_age_days=rb.MAX_CALL_AGE_DAYS)}
+    since = max(b.nav.index[0] for b in books.values())
+
+    def ret(series: pd.Series) -> float:
+        s = series[series.index >= since]
+        return round(float(s.iloc[-1] / s.iloc[0] - 1.0), 4)
+
+    res: Dict[str, Any] = {"since": str(since.date()), "through": upto,
+                           "sessions": int((books["desk"].nav.index > since).sum()),
+                           "desk": ret(books["desk"].nav),
+                           "rule_book": ret(books["rule_book"].nav),
+                           "spy": ret(books["desk"].bench)}
+    res["desk_minus_rule_book"] = round(res["desk"] - res["rule_book"], 4)
+    res["desk_minus_spy"] = round(res["desk"] - res["spy"], 4)
+    out(f"COMPARE  {res['since']} → {upto} ({res['sessions']} sessions): "
+        f"PM desk {res['desk']:+.2%} | rule book {res['rule_book']:+.2%} | "
+        f"SPY {res['spy']:+.2%}")
+    out("  Plain returns from the replayed calls, 5 bps turnover cost. One path each: "
+        "see the pre-registrations for how little a short window says.")
+    return res
+
+
 def plan(root: Path = ROOT, *, equity: float, client: Any = None,
          closes: Optional[Dict] = None, positions: Optional[Dict[str, int]] = None,
          trade_date: Optional[str] = None, out=print):
@@ -149,12 +193,16 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--report", action="store_true", help="print the record against SPY")
     ap.add_argument("--plan", action="store_true",
                     help="print the orders the call in force implies (sends nothing)")
+    ap.add_argument("--compare", action="store_true",
+                    help="print the PM desk, the rule book and SPY over the same window")
     ap.add_argument("--equity", type=float, default=100_000.0, help="for --plan")
     ap.add_argument("--root", default=str(ROOT))
     a = ap.parse_args(argv)
     root = Path(a.root)
     if a.report:
         report(root)
+    elif a.compare:
+        compare(root)
     elif a.plan:
         plan(root, equity=a.equity)
     else:

@@ -2330,6 +2330,7 @@ python -m scripts.run_rule_book                        # DRY RUN (default): prin
 python -m scripts.run_rule_book --file                 # file the call if none is filed this calendar month
 python -m scripts.run_rule_book --report               # the record so far, against SPY
 python -m scripts.run_rule_book --plan --equity 100000 # the orders the call in force implies — printed, NOT sent
+python -m scripts.run_rule_book --compare              # PM desk vs rule book vs SPY over the same window
 python -m pytest tests/test_rule_book.py -q            # its tests (offline, synthetic prices)
 ```
 
