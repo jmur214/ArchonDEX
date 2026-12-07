@@ -1,0 +1,30 @@
+{
+ "_doc": "The PM desk (intelligence/pm_desk) — a frontier model running a concentrated long-only stock book on PAPER. Built 2026-12-07 on the owner's word after the 2026-12-03 audit (F3). `[NN-AI-GATE]` exploration: forward-only, paper-only, no engine or real-money wiring. Scorecard, written before the first call: docs/Sources/prereg_pm_desk_scorecard_2026-12-07.md. NOT DEPLOYED: nothing in the daily paper job reads this file until the owner says so.",
+ "enabled": false,
+ "tier": "pm",
+ "prompt_path": "config/prompts/pm/pm_v1.md",
+ "prompt_version": "pm/v1",
+ "benchmark": "SPY",
+ "universe": {
+  "_doc": "The S&P 500 members on the call date (point in time, data/universe/sp500_membership_pit.parquet — the file the paper image already carries) plus these liquid ETFs, so the model can hold bonds, gold, a sector or the index itself instead of a stock.",
+  "source": "sp500_pit",
+  "extra": ["SPY", "QQQ", "IWM", "EFA", "EEM", "AGG", "TLT", "IEF", "SHY", "GLD", "XLK", "XLF", "XLE", "XLV", "XLI", "XLY", "XLP", "XLU", "XLB", "XLRE", "XLC"]
+ },
+ "budget": {
+  "_doc": "The desk's OWN monthly budget and spend ledger, separate from the $30 the analyst, watchdog and event desk share (config/llm_settings.json `llm.monthly_budget_usd`), so this desk cannot starve them and they cannot starve it. The shared `llm.kill_switch` stops this desk too. Fail-closed: a call whose projected cost would breach the budget is refused. Projected costs are deliberately high; the real cost of each call is what gets recorded.",
+  "monthly_budget_usd": 30.0,
+  "ledger_rel": "data/intel/pm_desk/spend.jsonl",
+  "projected_cost_usd": {"weekly_review": 2.5, "daily_check": 0.75}
+ },
+ "limits": {
+  "max_tool_calls": {"weekly_review": 36, "daily_check": 10},
+  "daily_max_turnover": 0.3,
+  "_doc": "weekly_review_weekday is the weekday of the call's as_of (0 = Monday): 4 means the review reads Friday's close and its orders go in on Monday. Any other session gets the daily check, unless the last review is older than weekly_review_max_gap_days.",
+  "weekly_review_weekday": 4,
+  "weekly_review_max_gap_days": 6
+ },
+ "paths": {
+  "calls_dir": "data/intel/pm_desk/calls",
+  "raw_dir": "data/intel/pm_desk/raw"
+ }
+}

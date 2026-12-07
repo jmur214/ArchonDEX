@@ -1,0 +1,321 @@
+#!/usr/bin/env python
+"""Run the PM desk — the model that manages a concentrated long-only stock book on paper.
+
+    python -m scripts.run_pm_desk                 # DRY RUN: no model call, no spend
+    python -m scripts.run_pm_desk --call          # make today's call (spends money)
+    python -m scripts.run_pm_desk --report        # the record so far, against SPY
+    python -m scripts.run_pm_desk --plan --equity 100000   # the orders the latest call implies
+
+Nothing here places an order. ``--call`` asks the model for a portfolio and files it under
+``data/intel/pm_desk/calls``; turning a filed call into paper orders is
+``paper_trader/pm_constructor.PMConstructor``, which no scheduled job builds yet.
+
+The default is a dry run on purpose: it fetches prices, builds the exact bundle the model
+would get, lists the tools that are wired, and prints the projected cost — everything but
+the paid call. Every external input is injectable (``run(...)``), so the whole path is
+tested offline.
+
+Config: config/pm_desk.json (universe, budget, limits) and the ``pm`` tier in
+config/llm_settings.json. Scorecard: docs/Sources/prereg_pm_desk_scorecard_2026-12-07.md.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import sys
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional
+
+import pandas as pd
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from intelligence.analyst.cost_governor import CostGovernor, GovernorConfig  # noqa: E402
+from intelligence.pm_desk import pm_book, pm_service  # noqa: E402
+from intelligence.pm_desk.pm_tools import (  # noqa: E402
+    PMData, build_pm_tools, make_cik_of, make_news_fn, unavailable_tools)
+
+CONFIG_REL = "config/pm_desk.json"
+LLM_SETTINGS_REL = "config/llm_settings.json"
+TICKER_MAP_REL = "data/macro_data/alt/edgar_company_tickers.json"
+NEWS_PANEL_REL = "data/intel/news_panel"
+PRICE_CHUNK = 120
+
+
+def load_config(root: Path) -> Dict[str, Any]:
+    return json.loads((root / CONFIG_REL).read_text())
+
+
+def resolve_universe(cfg: Dict[str, Any], root: Path, as_of: str) -> List[str]:
+    """S&P 500 members on ``as_of`` plus the configured ETFs. RAISES when the membership
+    file gives nothing — a universe of twenty ETFs is not the desk that was specified, and
+    it must not run looking like it ([NN-FAIL-CLOSED])."""
+    from paper_trader.altdata_archive import tracked_universe
+    members = tracked_universe(str(root), as_of)
+    if not members:
+        raise RuntimeError("the S&P 500 membership file is missing or empty — refusing to "
+                           "run the PM desk on the ETF list alone")
+    extra = [str(s).upper() for s in cfg["universe"].get("extra", [])]
+    # Spelled as the BROKER spells it (BRK-B → BRK.B). The call's symbols become order
+    # tickers, and one name the data API does not recognise fails the whole price batch.
+    from paper_trader.report_prices import broker_symbol
+    return sorted({b for b in map(broker_symbol, set(members) | set(extra)) if b})
+
+
+def fetch_panel(client: Any, symbols: List[str], *, before: str) -> Dict[str, pd.Series]:
+    """Completed daily closes (strictly before ``before``) for the universe, in chunks, via
+    the fetch that isolates a bad symbol instead of losing the batch."""
+    from paper_trader.report_prices import fetch_closes
+    closes: Dict[str, pd.Series] = {}
+    for i in range(0, len(symbols), PRICE_CHUNK):
+        got = fetch_closes(client, symbols[i:i + PRICE_CHUNK], lookback_days=400, before=before)
+        closes.update({k.upper(): v for k, v in got.closes.items()})
+    return closes
+
+
+def pick_mode(cfg: Dict[str, Any], calls: List[dict], as_of: str) -> str:
+    """Weekly review on the first call, on the configured weekday, or when the last review
+    is older than the configured gap; otherwise the daily check."""
+    lim = cfg["limits"]
+    day = dt.date.fromisoformat(as_of)
+    reviews = [c["as_of"] for c in calls if c.get("mode") == "weekly_review"]
+    if not reviews:
+        return "weekly_review"
+    gap = (day - dt.date.fromisoformat(max(reviews))).days
+    if gap > int(lim["weekly_review_max_gap_days"]):
+        return "weekly_review"
+    return "weekly_review" if day.weekday() == int(lim["weekly_review_weekday"]) and gap > 0 \
+        else "daily_check"
+
+
+def _news_fn(root: Path, cutoff: Any) -> Optional[Callable]:
+    frames = []
+    for p in sorted((root / NEWS_PANEL_REL).glob("news_*.parquet")):
+        try:
+            frames.append(pd.read_parquet(p))
+        except Exception:   # noqa: BLE001 — one unreadable month does not hide the rest
+            continue
+    if not frames:
+        return None
+    panel = pd.concat(frames, ignore_index=True)
+    if not {"created_at", "symbols"}.issubset(panel.columns):
+        return None
+    return make_news_fn(panel, cutoff)
+
+
+def _sec_readers(root: Path, sec_get_json: Optional[Callable]):
+    """(sec_get_json, cik_of) or (None, None). The network reader is the event desk's own
+    SEC helper — it stays on sec.gov and carries the project's existing request identity."""
+    try:
+        cik_of = make_cik_of(json.loads((root / TICKER_MAP_REL).read_text()))
+    except Exception:   # noqa: BLE001 — no map, no SEC tools; the bundle says so
+        return None, None
+    if sec_get_json is None:
+        from intelligence.event_call.eightk_body import _get
+
+        def sec_get_json(url: str) -> Dict[str, Any]:
+            return _get(url, json_=True)
+    return sec_get_json, cik_of
+
+
+def build_governor(cfg: Dict[str, Any], root: Path, tier: Dict[str, Any]) -> CostGovernor:
+    try:
+        kill = bool(json.loads((root / LLM_SETTINGS_REL).read_text())
+                    .get("llm", {}).get("kill_switch", False))
+    except Exception:   # noqa: BLE001 — an unreadable switch reads as tripped
+        kill = True
+    b = cfg["budget"]
+    return CostGovernor(
+        GovernorConfig(monthly_budget_usd=float(b["monthly_budget_usd"]),
+                       max_output_tokens=int(tier["max_output_tokens"]), kill_switch=kill),
+        str(root / b["ledger_rel"]))
+
+
+def run(root: Path = ROOT, *, as_of: Optional[str] = None, mode: str = "auto",
+        make_call: bool = False, client: Any = None, closes: Optional[Dict] = None,
+        session: Any = None, sec_get_json: Optional[Callable] = None,
+        universe: Optional[List[str]] = None, now: Optional[dt.datetime] = None,
+        out=print) -> Dict[str, Any]:
+    """One desk run. Returns a small status dict; never places an order."""
+    root = Path(root)
+    cfg = load_config(root)
+    settings = json.loads((root / LLM_SETTINGS_REL).read_text())
+    tier = settings["tiers"][cfg["tier"]]
+    now = now or dt.datetime.now(dt.timezone.utc)
+    today = str(now.date())
+
+    # prices first: the call's date is the last COMPLETED session in the panel
+    if universe is None:
+        universe = resolve_universe(cfg, root, as_of or today)
+    if closes is None:
+        if client is None:
+            from paper_trader.paper_client import AlpacaPaperClient
+            client = AlpacaPaperClient()
+        closes = fetch_panel(client, sorted(set(universe) | {cfg["benchmark"]}), before=today)
+    bench = closes.get(cfg["benchmark"])
+    if bench is None or len(bench) == 0:
+        raise RuntimeError(f"no {cfg['benchmark']} prices — the PM desk cannot run")
+    last_session = str(bench.index[-1].date())
+    as_of = str(as_of or last_session)[:10]
+    closes = pm_service.closes_upto(closes, as_of)
+    stale_days = (dt.date.fromisoformat(today) - dt.date.fromisoformat(as_of)).days
+
+    calls_dir = str(root / cfg["paths"]["calls_dir"])
+    calls, bad = pm_service.load_calls(calls_dir)
+    prior = [c for c in calls if c["as_of"] < as_of]
+    prev_call = prior[-1] if prior else None
+    book = pm_book.replay(prior, closes, upto=as_of, benchmark=cfg["benchmark"])
+    if mode == "auto":
+        mode = pick_mode(cfg, prior, as_of)
+
+    sec_fn, cik_of = _sec_readers(root, sec_get_json)
+    try:
+        from intelligence.analyst.agentic_readers import build_readers
+        shared = build_readers(root, as_of)
+    except Exception:   # noqa: BLE001
+        shared = {}
+    data = PMData(as_of=as_of, closes=closes, universe=universe, benchmark=cfg["benchmark"],
+                  book=book, news_fn=_news_fn(root, now), sec_get_json=sec_fn, cik_of=cik_of,
+                  rates_reader=shared.get("query_rate_path"),
+                  events_reader=shared.get("query_events"))
+    tools = build_pm_tools(data)
+    projected = float(cfg["budget"]["projected_cost_usd"][mode])
+    governor = build_governor(cfg, root, tier)
+    status: Dict[str, Any] = {
+        "as_of": as_of, "mode": mode, "universe": len(universe),
+        "priced": len([s for s in universe if s in closes and len(closes[s])]),
+        "tools": [t["name"] for t in tools.specs()],
+        "tools_unavailable": unavailable_tools(tools),
+        "prior_calls": len(prior), "bad_call_files": bad,
+        "book": book.summary(), "projected_cost_usd": projected,
+        "month_to_date_usd": round(governor.month_to_date_usd(today[:7]), 4),
+    }
+    out(f"PM-DESK  as_of={as_of} mode={mode} universe={status['universe']} "
+        f"priced={status['priced']} prior_calls={len(prior)}")
+    out(f"PM-DESK  tools={status['tools']} unavailable={status['tools_unavailable']}")
+    out(f"PM-DESK  book={status['book']}")
+    if stale_days > 5:
+        status["status"] = f"skipped:stale_prices({stale_days}d)"
+        out(f"PM-DESK  {status['status']} — the newest close is {as_of}; no call")
+        return status
+    if pm_service.call_path(calls_dir, as_of).exists():
+        status["status"] = "skipped:already_filed"
+        out(f"PM-DESK  a call for {as_of} is already filed; nothing to do")
+        return status
+    if not make_call:
+        bundle = pm_service.build_pm_bundle(as_of=as_of, mode=mode, data=data, tools=tools,
+                                            prev_call=prev_call)
+        status["status"] = "dry_run"
+        status["bundle_chars"] = len(pm_service.canonical_json(bundle))
+        out(f"PM-DESK  DRY RUN — no model call. bundle={status['bundle_chars']} chars, "
+            f"projected ${projected:.2f}, month to date ${status['month_to_date_usd']:.2f} "
+            f"of ${cfg['budget']['monthly_budget_usd']:.2f}. Pass --call to spend.")
+        return status
+
+    from intelligence.pm_desk.pm_adapter import make_pm_call
+    res = pm_service.run_portfolio_call(
+        as_of, mode=mode, data=data, tools=tools, prev_call=prev_call,
+        prompt_path=str(root / cfg["prompt_path"]),
+        pm_call=make_pm_call(cfg["tier"], settings=settings, session=session),
+        governor=governor, model_id_requested=tier["model_id"],
+        prompt_version=cfg["prompt_version"], projected_cost_usd=projected,
+        raw_dir=str(root / cfg["paths"]["raw_dir"]),
+        max_tool_calls=int(cfg["limits"]["max_tool_calls"][mode]),
+        max_output_tokens=int(tier["max_output_tokens"]),
+        daily_max_turnover=float(cfg["limits"]["daily_max_turnover"]),
+        now_iso=now.isoformat())
+    status.update(status=res.status, cost_usd=res.cost_usd, n_tool_calls=res.n_tool_calls,
+                  rejections=res.rejections, raw_path=res.raw_path)
+    if res.call is not None:
+        status["call_path"] = pm_service.persist_call(res.call, calls_dir)
+        w = {p["symbol"]: p["target_weight"] for p in res.call["positions"]}
+        out(f"PM-DESK  FILED {status['call_path']} — {len(w)} positions, "
+            f"cash {1 - sum(w.values()):.0%}: {w}")
+    out(f"PM-DESK  status={res.status} tool_calls={res.n_tool_calls} "
+        f"cost=${res.cost_usd:.2f} rejections={res.rejections or 'none'}")
+    return status
+
+
+def report(root: Path = ROOT, *, client: Any = None, closes: Optional[Dict] = None,
+           out=print) -> Dict[str, Any]:
+    """The record so far: the replayed book against SPY, and what is held."""
+    root = Path(root)
+    cfg = load_config(root)
+    calls, bad = pm_service.load_calls(str(root / cfg["paths"]["calls_dir"]))
+    if not calls:
+        out("PM-DESK  no calls filed yet — there is no record")
+        return {"n_calls": 0, "bad_call_files": bad}
+    today = str(dt.datetime.now(dt.timezone.utc).date())
+    if closes is None:
+        if client is None:
+            from paper_trader.paper_client import AlpacaPaperClient
+            client = AlpacaPaperClient()
+        syms = {p["symbol"] for c in calls for p in c["positions"]} | {cfg["benchmark"]}
+        closes = fetch_panel(client, sorted(syms), before=today)
+    upto = str(closes[cfg["benchmark"]].index[-1].date())
+    book = pm_book.replay(calls, closes, upto=upto, benchmark=cfg["benchmark"])
+    s = book.summary()
+    out(f"PM-DESK RECORD through {upto}: {s}")
+    out("  Plain returns, replayed from the filed calls with 5 bps turnover cost. Too short "
+        "for any risk-adjusted figure until the scorecard's first read.")
+    for p in book.positions:
+        out(f"  {p['symbol']:<6} w={p['weight']:.3f} since {p['entry_date']} "
+            f"ret={p['return_since_entry']} spy={p['spy_return_since_entry']} "
+            f"stop={p['stop_level']} [{p['status']}]")
+    for c in book.closed[-15:]:
+        out(f"  closed {c['symbol']:<6} {c['entry_date']}→{c['exit_date']} ret={c['return']} "
+            f"spy={c['spy_return']} ({c['reason']})")
+    return {**s, "bad_call_files": bad}
+
+
+def plan(root: Path = ROOT, *, equity: float, client: Any = None,
+         closes: Optional[Dict] = None, positions: Optional[Dict[str, int]] = None,
+         trade_date: Optional[str] = None, out=print):
+    """The orders the latest call implies for an account of ``equity`` holding
+    ``positions`` — printed, never sent."""
+    from paper_trader.pm_constructor import PMConstructor
+    root = Path(root)
+    trade_date = trade_date or str(dt.datetime.now(dt.timezone.utc).date())
+    con = PMConstructor(trade_date=trade_date, root=str(root),
+                        calls_dir=load_config(root)["paths"]["calls_dir"])
+    if closes is None:
+        if client is None:
+            from paper_trader.paper_client import AlpacaPaperClient
+            client = AlpacaPaperClient()
+        closes = fetch_panel(client, list(con.fetch_universe(positions)), before=trade_date)
+    p = con.construct(equity, positions or {}, closes)
+    out(f"PM-DESK PLAN for {trade_date} (equity ${equity:,.0f}) call_as_of={p.call_as_of} "
+        f"reason={p.reject_reason or 'none'} stops_only={p.stops_only} stopped={p.stopped}")
+    out(f"  targets={p.targets} unfilled_weight={p.unfilled_weight}")
+    out(f"  {len(p.orders)} order(s), NOT SENT: {[(o.ticker, o.side, o.qty) for o in p.orders]}")
+    return p
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--call", action="store_true",
+                    help="make the paid model call and file the result (default: dry run)")
+    ap.add_argument("--mode", default="auto", choices=["auto", "weekly_review", "daily_check"])
+    ap.add_argument("--as-of", default=None, help="YYYY-MM-DD (default: last completed session)")
+    ap.add_argument("--report", action="store_true", help="print the record against SPY")
+    ap.add_argument("--plan", action="store_true",
+                    help="print the orders the latest call implies (sends nothing)")
+    ap.add_argument("--equity", type=float, default=100_000.0, help="for --plan")
+    ap.add_argument("--root", default=str(ROOT))
+    a = ap.parse_args(argv)
+    root = Path(a.root)
+    if a.report:
+        report(root)
+    elif a.plan:
+        plan(root, equity=a.equity)
+    else:
+        st = run(root, as_of=a.as_of, mode=a.mode, make_call=a.call)
+        return 0 if str(st.get("status", "")).split(":")[0] in ("ok", "dry_run", "skipped") else 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
