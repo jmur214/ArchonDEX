@@ -209,5 +209,10 @@ docs/Core/execution_manual.md                  (PM desk section)
   fail on a clean export of the commit before this session's work (`81328c3`) in this
   container. Their cause was not chased; whether they fail on the Mac is for the director to
   check. (This container also lacks `sklearn`, which stops one other test module importing.)
+- The whole suite in this container (no `data/`, no `sklearn`): 278 failing or erroring
+  test lines, all in files this session did not change. Seven of the largest paper and
+  contract files were run on both trees: 47 failed, 139 passed on this branch and the same
+  47 failed, 139 passed on a clean export of `81328c3`. The rest of the 278 were NOT compared
+  one by one; the full suite on the Mac is the director's check before any merge.
 - `scripts/doc_lint.py`: exit 0.
 - NOT verified: anything live. No model call was made and no order placed.
