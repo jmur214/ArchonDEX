@@ -67,6 +67,26 @@ def _portfolio_section(portfolios: Dict[str, Dict[str, float]]) -> Dict[str, Any
     return clean
 
 
+def _newest_per_symbol(items: List[Dict[str, Any]], max_per_symbol: int) -> List[Dict[str, Any]]:
+    """The newest ``max_per_symbol`` items for EACH symbol, returned oldest-first.
+
+    ``items`` must already be sorted ascending by (created_at, headline). An item
+    tagged with several requested symbols is kept if any of them still has room,
+    and counts against all of them. Per-symbol, so one heavily covered ticker
+    cannot crowd the others out of a shared cap."""
+    cap = max(0, int(max_per_symbol))
+    seen: Dict[str, int] = {}
+    kept: List[Dict[str, Any]] = []
+    for it in reversed(items):
+        syms = it.get("symbols") or []
+        if any(seen.get(s, 0) < cap for s in syms):
+            kept.append(it)
+            for s in syms:
+                seen[s] = seen.get(s, 0) + 1
+    kept.reverse()
+    return kept
+
+
 def _news_section(as_of: dt.date, symbols: List[str],
                   load_panel=None, max_per_symbol: int = 8) -> Dict[str, Any]:
     """PIT news for the symbols. created_at < as_of only. Fail-open."""
@@ -92,9 +112,12 @@ def _news_section(as_of: dt.date, symbols: List[str],
                 "headline": str(row.get("headline", ""))[:300],
                 "summary": str(row.get("content", row.get("summary", "")))[:1200],
             })
-        # deterministic order + per-symbol cap via a stable sort
+        # deterministic order, then keep the NEWEST items under the cap.
+        # `load_panel(as_of=…)` returns every month on file, so slicing the HEAD of
+        # the ascending sort kept the OLDEST matches ever collected and the slice
+        # never moved (2026-12-03 audit). The tape section below always used `tail`.
         items.sort(key=lambda x: (x["created_at"], x["headline"]))
-        capped = items[: max_per_symbol * max(1, len(want))]
+        capped = _newest_per_symbol(items, max_per_symbol)
         # T-331b — SEPARATE "the tape is broken" from "your universe isn't covered".
         # The panel can be perfectly healthy while THIS analyst's slice is near-empty:
         # its universe is a 3-ETF sleeve and the news tape is company-tagged (AGG has
