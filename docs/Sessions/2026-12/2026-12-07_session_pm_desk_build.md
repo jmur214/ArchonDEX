@@ -106,6 +106,28 @@ start?", accepted the recommendation (a real AI trader on paper), and said "yes,
 - This container lacks `pyarrow` and `scipy` by default; with them installed the AI-track suites
   run clean. The 24–25 "failures" seen without them are environmental.
 
+## Recommended order from here (this session's view; the owner decides)
+
+Ranked by how much each moves the goal — a book that beats SPY — per hour of work:
+
+1. **Get the two forward books running.** They are the only things on this branch that produce
+   evidence, and every week they are not running is a week of record lost. Director reviews and
+   merges the branch; one dry run and one paid call of the PM desk by hand, first artifacts
+   checked; the owner picks the accounts and a notional of at least $50k each (at $10k, whole
+   shares distort both books); then the wiring in item 3 below, and the rule book's in item 6.
+2. **The owner rules on the bet track** (`docs/Audit/bet_track_proposal_2026-12-07.md`). Five
+   minutes of the owner's time. Until it is ruled on, every further test is run against a gate
+   that a real edge clears a third of the time in 26 years, so most other work is wasted.
+3. **If accepted: up to three paper bets** from ideas the record already holds with a positive
+   point estimate (the 5 % BTC leg, damped offense, modest leverage), each re-run on the current
+   substrate first (`[NN-SUBSTRATE-REVERIFY]`).
+4. **The per-trade tests never run** (audit F4): dip-buying on index ETFs, the post-earnings
+   drift study on the 2,698 cached events, the overnight hold at the fleet's measured cost.
+   Evidence accrues per trade, in months. Needs the price cache (the Mac or the cloud queue).
+5. **Fix what is wrong in the running paper path:** the zero-equity guard, the analyst's
+   tool-limit branch, and the news fix (a cohort boundary — the owner's word).
+6. **Stop adding instrumentation to the three-ETF fleet** (audit F5) and put the hours above.
+
 ## Pick up next time
 
 1. **The owner's decisions:** deploy the news fix (both analyst arms read it, so the first run
