@@ -205,7 +205,9 @@ docs/Core/execution_manual.md                  (PM desk section)
   provider-refusal, news, t412, account-3 integration), `pyarrow` installed: 531 passed.
 - Every test file that names a file this session changed (34 files): 755 passed, 5 skipped,
   4 failed. The 4 are in `tests/test_rule_based_edge_features.py` (Engine A feature
-  enrichment); this session changed nothing under `engines/` or `core/`, and the cause was not
-  chased (this container also lacks `sklearn`, which stops one other test module importing).
+  enrichment); this session changed nothing under `engines/` or `core/`, and the same four
+  fail on a clean export of the commit before this session's work (`81328c3`) in this
+  container. Their cause was not chased; whether they fail on the Mac is for the director to
+  check. (This container also lacks `sklearn`, which stops one other test module importing.)
 - `scripts/doc_lint.py`: exit 0.
 - NOT verified: anything live. No model call was made and no order placed.
