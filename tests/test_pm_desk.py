@@ -882,3 +882,80 @@ def test_runner_reads_the_membership_file_and_the_news_panel_from_its_root(root,
     # the news reader the run built sees up to the run's own clock, newest first
     fn = runner._news_fn(root, NOW)
     assert [r["headline"] for r in fn("AAA", 5)] == ["monday pre-run", "friday"]
+
+
+# ── dress rehearsal: runner → ledger → constructor → account, against the replay ──
+def test_rehearsal_the_account_the_constructor_builds_matches_the_replayed_book(
+        root, closes, monkeypatch):
+    """Three weeks, end to end, offline. Each morning the runner files a call from a
+    scripted model; the constructor turns the call in force into orders; a toy account
+    fills them at that session's close. One name crashes through its stop and the model
+    keeps asking for it. At the end the account must hold what the replayed record says —
+    the two are built by different code from the same calls."""
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    sessions = [d for d in DAYS if pd.Timestamp("2026-11-09") <= d <= pd.Timestamp("2026-11-27")]
+    crash = pd.Timestamp("2026-11-17")
+    ref = float(closes["BBB"][pd.Timestamp("2026-11-06")])
+    closes["BBB"][closes["BBB"].index >= crash] = ref * 0.75
+    book_a = [_pos("AAA", 0.2), _pos("CCC", 0.2), _pos("BBB", 0.1, stop=0.15)]
+    book_b = book_a + [_pos("DDD", 0.15)]
+
+    cash, qty = 1_000_000.0, {}
+    statuses, sold_on_stop = [], None
+    for day in sessions:
+        now = dt.datetime(day.year, day.month, day.day, 14, 0, tzinfo=dt.timezone.utc)
+        panel = {k: v[v.index < day] for k, v in closes.items()}
+        # the model: the same book every day, a bigger one from the second Friday's review
+        want = book_b if day >= pd.Timestamp("2026-11-23") else book_a
+        st = runner.run(root, closes=panel, universe=UNIVERSE, now=now, make_call=True,
+                        session=FakeSession([{**_final(_reply(want)), "usage": {
+                            "input_tokens": 20_000, "output_tokens": 3_000}}]),
+                        out=lambda *_: None)
+        statuses.append((str(day.date()), st["mode"], st["status"],
+                         [r["symbol"] for r in (st.get("rejections") or [])]))
+        equity = cash + sum(q * float(panel[s].iloc[-1]) for s, q in qty.items())
+        plan = PMConstructor(trade_date=str(day.date()), root=str(root)).construct(
+            equity, qty, panel)
+        assert not plan.degraded and plan.reject_reason is None, (plan.reject_reason, statuses[-2:])
+        for o in plan.orders:                                # fill at today's close
+            px = float(closes[o.ticker][day])
+            sign = 1 if o.side == "buy" else -1
+            qty[o.ticker] = qty.get(o.ticker, 0) + sign * o.qty
+            cash -= sign * o.qty * px
+            if o.ticker == "BBB" and o.side == "sell":
+                sold_on_stop = str(day.date())
+        qty = {s: q for s, q in qty.items() if q}
+        assert cash >= 0 and all(q > 0 for q in qty.values())
+
+    # every session filed a call; the first is the review, and so is each Friday's close
+    assert all(s[2] == "ok" for s in statuses)
+    modes = {d: m for d, m, _, _ in statuses}
+    assert statuses[0][1] == "weekly_review"                 # the first call (as_of 11-06)
+    assert modes["2026-11-16"] == modes["2026-11-23"] == "weekly_review"
+    assert modes["2026-11-18"] == "daily_check"
+    # BBB closed through its stop on 11-17; it was sold the next session, by rule
+    assert sold_on_stop == "2026-11-18"
+    # ...and the model's request to keep it was refused during the cool-off, then re-entered
+    # (five sessions from the exit; on the sixth, listing it is a new purchase)
+    rejected_days = [d for d, _, _, rej in statuses if "BBB" in rej]
+    assert rejected_days == ["2026-11-18", "2026-11-19", "2026-11-20", "2026-11-23",
+                             "2026-11-24", "2026-11-25"]
+    by_date = {c["as_of"]: {p["symbol"] for p in c["positions"]} for c in
+               pm_service.load_calls(str(root / "data/intel/pm_desk/calls"))[0]}
+    assert "BBB" not in by_date["2026-11-24"] and "BBB" in by_date["2026-11-25"]
+
+    calls, bad = pm_service.load_calls(str(root / "data/intel/pm_desk/calls"))
+    assert not bad and len(calls) == len(sessions)
+    last = sessions[-1]
+    book = pm_book.replay(calls, closes, upto=last)
+    equity = cash + sum(q * float(closes[s][last]) for s, q in qty.items())
+    acct_w = {s: q * float(closes[s][last]) / equity for s, q in qty.items()}
+    book_w = {p["symbol"]: p["weight"] for p in book.positions}
+    assert set(acct_w) == set(book_w), (acct_w, book_w)
+    for s in acct_w:
+        assert acct_w[s] == pytest.approx(book_w[s], abs=0.01), s
+    # the record's stop is the same event the account traded
+    stops = [c for c in book.closed if c["reason"] == "stop"]
+    assert [(c["symbol"], c["exit_date"]) for c in stops][:1] == [("BBB", "2026-11-18")]
+    # and the two NAVs agree to within rounding and the replay's 5 bps
+    assert equity / 1_000_000.0 == pytest.approx(float(book.nav.iloc[-1]), abs=0.003)

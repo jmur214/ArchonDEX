@@ -193,6 +193,11 @@ def replay(calls: List[Dict[str, Any]], closes: Dict[str, pd.Series], *, upto: A
     nav, cash = 1.0, 1.0
     val: Dict[str, float] = {}
     opened: Dict[str, Dict[str, Any]] = {}
+    # The last position spec each name was listed with. A held name keeps its exit rule
+    # even when a later call stops listing it — which is exactly what happens when the
+    # desk's firewall drops a stopped name from the next call: without this the exit would
+    # be labelled an ordinary sale and the cool-off would never see it.
+    spec: Dict[str, Dict[str, Any]] = {}
     nav_pts: List[Tuple[pd.Timestamp, float]] = [(start[-1], 1.0)]
     prev = start[-1]
 
@@ -209,11 +214,15 @@ def replay(calls: List[Dict[str, Any]], closes: Dict[str, pd.Series], *, upto: A
         # 2. the call in force for a fill today, and its stops as of the previous close
         call = effective_call(calls, day)
         cur_w = {s: v / nav for s, v in val.items()} if nav > 0 else {}
+        held_stops = _held_stops(val, spec, closes, prev)
         stopped: Dict[str, str] = {}
         if call is None:
             new_w = cur_w
         else:
+            for p in call.get("positions", []) or []:
+                spec[str(p["symbol"]).upper()] = p
             targets, stopped = live_targets(call, closes, prev)
+            stopped = {**held_stops, **stopped}
             age = call_age_days(call, day)
             stale = age is None or age > max_age_days
             if stale:      # act on nothing but the stops
@@ -236,7 +245,7 @@ def replay(calls: List[Dict[str, Any]], closes: Dict[str, pd.Series], *, upto: A
                 o = opened.pop(sym, {})
                 state.closed.append(_round_trip(
                     sym, o, str(day.date()), px(sym, day), px(benchmark, day),
-                    "stop" if sym in stopped else "sold"))
+                    "stop" if sym in stopped or sym in held_stops else "sold"))
         val = {s: w * nav for s, w in new_w.items()}
         cash = nav - sum(val.values())
         nav_pts.append((day, nav))
@@ -244,15 +253,14 @@ def replay(calls: List[Dict[str, Any]], closes: Dict[str, pd.Series], *, upto: A
 
     last = effective_call(calls, _ts(upto) + pd.Timedelta(days=1))
     by_sym = {str(p["symbol"]).upper(): p for p in (last or {}).get("positions", []) or []}
+    # pending = stopped on a close AND still held (the exit is next session). A name the
+    # call still lists but that was sold on its stop earlier is not pending.
+    state.pending_stops = _held_stops(val, spec, closes, upto)
     if last is not None:
-        # pending = stopped on a close AND still held (the exit is next session). A name
-        # the call still lists but that was sold on its stop earlier is not pending.
-        _, hit = live_targets(last, closes, upto)
-        state.pending_stops = {s: d for s, d in hit.items() if s in val}
         age = call_age_days(last, upto)
         state.stale_call = age is None or age > max_age_days
     for sym, v in sorted(val.items()):
-        o, p = opened.get(sym, {}), by_sym.get(sym, {})
+        o, p = opened.get(sym, {}), by_sym.get(sym) or spec.get(sym, {})
         state.positions.append(_open_row(sym, v / nav if nav > 0 else 0.0, o, p,
                                          px(sym, upto), px(benchmark, upto),
                                          closes.get(sym), state.pending_stops.get(sym)))
@@ -262,6 +270,17 @@ def replay(calls: List[Dict[str, Any]], closes: Dict[str, pd.Series], *, upto: A
     b = bench.reindex(idx).ffill()
     state.bench = b / float(b.iloc[0])
     return state
+
+
+def _held_stops(val: Dict[str, float], spec: Dict[str, Dict[str, Any]],
+                closes: Dict[str, pd.Series], upto: Any) -> Dict[str, str]:
+    """{symbol: stop date} for HELD names whose own exit rule has been hit by ``upto``."""
+    out: Dict[str, str] = {}
+    for sym in val:
+        sd = stop_date(spec.get(sym) or {}, closes.get(sym), upto)
+        if sd is not None:
+            out[sym] = sd
+    return out
 
 
 def _ret(a: Optional[float], b: Optional[float]) -> Optional[float]:
@@ -296,7 +315,7 @@ def _open_row(sym: str, weight: float, o: Dict[str, Any], p: Dict[str, Any],
         "review_by": ex.get("review_by"), "invalidation": ex.get("invalidation"),
         "thesis": p.get("thesis"),
         "status": (f"STOPPED on {pending_stop} — exits next session" if pending_stop
-                   else ("held, not in the latest call" if not p else "open")),
+                   else "open"),
     }
 
 
