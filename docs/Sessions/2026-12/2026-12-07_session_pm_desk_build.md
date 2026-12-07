@@ -25,6 +25,11 @@ start?", accepted the recommendation (a real AI trader on paper), and said "yes,
   desk's record and order builder read it unchanged. Pre-registered
   (`docs/Sources/prereg_rule_book_control_2026-12-07.md`). Not deployed; no account trades it.
 
+- **A one-page "bet track" proposal** for the owner's ruling
+  (`docs/Audit/bet_track_proposal_2026-12-07.md`): the audit's top finding (the gate cannot say
+  yes) turned into exact wording, with what stays unchanged, the settings the owner picks and
+  what could go wrong. A proposal only; nothing is in force.
+
 ## What was decided
 
 - **The desk is `[NN-AI-GATE]` exploration**: forward-only, paper-only, no engine or real-money
@@ -115,8 +120,10 @@ start?", accepted the recommendation (a real AI trader on paper), and said "yes,
      the account when any held or target name has no bar for 5 days;
    - on its first day the constructor sells whatever the account held before (SPY/AGG/GLD on
      account 3).
-4. **The zero-equity sell-all in the live analyst constructor** (`health_check.md`, MEDIUM,
-   OPEN): a four-line guard, the director's to apply and deploy.
+4. **The zero-equity sell-all in the live constructors** (`health_check.md`, MEDIUM, OPEN):
+   the pattern is in five constructors; one guard where the daily job reads the account value
+   covers them. The director's to apply and deploy — this session's attempt to add it to the
+   analyst constructor was stopped by the permission layer, and no live-path file was changed.
 5. A held name whose prices stop arriving halts the desk until a person resolves it (scorecard,
    known limit 6). Fine for a first year; a delisting rule is the eventual fix.
 6. Still open from the audit: the "bet track" rule change (a referee change, the owner's), the
