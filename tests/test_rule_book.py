@@ -176,6 +176,41 @@ def test_compare_puts_the_desk_the_rule_and_spy_on_the_same_window(root, closes)
     assert any("PM desk" in ln and "rule book" in ln and "SPY" in ln for ln in lines)
 
 
+def test_runner_fetches_enough_history_to_rank_and_every_name_it_has_held(root, closes,
+                                                                          monkeypatch):
+    """The live path: prices come from the data client. The window must cover the 252
+    sessions the score needs, and a held name that has left the index is still priced."""
+    monkeypatch.setattr(rb, "MIN_ELIGIBLE", 30)
+    # the price fetch only accepts symbols spelled like US equities, so letters here
+    names = [f"{chr(65 + i // 26)}{chr(65 + i % 26)}Q" for i in range(40)]
+    closes = {n: closes[s] for n, s in zip(names, NAMES)} | {"SPY": closes["SPY"]}
+    closes["GONE"] = _series(60.0, 0.01)
+    old = rb.build_rule_call("2026-10-30", closes, names[:20] + ["GONE"], min_eligible=15)
+    assert "GONE" in {p["symbol"] for p in old["positions"]}     # held, no longer a member
+    pm_service.persist_call(old, str(root / "data/intel/rule_book/calls"))
+
+    class Client:
+        asked = []
+
+        def fetch_daily_closes(self, symbols, lookback_days):
+            self.asked.append((list(symbols), lookback_days))
+            return {s: closes[s] for s in symbols if s in closes}
+
+    now = dt.datetime(2026, 11, 30, 14, 0, tzinfo=dt.timezone.utc)
+    st = runner.run(root, client=Client(), universe=names + ["SPY"], now=now,
+                    out=lambda *_: None)
+    asked = {s for syms, _ in Client.asked for s in syms}
+    assert {"GONE", "SPY", names[-1]} <= asked
+    assert all(days >= 430 for _, days in Client.asked)
+    # November's ranking is due; GONE is no longer a member, but it was priced for the record
+    assert st["status"] == "dry_run" and st["as_of"] == AS_OF and len(st["picks"]) == 15
+    assert "GONE" not in st["picks"]
+    # and a universe whose prices never arrived files nothing, with a reason, not a crash
+    st = runner.run(root, client=Client(), universe=["ZZZQ", "ZZYQ", "SPY"], now=now,
+                    out=lambda *_: None)
+    assert st["status"] == "error:no_call"
+
+
 def test_runner_files_nothing_on_a_thin_panel_and_the_shipped_config_is_off(root, closes):
     now = dt.datetime(2026, 11, 30, 14, 0, tzinfo=dt.timezone.utc)
     panel = {k: v[v.index < pd.Timestamp(now.date())] for k, v in closes.items()}

@@ -34,6 +34,7 @@ from scripts import run_pm_desk as desk  # noqa: E402
 
 CONFIG_REL = "config/rule_book.json"
 EDGE = "rule_book"
+PANEL_DAYS = 430      # calendar days: the 252-session window plus a month of margin
 
 
 def load_config(root: Path) -> Dict[str, Any]:
@@ -46,8 +47,9 @@ def _panel(cfg, root: Path, calls: List[dict], universe: List[str], today: str,
         from paper_trader.paper_client import AlpacaPaperClient
         client = AlpacaPaperClient()
     syms = sorted(set(universe) | desk.called_symbols(calls) | {cfg["benchmark"]})
-    return desk.fetch_panel(client, syms, before=today,
-                            lookback_days=desk.panel_lookback_days(calls, today))
+    return desk.fetch_panel(
+        client, syms, before=today,
+        lookback_days=max(PANEL_DAYS, desk.panel_lookback_days(calls, today)))
 
 
 def run(root: Path = ROOT, *, file: bool = False, client: Any = None,

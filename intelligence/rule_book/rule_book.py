@@ -42,6 +42,8 @@ def momentum_scores(closes: Dict[str, pd.Series], universe: List[str], as_of: An
     cut = pd.Timestamp(str(as_of)[:10])
     px = pd.DataFrame({s: closes[s] for s in sorted(set(universe))
                        if closes.get(s) is not None and len(closes[s])})
+    if px.empty:                                      # no universe name has prices at all
+        return pd.Series(dtype=float)
     px = px[px.index <= cut].sort_index()
     if len(px) <= lookback:
         return pd.Series(dtype=float)
