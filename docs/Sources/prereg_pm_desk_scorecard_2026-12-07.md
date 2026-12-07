@@ -1,0 +1,76 @@
+# PM desk — scorecard, written before the first call (2026-12-07)
+
+**Status: PRE-REGISTERED, desk NOT deployed.** No call has been filed and no order placed. This file fixes what will be read and what would stop the desk, before there is any result to be tempted by. Code: `intelligence/pm_desk/`, `paper_trader/pm_constructor.py`, `scripts/run_pm_desk.py`. Origin: the owner's 2026-12-03 question and audit finding F3 (`docs/Audit/what_are_we_missing_audit_2026-12-03.md`).
+
+## What is being tested
+
+**Hypothesis.** A current frontier model, given what a trader looks at (prices on several timeframes, reported fundamentals, filings, news, rates, its own record), running a concentrated long-only stock book under fixed rules, earns more than SPY over twelve months, net of cost.
+
+**Frozen configuration (cohort 1).** Model `claude-opus-5-5` at high effort; prompt `pm/v1`; universe = S&P 500 members on the call date plus 21 liquid ETFs; 0–15 positions, at most 20 % a name, long-only, no leverage, cash allowed; a weekly review on Friday's close and a daily check on other sessions; every position carries a rule-based stop, a review date and a stated invalidation; daily-check turnover capped at 30 %; a stopped name cannot be bought back for 5 sessions.
+
+**A change to the model, the prompt, the tools or the universe starts a new cohort.** Cohorts are reported separately and never pooled. The date and reason of each change are recorded here.
+
+**Trials consumed.** One forward trial. Nothing is fitted to history, so no backtest trial on the historical substrate is consumed; each new cohort is one more forward trial. Whether forward trials enter `config/honest_n_trials.json` is the owner's ruling and is not assumed here.
+
+## The record
+
+**Primary:** the replayed book (`pm_book.replay`) against SPY, both on split- and dividend-adjusted closes, from the first filed call. A call dated *d* is marked at the close of the next session; turnover is charged 5 bps. Metric: cumulative log return of the book minus SPY's.
+
+**Beside it, once a paper account trades the calls:** that account's equity against SPY. A gap of more than 1 percentage point a quarter between the account and the replay is itself a finding to explain (whole-share rounding, fills, a missed day) before either number is quoted.
+
+Any Sharpe, Sortino or other risk-adjusted figure is quoted only with its block-bootstrap confidence interval (`[NN-SHARPE-CI]`). Before the six-month read, only plain returns are reported.
+
+## What one year can and cannot show
+
+Stated now so the result is not over-read later. With a book this concentrated, the chance that a year of data shows a real edge at the usual 95 % level (`ci_low > 0`) is:
+
+| True skill (information ratio vs SPY) | Chance of a clear pass at 12 months |
+|---|---|
+| 0 (none) | 2.5 % |
+| 0.5 (an excellent professional) | 7 % |
+| 1.0 | 17 % |
+| 2.0 | 52 % |
+
+So the twelve-month read is a **review of a bet, not a proof**. The most likely outcome under almost any truth is "not proven, not refuted", and it will be reported in those words.
+
+## The reads
+
+**First four weeks — does it work at all.** Each is a first artifact to observe, not assume (`[NN-FIRST-ARTIFACT]`): a filed call whose trace shows real tool use; `fundamentals` and `filings` returning data for a named stock; the newest headline in a `news` result dated within two days; the constructor's orders equal to the call's weights; the month's spend on the desk's own ledger.
+
+**3 months (about 63 sessions) — behaviour, not performance.** Calls filed on at least 90 % of sessions; fewer than 15 % voided; average number of positions, average cash, share of the book in single stocks, monthly turnover, stops fired; five theses read by the owner for whether they are specific and checkable. No performance decision is taken at three months except the stop conditions below.
+
+**6 months (about 126 sessions) — first performance read.** Book minus SPY log return with its block-bootstrap interval; closed positions beating SPY over their holding period, with a binomial interval; maximum drawdown beside SPY's; spend.
+
+**12 months (about 252 sessions) — the decision.**
+
+| Result | What happens |
+|---|---|
+| Interval entirely below zero, or the book trails SPY by 10 points or more | Retire the desk. |
+| Point estimate below zero, interval includes zero | Stop by default. The owner may extend once, for a stated reason. |
+| Point estimate at or above zero, interval includes zero | "Not proven, not refuted." Continue on paper to 24 months if spend is inside budget. |
+| Interval entirely above zero | Evidence of skill on one path. Continue on paper; open the question of size and of a second, independent run. |
+
+No outcome on this card authorises real money. That is a separate decision of the owner's, under `[NN-AI-GATE]` and the rules already in force.
+
+## Stop conditions, at any time
+
+- The replayed book falls more than 25 % from its own peak: no new buys (stops still fire) until the owner reviews.
+- After month 3, the book trails SPY by more than 15 points since its start at any month-end: stop.
+- The desk's monthly budget is exhausted: the governor refuses further calls that month (enforced in code).
+- A filed call ever contains a name outside the universe or a weight above the cap: stop and fix; this should be impossible.
+- More than 20 % of calls voided over any 30 sessions: fix the cause before continuing. Those sessions still count.
+
+## Known limits, stated up front
+
+1. **Large caps only.** The S&P 500 is the most closely followed part of the market. A null here says little about smaller companies.
+2. **One path.** A model's choices vary run to run; a single year cannot separate skill from luck (see the table).
+3. **What the model cannot see.** No analyst estimates, earnings-call transcripts, options or short interest. Fundamentals are as reported to the SEC; fourth quarters are not broken out; valuation uses the last fiscal year.
+4. **Whole shares.** On a small account a high-priced stock can round to zero shares; the plan reports the weight lost.
+5. **The replay is not the account.** It marks at closes and assumes a flat 5 bps.
+6. **The model's training knowledge** ends before this record starts, so it cannot have seen these prices; its background knowledge of companies is dated and the prompt tells it so.
+
+## Cohort log
+
+| Cohort | From | Model / prompt | Why |
+|---|---|---|---|
+| 1 | first filed call (not yet) | `claude-opus-5-5` high effort / `pm/v1` | initial |

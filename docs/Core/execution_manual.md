@@ -2275,3 +2275,33 @@ python -m scripts.t409_real_money_home run --inputs <frozen-inputs-dir> --out <s
     --control-root <repo> --jst --decision-row pair --progress  # THE FULL RUN — only after the freeze; run twice, md5 must match
 python -m pytest tests/test_t409_real_money_home.py -q   # T409_CONTROL_ROOT=<repo> adds the data-backed control test
 ```
+
+## PM desk — the AI stock-picker on paper (added 2026-12-07, NOT deployed)
+
+```bash
+python -m scripts.run_pm_desk                          # DRY RUN (default): no model call, no spend
+python -m scripts.run_pm_desk --call                   # make today's call and file it (spends money)
+python -m scripts.run_pm_desk --call --mode weekly_review   # force the full review (default: auto)
+python -m scripts.run_pm_desk --report                 # the record so far, against SPY
+python -m scripts.run_pm_desk --plan --equity 100000   # the orders the latest call implies — printed, NOT sent
+python -m pytest tests/test_pm_desk.py -q              # the desk's tests (offline: fake model, synthetic prices)
+```
+
+What it is: a frontier model (`tiers.pm` in `config/llm_settings.json`) that manages a
+concentrated long-only stock book — 0–15 names from the S&P 500 plus liquid ETFs, cash allowed —
+using read-only tools (price screen and statistics, SEC XBRL fundamentals, filings, news, rates,
+its own record). Code `intelligence/pm_desk/`; config `config/pm_desk.json`; prompt
+`config/prompts/pm/pm_v1.md`; scorecard `docs/Sources/prereg_pm_desk_scorecard_2026-12-07.md`.
+
+No command here places an order, and no scheduled job runs the desk. `--call` needs
+`ANTHROPIC_API_KEY`, the paper data keys (prices), and the S&P 500 membership file
+(`data/universe/sp500_membership_pit.parquet`; without it the run refuses rather than fall back
+to the ETF list). It files `data/intel/pm_desk/calls/call_<as_of>.json` (one per date, never
+overwritten — a second `--call` for the same date prints `skipped:already_filed` and spends
+nothing), the raw reply under `data/intel/pm_desk/raw/`, and the spend on the desk's own ledger
+`data/intel/pm_desk/spend.jsonl` (its own $30/month budget; the shared `llm.kill_switch` stops it
+too). Read the `PM-DESK` lines: `status=ok` filed a call; `invalid:*` and `skipped:*` filed
+nothing and say why; `rejections=` lists names the firewall dropped, with the reason.
+Turning a filed call into paper orders is `paper_trader/pm_constructor.PMConstructor`, which
+the daily run (`scripts/run_paper_cloud_day.py`) does not build — wiring it to an account is a
+deploy and needs the owner's word.
