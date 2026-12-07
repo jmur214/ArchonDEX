@@ -48,7 +48,10 @@ def momentum_scores(closes: Dict[str, pd.Series], universe: List[str], as_of: An
     if len(px) <= lookback:
         return pd.Series(dtype=float)
     fresh = px.apply(lambda c: c.last_valid_index()) >= px.index[-1 - STALE_SESSIONS]
-    then, base = px.iloc[-1 - skip], px.iloc[-1 - lookback]
+    # one missing bar on a measuring day must not drop a name: carry the last close forward
+    # a few sessions (never backward — a name listed after the window opens stays unranked)
+    held = px.ffill(limit=STALE_SESSIONS)
+    then, base = held.iloc[-1 - skip], held.iloc[-1 - lookback]
     score = (then / base - 1.0)[fresh & then.gt(0) & base.gt(0)]
     score = score[np.isfinite(score)]
     return score.rename_axis("symbol").reset_index(name="score") \

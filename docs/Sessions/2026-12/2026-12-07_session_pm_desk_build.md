@@ -196,7 +196,7 @@ docs/Core/execution_manual.md                  (PM desk section)
 
 ## Verification
 
-- `tests/test_rule_book.py`: 12 pass, offline, including a three-month end-to-end rehearsal
+- `tests/test_rule_book.py`: 13 pass, offline, including a three-month end-to-end rehearsal
   (runner → ledger → order builder → toy account, against the replay).
 - `tests/test_pm_desk.py`: 87 pass, offline (fake model session, synthetic prices, SEC as a
   dict). Each lock added for a review finding was run against the old version of the file it

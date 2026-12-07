@@ -54,6 +54,15 @@ def test_scores_are_the_12_month_return_to_one_month_ago(closes):
     assert rb.momentum_scores(late, NAMES, AS_OF)["S000"] == pytest.approx(sc["S000"])
 
 
+def test_one_missing_bar_on_a_measuring_day_does_not_drop_a_name(closes):
+    sc = rb.momentum_scores(closes, NAMES, AS_OF)
+    days = closes["S039"][closes["S039"].index <= pd.Timestamp(AS_OF)].index
+    gap = dict(closes)
+    gap["S039"] = closes["S039"].drop(days[-1 - rb.SKIP])     # no bar 21 sessions ago
+    got = rb.momentum_scores(gap, NAMES, AS_OF)
+    assert "S039" in got.index and got["S039"] == pytest.approx(sc["S039"], rel=0.01)
+
+
 def test_a_short_or_stopped_history_is_not_ranked(closes):
     closes["NEW"] = _series(10.0, 0.01, DAYS[-120:])          # too short for 12 months
     closes["HALT"] = _series(10.0, 0.01, DAYS[:-40])          # stopped trading
