@@ -1,6 +1,6 @@
 ---
 name: t431-edgar-daily-index-json
-description: T-431 (2026-12-13) — SEC ended the daily FORM index after 2026-12-04; the 8-K feed and Form 4 archive now read index.YYYYMMDD.json first; JSON shape, identity tricks, the 15-bday self-heal, vintage semantics, and the interpreter dropping late filings
+description: T-431 (2026-12-13) — SEC ended the daily FORM index after 2026-12-04; the 8-K feed and Form 4 archive now read index.YYYYMMDD.json first; JSON shape, identity tricks, the 15-bday self-heal, vintage semantics, 403 missing-vs-REFUSED, off-day and closure rules, and the interpreter dropping late filings
 metadata:
   type: project
 ---
@@ -34,5 +34,22 @@ read only the form file. Built on branch `t431-edgar-index-json` (unmerged when 
 - The event interpreter silently drops a recovered filing older than as_of−3d (`run_forward.py:291`
   `_date_floor` → `eightk_feed.py:150` filter): no call, no `stale_file_date` status. The `since`
   docstring (`eightk_feed.py:139`) says exclusive; the code is inclusive.
+
+Round 2 (fresh-context review, six MINOR findings, all fixed on the branch):
+- A 403 is two things: S3 `AccessDenied` body = missing object; any other 403 (the Archives host's
+  "Undeclared Automated Tool" page) = SEC REFUSED the client. Read the error body (bounded bytes AND
+  time, read1 loop — the HTTPError fp is outside sec_http's deadline) and record only a FIXED label;
+  refusal pages can echo request data. The real missing-object body text was never seen from here.
+- Off-day rule: a body with < half of ALL rows dated the day asked is unusable. Real files: form 12-04
+  99.5 %, JSON 12-04 100 %, JSON 12-07 98.2 % on-day — the rule has wide margin.
+- Closure rule: every source "missing" + a later day served in the same run = not published by SEC,
+  recorded in a receipt (Form 4 got one) and skipped by the reach-back. It re-labels a fake's
+  "missing day between two served days" — test holes must be TRANSIENT failures now.
+- The reviewer's surviving mutants were all unlocked branches (Form 4 time cap, carry prune, window
+  LOUD), and the prune hid a real bug: it kept the day just past the reach while the line said "asked
+  again". Lock every cap/prune/LOUD branch with its own test when it is written.
+- Test recipes: a fake clock = `monkeypatch.setattr(mod, "time", SimpleNamespace(monotonic=..., sleep=...))`;
+  a real 403 through urllib = stub `urllib.request.HTTPSHandler.https_open` to return a BytesIO subclass
+  with code/msg/info() — urllib's own error processor raises the HTTPError carrying that body.
 
 Related: [[sec-edgar-forward-8k-formats]], [[t412-information-reaches-desks]].
