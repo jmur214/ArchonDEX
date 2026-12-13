@@ -46,3 +46,19 @@ the machine actually produces rather than against a hand-written idea of it.
   333 characters). Used by `test_t419_no_action_reason_limit.py`. `response` is
   byte-for-byte what the model returned, including the agentic arm's prose
   before its JSON.
+- `t431_edgar_index/` — three of SEC's EDGAR daily-index files, TRIMMED, from
+  `https://www.sec.gov/Archives/edgar/daily-index/2026/QTR4/` (saved by the
+  director 2026-12-13): `form.20261204.idx` (708,656 bytes whole), `index.20261204.json`
+  (882,723) and `index.20261207.json` (1,006,889). 2026-12-04 is the one day SEC
+  published both the form file and the new JSON; from 12-07 it publishes the
+  JSON (and `company.*.idx`) only. Used by `test_t431_edgar_index_json.py`.
+  Rows are kept BY CIK — every row of 23 filers on 12-04 (the same filers in
+  both 12-04 files) and of 22 on 12-07 — chosen to carry 8-K and Form 4 filers,
+  8-K/A and 4/A, multi-word forms (SCHEDULE 13G/A, DEF 14A, 1-A POS), the one
+  Form 4 filer whose name is longer than the form file's 60-character column,
+  and off-date rows (a form-only ATS-N/OFA dated 12-03; DRS and MA-I in the
+  12-07 JSON). Every kept form-file line (with its 11 header lines) and every
+  kept JSON object is byte-for-byte SEC's; only the selection, and the JSON
+  list re-joined around the kept objects, are ours. sha256:
+  `4f4a113e…542b` (form), `d0d4d975…266f` (12-04 JSON), `215380d9…bfe8` (12-07
+  JSON).

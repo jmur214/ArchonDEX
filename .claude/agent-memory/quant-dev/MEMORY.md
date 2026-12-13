@@ -20,9 +20,10 @@
 - [pandas 3 dtypes + monkeypatch defaults](feedback_pandas3_dtypes_and_monkeypatch_defaults_2026_11_19.md) — to_datetime needs format="ISO8601" (mixed shapes → silent NaT); astype("string") NA flavour; default args defeat monkeypatch.
 - [T-412 information reaches the desks](project_t412_information_reaches_desks_2026_11_20.md) — 0/59 is the PRICE resolvers' code; event desk had 3 dead links; census eval clock can't MISS; shared altdata race.
 - [Multi-day drive masks ephemeral-disk defects](feedback_multiday_drive_masks_ephemeral_disk_2026_11_20.md) — day N's tail leaves files day N+1 reads; pin asserts to the day's own rows.
-- [SEC EDGAR forward 8-K formats](reference_sec_edgar_forward_8k_formats_2026_11_20.md) — daily index not posted same day; submissions arrays; BRK-B vs BRK.B; body = cover page.
+- [SEC EDGAR forward 8-K formats](reference_sec_edgar_forward_8k_formats_2026_11_20.md) — daily index not posted same day; submissions arrays; BRK-B vs BRK.B; body = cover page. Form file ENDED 12-04.
+- [T-431 EDGAR daily index JSON](project_t431_edgar_daily_index_json_2026_12_13.md) — form.idx gone after 12-04; JSON shape, self-heal, 403 keyed on <Code>AccessDenied</Code>; SEC posts out of order: re-ask closures; one calendar per pull.
 - [Making data visible switches on dormant code](feedback_making_data_visible_switches_on_dormant_code_2026_11_24.md) — T-412 review: list what READS what the desk writes; fresh ≠ works; ANY-synced + push erases history.
-- [Privacy files and transport locks](feedback_privacy_files_and_transport_locks_2026_11_24.md) — Read/Edit only on files with the SEC contact; stub OpenerDirector.open, refuse sockets.
+- [Privacy files and transport locks](feedback_privacy_files_and_transport_locks_2026_11_24.md) — Read/Edit only on files with the SEC contact; redact pytest output; no package globs; stub OpenerDirector.open, refuse sockets.
 - [Alpaca options API quirks](reference_alpaca_options_api_quirks_2026_11_20.md) — 200/min data + contracts; OPRA 403; SPX/XSP quotes but NO IV; SPX root stale on expiry day; delayed_sip works; OI lags ~2 d.
 - [T-416 options snapshot archive](project_t416_options_snapshot_archive_2026_11_20.md) — rule v2, coverage vs EXPECTED, slots, calendar union, gap alarms, hard bounds; unmerged, first artifact owed.
 - [Judge against expected; adversarial probes](feedback_judge_against_expected_and_read_my_own_table_2026_11_24.md) — 36/36 reversions still missed 9 silent-loss paths; reconcile my own table.
