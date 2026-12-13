@@ -1498,6 +1498,10 @@ def snapshot_cef() -> str:
 
 
 EDGAR_FORM4_INDEX = "edgar_form4_index.parquet"
+# T-431: what each run asked and was answered, and the days recorded as not published by SEC
+# (so they are not asked again). Small; rides the alt-data directory sync like the 8-K one.
+EDGAR_FORM4_RECEIPT = "edgar_form4_fetch_receipt.json"
+EDGAR_FORM4_RECEIPT_SCHEMA = "edgar_form4_fetch_receipt/v1"
 EDGAR_FORM4_TIMEOUT_S = 30              # per request, in total (core/sec_http.py)
 EDGAR_FORM4_TIME_BUDGET_S = 240.0       # wall-clock cap on the whole pull (T-431)
 _FORMS_4 = frozenset({"4"})             # exactly "4": 4/A is not archived (as before)
@@ -1540,16 +1544,20 @@ def pull_form4_index(days_back: int = 5, *, as_of: str | None = None) -> str:
     ``archive_vintage`` is still the date of the LAST run that saw a row (the append keeps
     the newest copy, so a row seen on four mornings carries the fourth): it never was a
     first-seen stamp, and a recovered row carries its recovering run's date, never an
-    earlier one."""
+    earlier one. A receipt (EDGAR_FORM4_RECEIPT) keeps each run's answers and the days
+    recorded as not published by SEC (EDGAR_NOT_PUBLISHED), which are not asked again."""
     try:
         t0 = time.monotonic()
         today = pd.Timestamp(as_of or pd.Timestamp.now()).normalize()
         window = [today - pd.Timedelta(days=i) for i in range(days_back)]
         window = [d for d in window if d.weekday() < 5]   # no dissemination on weekends
         path = OUT_DIR / EDGAR_FORM4_INDEX
-        reach = _edgar_reach_back(today, window, _form4_held_days(path))
+        _, closed_before, receipt_note = _receipt_carry(OUT_DIR / EDGAR_FORM4_RECEIPT)
+        closed = {pd.Timestamp(d) for d in closed_before}
+        reach = _edgar_reach_back(today, window, _form4_held_days(path), skip=closed)
         late = set(reach.ask)
-        planned = [*window, *reach.ask]
+        skipped = _iso_days(d for d in window if d in closed)
+        planned = [*(d for d in window if d not in closed), *reach.ask]
         frames, hit, days = [], [], []
         for d in planned:
             if time.monotonic() - t0 > EDGAR_FORM4_TIME_BUDGET_S:
@@ -1561,10 +1569,27 @@ def pull_form4_index(days_back: int = 5, *, as_of: str | None = None) -> str:
                 frames.append(part.assign(index_source=day.source, recovered=d in late))
                 hit.append(f"{d.date()}:{len(part)}")
         served = {day.day for day in days if day.rows is not None}
-        miss = [str(d.date()) for d in planned if d not in served]
+        closed_new = _iso_days(_not_published(days))
+        not_pub = set(closed_new) | set(closed_before)
+        miss = [ds for ds in _iso_days(planned) if pd.Timestamp(ds) not in served
+                and ds not in not_pub]
         sources = _sources_text(days, planned[len(days):])
+        keep_from = str(reach.oldest_kept.date()) if reach.oldest_kept is not None else ""
+        _write_form4_receipt({
+            "as_of": str(today.date()), "days_back": days_back,
+            "index_answers": {str(x.day.date()): x.details for x in days},
+            "index_sources": {str(x.day.date()): x.source for x in days if x.source},
+            "index_missing": miss, "not_asked": _iso_days(planned[len(days):]),
+            "index_not_published": sorted(d for d in not_pub if d >= keep_from),
+            "reach_back": {"bdays": EDGAR_REACH_BACK_BDAYS, "asked": _iso_days(reach.ask),
+                           "not_published_new": closed_new, "gave_up": reach.gave_up},
+            "notes": [receipt_note] if receipt_note else []})
+        said = ((f"; {EDGAR_NOT_PUBLISHED}: {closed_new}" if closed_new else "")
+                + (f"; not asked (recorded as not published by SEC): {skipped}"
+                   if skipped else "")
+                + (f"; {receipt_note}" if receipt_note else ""))
         if not frames:
-            return (f"form4: 0 rows across {days_back}d (missing {miss}) — LOUD; "
+            return (f"form4: 0 rows across {days_back}d (missing {miss}) — LOUD{said}; "
                     f"sources [{sources}]")
         allf = pd.concat(frames, ignore_index=True)
         _append(allf, path, ["cik", "date_filed", "file_name"])
@@ -1578,15 +1603,27 @@ def pull_form4_index(days_back: int = 5, *, as_of: str | None = None) -> str:
                      f"{_iso_days(d for d in reach.ask if d in served)} (recovered=True)")
         if window and not served.intersection(window):
             loud = True
-            line += (f"; the {days_back}d window gave no row "
-                     f"(missing {_iso_days(window)})")
+            line += (f"; the {days_back}d window gave no row (missing "
+                     f"{[ds for ds in _iso_days(window) if ds not in not_pub]})")
         if reach.gave_up:
             loud = True
             line += (f"; GAVE UP on {reach.gave_up} and any older day it does not hold "
                      f"(past the {EDGAR_REACH_BACK_BDAYS}-business-day reach)")
-        return line + f"; sources [{sources}]" + (" — LOUD" if loud else "")
+        return line + said + f"; sources [{sources}]" + (" — LOUD" if loud else "")
     except Exception as e:
         return f"form4: FAILED ({type(e).__name__}: {e})"
+
+
+def _write_form4_receipt(receipt: dict) -> None:
+    """The Form 4 pull's receipt (T-431). Never raises: the returned line carries the
+    outcome either way."""
+    try:
+        OUT_DIR.mkdir(parents=True, exist_ok=True)
+        receipt = {"_schema": EDGAR_FORM4_RECEIPT_SCHEMA,
+                   "fetched_at": pd.Timestamp.now(tz="UTC").isoformat(), **receipt}
+        (OUT_DIR / EDGAR_FORM4_RECEIPT).write_text(json.dumps(receipt, indent=2, default=str))
+    except Exception:
+        pass
 
 
 # --- T-412: the event desk's FORWARD 8-K feed ---------------------------------------- #
@@ -1710,10 +1747,17 @@ def _edgar_business_days(today: pd.Timestamp, days_back: int) -> list[pd.Timesta
 # SEC stopped publishing the daily FORM index (form.YYYYMMDD.idx) after 2026-12-04. From
 # 12-07 the QTR folder holds company.YYYYMMDD.idx and a NEW index.YYYYMMDD.json (no form.,
 # master., crawler. or sitemap. file), and a request for the missing form file is answered
-# HTTP 403 AccessDenied — SEC's storage answer for an object it does not have, not a block:
-# the same client reads form.20261204.idx and the folder listing. The 8-K feed and the
-# Form 4 archive read only the form file, so both archived nothing from 12-07; the reason
-# (the 403) was discarded by an `except Exception: continue`.
+# HTTP 403 with an S3 "AccessDenied" body — SEC's storage answer for an object it does not
+# have: the same client reads form.20261204.idx and the folder listing. The 8-K feed and
+# the Form 4 archive read only the form file, so both archived nothing from 12-07; the
+# reason (the 403) was discarded by an `except Exception: continue`.
+#
+# A 403 is NOT always "not there": the Archives host also answers 403 — with an HTML page,
+# "Your Request Originates from an Undeclared Automated Tool" — when it REFUSES the client.
+# So the body of a 403/404 is read (_error_body: at most EDGAR_INDEX_ERROR_BODY_BYTES,
+# never a header, and never recorded — only a fixed label is) and the answer says which:
+# "HTTP 403 missing" (an S3 AccessDenied body, or any 404) or "HTTP 403 REFUSED (<label>)"
+# (any other 403 body, an empty one included). A refused day is never "not posted".
 #
 # A day is now read from the JSON FIRST, then the form file:
 #   * the JSON is what SEC publishes now. Asking the form file first costs a 403 on every
@@ -1724,13 +1768,35 @@ def _edgar_business_days(today: pd.Timestamp, days_back: int) -> list[pd.Timesta
 #     each consumer (tests/test_t431_edgar_index_json.py, on trimmed real files);
 #   * the form file stays the fallback: days before 12-04 have no JSON, and a JSON that is
 #     unusable or holds no row of the form asked for is followed by the form file.
-# Every source's answer is kept — an HTTP status, an exception name, "unusable (...)" or
-# "no <form> row" — so a missing day says why. A 403/404 (an object SEC does not have) is
-# asked once; any other failure (a timeout, a 5xx, a 429, a refused redirect) twice, as
-# before. The old reader (_index_text) and the form-only parse are in git history (f6ae6470).
+# Every source's answer is kept — an HTTP status and what it means, an exception name,
+# "unusable (...)" or "no <form> row" — so a missing day says why. A 403/404 is asked once,
+# whichever it means (a missing object does not appear, and a refusal does not lift, a
+# fraction of a second later); any other failure (a timeout, a 5xx, a 429, a refused
+# redirect) twice, as before. A body most of whose rows are dated another day is unusable
+# for the day asked (EDGAR_INDEX_MIN_ON_DAY_SHARE). The old reader (_index_text) and the
+# form-only parse are in git history (f6ae6470).
 EDGAR_INDEX_SOURCES: tuple[str, ...] = ("json", "form")
-EDGAR_INDEX_MISSING_CODES = frozenset({403, 404})
-EDGAR_INDEX_ATTEMPTS = 2                # for a failure that is not a missing object
+EDGAR_INDEX_ASK_ONCE_CODES = frozenset({403, 404})
+EDGAR_INDEX_ATTEMPTS = 2                # for any other failure
+# Enough of an error body to find SEC's refusal phrase past an HTML page's head, bounded in
+# time too: a trickling server must not hold the run (a blocked read can add the socket
+# timeout once). Read to classify, never stored.
+EDGAR_INDEX_ERROR_BODY_BYTES = 4096
+EDGAR_INDEX_ERROR_BODY_S = 2.0
+_S3_MISSING_MARK = b"AccessDenied"      # S3's error code (an Akamai block says "Access Denied")
+_SEC_REFUSAL_PHRASES = (b"Undeclared Automated Tool", b"Request Rate Threshold Exceeded",
+                        b"Access Denied")
+# The real 2026-12-07 JSON: 4,091 of 4,166 rows dated 12-07, 40 dated 12-04 and 25 dated
+# 11-04 (filings disseminated late). A body in which fewer than half of ALL rows carry the
+# day asked is another day's file (or a stale copy) and is unusable for that day. Both
+# sources are judged by the same rule.
+EDGAR_INDEX_MIN_ON_DAY_SHARE = 0.5
+# A day EVERY source answered "missing" for (never refused, never a transient failure) while
+# a LATER day asked in the same run was served: SEC's index moved past it, so SEC did not
+# publish it — a closure off the federal calendar (Christmas Eve 2026 is plausible). It is
+# said in the line, kept in the receipt, never counted as missing, PARTIAL or given up, and
+# not asked again. No hand-kept closure list.
+EDGAR_NOT_PUBLISHED = "not published by SEC (every source missing; a later day served)"
 # The form file's company column is 60 characters wide; a longer name is cut there (1 of
 # 1,085 Form 4 rows on 2026-12-04). The JSON's whole name is cut to the same width, so the
 # two sources give the same frame and one filer keeps one spelling in each archive.
@@ -1754,22 +1820,63 @@ def _daily_index_url(d: pd.Timestamp, source: str) -> str:
             f"QTR{(d.month - 1) // 3 + 1}/{name}")
 
 
-def _fetch_index(url: str, timeout: float) -> tuple[bytes | None, str]:
-    """(the body, or None; what was answered: 'ok', 'HTTP 403', 'TimeoutError x2', ...)."""
+def _error_body(err: BaseException) -> bytes:
+    """At most EDGAR_INDEX_ERROR_BODY_BYTES of an HTTP error's BODY (never its headers), read
+    as it arrives and abandoned after EDGAR_INDEX_ERROR_BODY_S. Never raises; closes the
+    error (its connection) either way."""
+    buf = bytearray()
+    try:
+        fp = getattr(err, "fp", None)
+        if fp is not None:
+            read = getattr(fp, "read1", None) or fp.read
+            deadline = time.monotonic() + EDGAR_INDEX_ERROR_BODY_S
+            while len(buf) < EDGAR_INDEX_ERROR_BODY_BYTES and time.monotonic() < deadline:
+                chunk = read(EDGAR_INDEX_ERROR_BODY_BYTES - len(buf))
+                if not chunk:
+                    break
+                buf += chunk
+    except Exception:
+        pass
+    finally:
+        try:
+            err.close()                            # type: ignore[attr-defined]
+        except Exception:
+            pass
+    return bytes(buf)
+
+
+def _http_answer(code: int, body: bytes) -> tuple[str, str]:
+    """(kind, what to record) for an HTTP error: 'missing' — a 404, or a 403 carrying S3's
+    AccessDenied (SEC's storage answer for an object it does not have); 'refused' — any
+    other 403 (SEC refusing the client; the label is a fixed phrase, never the body's own
+    text, so nothing the page echoes from the request is recorded); 'failed' — the rest."""
+    if code == 404 or (code == 403 and _S3_MISSING_MARK in body):
+        return "missing", f"HTTP {code} missing"
+    if code == 403:
+        label = next((p.decode() for p in _SEC_REFUSAL_PHRASES if p in body),
+                     "an unrecognised body" if body.strip() else "an empty body")
+        return "refused", f"HTTP 403 REFUSED ({label})"
+    return "failed", f"HTTP {code}"
+
+
+def _fetch_index(url: str, timeout: float) -> tuple[bytes | None, str, str]:
+    """(the body, or None; what was answered — 'ok', 'HTTP 403 missing', 'HTTP 403 REFUSED
+    (Undeclared Automated Tool)', 'TimeoutError x2', ...; its kind — 'ok', 'missing',
+    'refused' or 'failed')."""
     from urllib.error import HTTPError
-    why = "not asked"
+    why, kind = "not asked", "failed"
     for _attempt in range(EDGAR_INDEX_ATTEMPTS):
         try:
-            return _get(url, timeout=timeout), "ok"
+            return _get(url, timeout=timeout), "ok", "ok"
         except HTTPError as e:
-            why = f"HTTP {e.code}"
-            if e.code in EDGAR_INDEX_MISSING_CODES:
-                return None, why                  # SEC does not have it: asking again won't
+            kind, why = _http_answer(e.code, _error_body(e))
+            if e.code in EDGAR_INDEX_ASK_ONCE_CODES:
+                return None, why, kind             # missing, or refused: once is enough
         except Exception as e:
-            why = _error_label(e)
+            kind, why = "failed", _error_label(e)
         finally:
             time.sleep(EDGAR_8K_RATE_SLEEP_S)
-    return None, f"{why} x{EDGAR_INDEX_ATTEMPTS}"
+    return None, f"{why} x{EDGAR_INDEX_ATTEMPTS}", kind
 
 
 def _index_frame(form_type: Iterable, company: Iterable, cik: Iterable, date_filed: Iterable,
@@ -1786,22 +1893,35 @@ def _index_frame(form_type: Iterable, company: Iterable, cik: Iterable, date_fil
     return df.iloc[order].reset_index(drop=True)
 
 
-def _form_index_rows(txt: str, forms: frozenset[str]) -> pd.DataFrame:
-    """The rows of one daily FORM index whose form type is in ``forms``. Fixed-width (form,
-    company..., CIK, date filed, file name): split on whitespace and read from the END,
-    as company names hold spaces — which is also why only one-word form types can be
-    asked for (a two-word type cannot be told from the name). Vectorised over the ~4,000
-    lines of a business day; a line that is not a row (the header, a block page) drops."""
+def _form_index_parse(txt: str, forms: frozenset[str]) -> tuple[pd.DataFrame, pd.Series]:
+    """(the rows of one daily FORM index whose form type is in ``forms``; the date filed of
+    EVERY row, of any form). Fixed-width (form, company..., CIK, date filed, file name):
+    split on whitespace and read from the END, as company names hold spaces — which is also
+    why only one-word form types can be asked for (a two-word type cannot be told from the
+    name; its date can). Vectorised over the ~4,000 lines of a business day; a line that is
+    not a row (the header, a block page) drops."""
     parts = pd.Series(txt.splitlines(), dtype=object).str.split()
-    parts = parts[(parts.str.len() >= 5) & parts.str[0].isin(forms)]
+    parts = parts[parts.str.len() >= 5]
     parts = parts[parts.str[-3].str.isdigit().fillna(False).astype(bool)]
-    return _index_frame(parts.str[0], parts.str[1:-3].str.join(" "), parts.str[-3],
-                        parts.str[-2], parts.str[-1])
+    asked = parts[parts.str[0].isin(forms)]
+    return (_index_frame(asked.str[0], asked.str[1:-3].str.join(" "), asked.str[-3],
+                         asked.str[-2], asked.str[-1]), parts.str[-2])
+
+
+def _form_index_rows(txt: str, forms: frozenset[str]) -> pd.DataFrame:
+    """The rows of one daily FORM index whose form type is in ``forms`` (_form_index_parse)."""
+    return _form_index_parse(txt, forms)[0]
 
 
 def _json_index_rows(raw: bytes, forms: frozenset[str]) -> pd.DataFrame:
-    """The rows of one daily JSON index (a list of {cik, companyName, formType, dateFiled,
-    fileName, url}) whose form type is in ``forms``, in the form file's terms.
+    """The rows of one daily JSON index whose form type is in ``forms`` (_json_index_parse)."""
+    return _json_index_parse(raw, forms)[0]
+
+
+def _json_index_parse(raw: bytes, forms: frozenset[str]) -> tuple[pd.DataFrame, pd.Series]:
+    """(the rows of one daily JSON index (a list of {cik, companyName, formType, dateFiled,
+    fileName, url}) whose form type is in ``forms``, in the form file's terms; the
+    dateFiled of EVERY row, of any form).
 
     RAISES ValueError when the body is not that shape — not JSON (a block page), not a
     list of objects, a field missing, or a row of an asked form whose CIK, date filed
@@ -1819,6 +1939,7 @@ def _json_index_rows(raw: bytes, forms: frozenset[str]) -> pd.DataFrame:
     if absent:
         raise ValueError(f"no field {', '.join(absent)}")
     txt = {f: df[f].astype("string").str.strip() for f in _JSON_INDEX_FIELDS}
+    every_date = txt["dateFiled"]
     keep = txt["formType"].isin(forms).fillna(False).to_numpy(dtype=bool)
     txt = {f: s[keep] for f, s in txt.items()}
 
@@ -1835,58 +1956,85 @@ def _json_index_rows(raw: bytes, forms: frozenset[str]) -> pd.DataFrame:
     name = (txt["companyName"].fillna("").str.slice(0, EDGAR_FORM_INDEX_NAME_WIDTH)
             .str.split().str.join(" "))
     cik = txt["cik"].str.lstrip("0")                  # the form file prints no leading zero
-    return _index_frame(txt["formType"], name, cik.where(cik.ne(""), "0"),
-                        txt["dateFiled"], txt["fileName"])
+    return (_index_frame(txt["formType"], name, cik.where(cik.ne(""), "0"),
+                         txt["dateFiled"], txt["fileName"]), every_date)
 
 
 @dataclass
 class _IndexDay:
     """One business day's daily index as read: the rows of the asked forms (None when no
     source served one), the source that served them, every source's answer ("json HTTP
-    403") and its detail (counts, an error's message — for the receipt), and whether any
-    source returned a body at all (a body holding no row is a block page or a format
-    change, not a missing day)."""
+    403 missing") and its detail (counts, an error's message — for the receipt), whether
+    any source returned a body at all (a body holding no row is a block page or a format
+    change, not a missing day), and each answer's kind: ok, missing, refused, failed (a
+    transient failure), unusable or blank."""
     day: pd.Timestamp
     rows: pd.DataFrame | None
     source: str | None
     answers: list[str]
     details: list[str]
     readable: bool
+    kinds: list[str] = field(default_factory=list)
 
     @property
     def note(self) -> str:
         return f"{self.day.date()}: " + ", ".join(self.answers)
 
+    @property
+    def all_missing(self) -> bool:
+        """Every source answered definitively that SEC does not have the file."""
+        return self.rows is None and bool(self.kinds) and all(k == "missing" for k in self.kinds)
+
 
 def _read_daily_index(d: pd.Timestamp, forms: frozenset[str], *, timeout: float) -> _IndexDay:
     """Day ``d``'s index rows of ``forms``, from the first source in EDGAR_INDEX_SOURCES that
-    serves at least one; each source asked is recorded with its answer."""
+    serves at least one; each source asked is recorded with its answer. A body in which
+    fewer than EDGAR_INDEX_MIN_ON_DAY_SHARE of ALL rows are dated ``d`` is unusable for
+    ``d`` (another day's file), whichever source it is."""
     label = "/".join(sorted(forms))
+    ymd = d.strftime("%Y%m%d")
     answers: list[str] = []
     details: list[str] = []
+    kinds: list[str] = []
     readable = False
+
+    def _say(kind: str, answer: str, detail: str | None = None) -> None:
+        kinds.append(kind)
+        answers.append(answer)
+        details.append(detail or answer)
     for source in EDGAR_INDEX_SOURCES:
-        body, why = _fetch_index(_daily_index_url(d, source), timeout)
+        body, why, kind = _fetch_index(_daily_index_url(d, source), timeout)
         if body is None:
-            answers.append(f"{source} {why}")
-            details.append(f"{source} {why}")
+            _say(kind, f"{source} {why}")
             continue
         readable = True
         try:
-            rows = (_json_index_rows(body, forms) if source == "json"
-                    else _form_index_rows(body.decode("latin-1"), forms))
+            rows, dates = (_json_index_parse(body, forms) if source == "json"
+                           else _form_index_parse(body.decode("latin-1"), forms))
         except (ValueError, TypeError, KeyError) as e:
-            answers.append(f"{source} unusable ({type(e).__name__})")
-            details.append(f"{source} unusable ({type(e).__name__}: {str(e)[:160]})")
+            _say("unusable", f"{source} unusable ({type(e).__name__})",
+                 f"{source} unusable ({type(e).__name__}: {str(e)[:160]})")
+            continue
+        on_day = int(dates.eq(ymd).sum())
+        if len(dates) and on_day < EDGAR_INDEX_MIN_ON_DAY_SHARE * len(dates):
+            _say("unusable", f"{source} unusable (only {on_day} of {len(dates)} rows dated "
+                             f"{d.date()})")
             continue
         if rows.empty:
-            answers.append(f"{source} no {label} row")
-            details.append(f"{source} readable ({len(body)} bytes) but holds no {label} row")
+            _say("blank", f"{source} no {label} row",
+                 f"{source} readable ({len(body)} bytes) but holds no {label} row")
             continue
-        answers.append(f"{source} ok")
-        details.append(f"{source} ok ({len(rows)} {label} rows)")
-        return _IndexDay(d, rows, source, answers, details, True)
-    return _IndexDay(d, None, None, answers, details, readable)
+        _say("ok", f"{source} ok", f"{source} ok ({len(rows)} {label} rows)")
+        return _IndexDay(d, rows, source, answers, details, True, kinds)
+    return _IndexDay(d, None, None, answers, details, readable, kinds)
+
+
+def _not_published(days: list[_IndexDay]) -> list[pd.Timestamp]:
+    """The days asked in one run that SEC did not publish (EDGAR_NOT_PUBLISHED): every
+    source answered 'missing', and a LATER day asked in the same run was served."""
+    served = [x.day for x in days if x.rows is not None]
+    newest = max(served) if served else None
+    return [x.day for x in days if newest is not None and x.day < newest and x.all_missing]
 
 
 def _iso_days(days: Iterable[pd.Timestamp]) -> list[str]:
@@ -1894,7 +2042,7 @@ def _iso_days(days: Iterable[pd.Timestamp]) -> list[str]:
 
 
 def _sources_text(days: list[_IndexDay], unasked: Iterable[pd.Timestamp] = ()) -> str:
-    """'2026-12-07: json ok | 2026-12-04: json HTTP 403, form ok | ...' for a report line."""
+    """'2026-12-07: json ok | 2026-12-04: json HTTP 403 missing, form ok | ...' for a line."""
     return " | ".join([*(d.note for d in days),
                        *(f"{s}: not asked (time budget spent)" for s in _iso_days(unasked))])
 
@@ -1909,16 +2057,20 @@ class _ReachBack:
     """The self-heal's plan for one run (T-431): the days to ask beyond the window."""
     ask: list[pd.Timestamp]          # beyond the normal window, newest first
     gave_up: str | None              # the day just past the reach, when it is not held
-    oldest_kept: pd.Timestamp | None  # the oldest day a carried-over list still keeps
+    # The oldest day INSIDE the reach: a carried-over day older than this is never asked
+    # again, so it leaves the carried list (and is reported as given up), never "asked again".
+    oldest_kept: pd.Timestamp | None
 
 
 def _edgar_reach_back(today: pd.Timestamp, window: list[pd.Timestamp],
                       held: set[pd.Timestamp],
-                      pending: Iterable[pd.Timestamp] = ()) -> _ReachBack:
+                      pending: Iterable[pd.Timestamp] = (),
+                      skip: Iterable[pd.Timestamp] = ()) -> _ReachBack:
     """The self-heal (T-431): the EDGAR business days to ask BEYOND the normal window —
     every day within EDGAR_REACH_BACK_BDAYS business days before ``today`` that falls after
     the OLDEST day the archive holds and that it does not hold, and every ``pending`` day
-    (one a previous run left unfinished) whatever the archive holds.
+    (one a previous run left unfinished) whatever the archive holds. A ``skip`` day (one
+    recorded as not published by SEC) is neither asked nor given up.
 
     Not only the days after the NEWEST it holds: that misses a hole between two held days
     (one day's index lost, the next one read). After the oldest, so an archive does not
@@ -1936,12 +2088,14 @@ def _edgar_reach_back(today: pd.Timestamp, window: list[pd.Timestamp],
     days = _edgar_recent_business_days(today, EDGAR_REACH_BACK_BDAYS + 1)
     reach, edge = days[:EDGAR_REACH_BACK_BDAYS], days[EDGAR_REACH_BACK_BDAYS:]
     first, again, in_window = (min(held) if held else None), set(pending), set(window)
+    closed = set(skip)
 
     def _unheld(d: pd.Timestamp) -> bool:
-        return d in again or (first is not None and d > first and d not in held)
+        return d not in closed and (
+            d in again or (first is not None and d > first and d not in held))
     ask = [d for d in reach if d not in in_window and _unheld(d)]
     gave_up = next((str(d.date()) for d in edge if _unheld(d)), None)
-    return _ReachBack(ask, gave_up, edge[0] if edge else None)
+    return _ReachBack(ask, gave_up, reach[-1] if reach else None)
 
 
 def _index_8k_frame(rows: pd.DataFrame) -> pd.DataFrame:
@@ -1986,10 +2140,13 @@ def pull_8k_items(universe: Iterable[str] | None = None, *, as_of: str | None = 
 def _write_8k_receipt(receipt: dict) -> None:
     try:
         OUT_DIR.mkdir(parents=True, exist_ok=True)
-        if "index_unfinished" not in receipt:
+        if "index_unfinished" not in receipt or "index_not_published" not in receipt:
             # A run that stopped before reading any index (T-431) must not forget the days
-            # an earlier run left unfinished: they are carried over as they stood.
-            receipt = {**receipt, "index_unfinished": _receipt_unfinished()[0]}
+            # an earlier run left unfinished, or recorded as not published by SEC: they are
+            # carried over as they stood.
+            unfinished, closed, _ = _receipt_carry(OUT_DIR / EDGAR_8K_RECEIPT)
+            receipt = {"index_unfinished": unfinished, "index_not_published": closed,
+                       **receipt}
         receipt = {"_schema": EDGAR_8K_RECEIPT_SCHEMA,
                    "fetched_at": pd.Timestamp.now(tz="UTC").isoformat(), **receipt}
         (OUT_DIR / EDGAR_8K_RECEIPT).write_text(json.dumps(receipt, indent=2, default=str))
@@ -1997,18 +2154,21 @@ def _write_8k_receipt(receipt: dict) -> None:
         pass                               # the returned line still carries the outcome
 
 
-def _receipt_unfinished() -> tuple[list[str], str | None]:
-    """(the index days the last receipt left UNFINISHED — a filing listed that day but not
-    recorded — and a note when that receipt exists but cannot be read)."""
-    path = OUT_DIR / EDGAR_8K_RECEIPT
+def _receipt_carry(path: Path) -> tuple[list[str], list[str], str | None]:
+    """(the index days the last receipt at ``path`` left UNFINISHED — a filing listed that
+    day but not recorded; the days it recorded as not published by SEC; a note when that
+    receipt exists but cannot be read — the returned line says so)."""
     if not path.exists():
-        return [], None
+        return [], [], None
     try:
-        days = json.loads(path.read_text()).get("index_unfinished") or []
-        return sorted({str(pd.Timestamp(str(d)).date()) for d in days}), None
+        doc = json.loads(path.read_text())
+
+        def _days(key: str) -> list[str]:
+            return sorted({str(pd.Timestamp(str(d)).date()) for d in (doc.get(key) or [])})
+        return _days("index_unfinished"), _days("index_not_published"), None
     except Exception as e:
-        return [], (f"the last receipt is unreadable ({type(e).__name__}): days it left "
-                    f"unfinished are not known")
+        return [], [], (f"the last receipt is unreadable ({type(e).__name__}): the days it "
+                        f"left unfinished or recorded as not published by SEC are not known")
 
 
 def _8k_panel_state(panel: Path) -> tuple[set[str], set[pd.Timestamp]]:
@@ -2042,14 +2202,17 @@ def _pull_8k_items(universe: Iterable[str] | None, *, as_of: str | None, days_ba
 
     panel = OUT_DIR / EDGAR_8K_PANEL
     have, held = _8k_panel_state(panel)                  # unreadable = FAILED, never "empty"
-    carried, receipt_note = _receipt_unfinished()
+    carried, closed_before, receipt_note = _receipt_carry(OUT_DIR / EDGAR_8K_RECEIPT)
+    closed = {pd.Timestamp(d) for d in closed_before}    # recorded: SEC did not publish
     # Newest first: the prior business day's index is the one this run must not miss. The
     # normal window is asked first, then the days the panel does not hold and the days the
-    # last receipt left unfinished (T-431).
+    # last receipt left unfinished (T-431). A day recorded as not published is not asked.
     window = _edgar_business_days(today, days_back)
-    reach = _edgar_reach_back(today, window, held, pending=[pd.Timestamp(d) for d in carried])
+    reach = _edgar_reach_back(today, window, held, pending=[pd.Timestamp(d) for d in carried],
+                              skip=closed)
     late = set(reach.ask)
-    planned = [*window, *reach.ask]
+    skipped = _iso_days(d for d in window if d in closed)
+    planned = [*(d for d in window if d not in closed), *reach.ask]
     index_ok: dict[str, int] = {}                        # date -> 8-K rows in that index
     frames: list[pd.DataFrame] = []
     days: list[_IndexDay] = []
@@ -2072,10 +2235,14 @@ def _pull_8k_items(universe: Iterable[str] | None, *, as_of: str | None, days_ba
             index_ok[ds] = 0                             # a body, but no 8-K row in it
     unasked = planned[len(days):]
     sources = _sources_text(days, unasked)
-    missing = [ds for ds in _iso_days(planned) if ds not in index_ok]
+    closed_new = _iso_days(_not_published(days))
+    not_pub = set(closed_new) | set(closed_before)
+    missing = [ds for ds in _iso_days(planned) if ds not in index_ok and ds not in not_pub]
     served = {ds for ds, n in index_ok.items() if n}
     keep_from = str(reach.oldest_kept.date()) if reach.oldest_kept is not None else ""
     still_carried = sorted(d for d in carried if d not in served and d >= keep_from)
+    # carried days now older than the reach are never asked again: given up, out loud
+    dropped = sorted(d for d in carried if d < keep_from and d != reach.gave_up)
     asked_late = _iso_days(reach.ask)
     common = {
         "index_ok": index_ok, "index_missing": missing,
@@ -2084,14 +2251,20 @@ def _pull_8k_items(universe: Iterable[str] | None, *, as_of: str | None, days_ba
                           **{ds: ["not asked (time budget spent)"]
                              for ds in _iso_days(unasked)}},
         "index_sources": {str(x.day.date()): x.source for x in days if x.source},
+        "index_not_published": sorted(d for d in not_pub if d >= keep_from),
         "reach_back": {"bdays": EDGAR_REACH_BACK_BDAYS, "asked": asked_late,
                        "recovered_days": [ds for ds in asked_late if ds in served],
-                       "still_missing": [ds for ds in asked_late if ds not in served],
-                       "carried_unfinished": carried, "gave_up": reach.gave_up},
+                       "still_missing": [ds for ds in asked_late
+                                         if ds not in served and ds not in not_pub],
+                       "carried_unfinished": carried, "carried_given_up": dropped,
+                       "not_published_new": closed_new, "gave_up": reach.gave_up},
         "notes": [receipt_note] if receipt_note else []}
+    said = ((f"; {EDGAR_NOT_PUBLISHED}: {closed_new}" if closed_new else "")
+            + (f"; not asked (recorded as not published by SEC): {skipped}" if skipped else "")
+            + (f"; {receipt_note}" if receipt_note else ""))
 
     def _why(ds_list: list[str]) -> str:
-        gone = [ds for ds in ds_list if ds not in index_ok]
+        gone = [ds for ds in ds_list if ds not in index_ok and ds not in not_pub]
         empty = [ds for ds in ds_list if index_ok.get(ds) == 0]
         return (f"missing {gone}" if gone else "") + (
             f"; readable but holding no 8-K row (a block page or a format change): {empty}"
@@ -2101,7 +2274,7 @@ def _pull_8k_items(universe: Iterable[str] | None, *, as_of: str | None, days_ba
         why = _why(_iso_days(planned))
         _write_8k_receipt({"ok": False, **common, "index_unfinished": still_carried,
                            "error": f"no usable daily index: {why}"})
-        return (f"edgar_8k: FAILED (no usable EDGAR daily index in {days_back}d: {why}; "
+        return (f"edgar_8k: FAILED (no usable EDGAR daily index in {days_back}d: {why}{said}; "
                 f"sources [{sources}])")
     idx = pd.concat(frames, ignore_index=True)
     n_8k_in_index = len(idx)
@@ -2171,11 +2344,13 @@ def _pull_8k_items(universe: Iterable[str] | None, *, as_of: str | None, days_ba
     win = _iso_days(window)
     recent_days = [str(d.date()) for d in window
                    if d >= today - pd.Timedelta(days=EDGAR_8K_REQUIRED_DAYS)]
-    need = recent_days or win[:1]
+    need = [d for d in (recent_days or win[:1]) if d not in not_pub]
     prior = win[0] if win else None
     if not any(index_ok.get(ds) for ds in win):
         # Only days outside the window served (the reach-back): today's filings are not here.
         failed.append(f"no usable EDGAR daily index in {days_back}d: {_why(win)}")
+    elif prior and prior in not_pub:
+        pass                                 # SEC did not publish it (said in the line)
     elif prior and prior not in index_ok:
         partial.append(f"the prior business day's index ({prior}) is missing")
     elif prior and index_ok[prior] == 0:
@@ -2188,6 +2363,9 @@ def _pull_8k_items(universe: Iterable[str] | None, *, as_of: str | None, days_ba
         partial.append(f"the gap runs past the {EDGAR_REACH_BACK_BDAYS}-business-day reach: "
                        f"{reach.gave_up} (and any older day the panel does not hold) is "
                        f"given up")
+    if dropped:
+        partial.append(f"unfinished day(s) carried past the {EDGAR_REACH_BACK_BDAYS}-business-"
+                       f"day reach are given up, never asked again: {dropped}")
     if n_todo and n_sub == 0:
         failed.append(f"the time budget ran out before any of {n_todo} filing(s) was asked for")
     elif n_todo and n_lost == n_todo:
@@ -2226,7 +2404,7 @@ def _pull_8k_items(universe: Iterable[str] | None, *, as_of: str | None, days_ba
                f"{n_recovered} filing(s) recovered (recovered=True) from {late_got}"
                + (f", still missing {late_gone}" if late_gone else "") if asked_late else "")
             + (f"; unfinished, asked again next run: {unfinished}" if unfinished else "")
-            + f"; sources [{sources}]")
+            + said + f"; sources [{sources}]")
     if failed:
         return "edgar_8k: FAILED (" + "; ".join([*failed, *partial]) + f") — {line}"
     return (f"edgar_8k: PARTIAL ({'; '.join(partial)}) — {line}" if partial

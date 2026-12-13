@@ -1,30 +1,39 @@
 """T-431 (2026-12-13): SEC stopped publishing the daily FORM index after 2026-12-04.
 
 From 12-07 the EDGAR daily-index folder holds ``index.YYYYMMDD.json`` (and
-``company.YYYYMMDD.idx``); a request for the missing ``form.YYYYMMDD.idx`` answers HTTP 403.
-The 8-K feed and the Form 4 archive read only the form file, so both archived nothing from
-12-07, and the 403 was discarded. These locks drive both consumers through a fake SEC that
-serves TRIMMED REAL FILES (tests/fixtures/t431_edgar_index/, see its README entry):
+``company.YYYYMMDD.idx``); a request for the missing ``form.YYYYMMDD.idx`` answers HTTP 403
+with S3's AccessDenied body. The 8-K feed and the Form 4 archive read only the form file, so
+both archived nothing from 12-07, and the 403 was discarded. These locks drive both
+consumers through a fake SEC that serves TRIMMED REAL FILES (tests/fixtures/t431_edgar_index/,
+see its README entry):
 
   * both ways — on 2026-12-04 (the one day SEC published both) the JSON path and the form
     path give identical frames, and identical archives, for each consumer;
   * the 12-07 JSON alone (the form file 403) yields the 8-K and Form 4 rows;
   * every day asked says what each source answered; a 403/404 is asked once, a transient
-    failure twice;
+    failure twice; a 403 says whether SEC lacks the file ("missing") or REFUSED the client;
+  * a body most of whose rows are dated another day is unusable for the day asked;
+  * a day every source answered "missing" for while a later day was served is recorded as
+    not published by SEC: no PARTIAL, no "given up", not asked again;
   * the self-heal: days the archive does not hold within 15 business days are asked again,
     rows recovered that way say so (``recovered``), are never back-dated, and a gap older
     than the reach is reported as given up; days a truncated run left unfinished are
-    carried in the receipt and asked again.
+    carried in the receipt and asked again, and leave the carry when they pass the reach;
+  * the Form 4 pull's wall-clock cap and its "window gave no row" LOUD.
 
-No network: the transport (``_get``) is faked and sockets are refused.
+No network: the transport (``_get``) is faked, or (for the 403 bodies) urllib's own HTTPS
+handler is, and sockets are refused.
 """
 from __future__ import annotations
 
+import io
 import json
 import socket
 import urllib.error
+import urllib.request
 from email.message import Message
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Optional
 
 import pandas as pd
@@ -52,9 +61,36 @@ def _hermetic(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(ad, "SNAP_DATE", "2026-12-14")
 
 
+# What SEC's storage answers for an object it does not have: a 403 carrying S3's AccessDenied
+# error document (the shape S3 returns; the ids here are placeholders).
+S3_ACCESS_DENIED = (b'<?xml version="1.0" encoding="UTF-8"?>\n<Error><Code>AccessDenied</Code>'
+                    b"<Message>Access Denied</Message><RequestId>0000000000000000</RequestId>"
+                    b"<HostId>placeholder</HostId></Error>")
+# SEC refusing the CLIENT. The phrase is the one the Archives host's refusal page carries
+# (.claude/agent-memory/ml-architect/reference_sec_edgar_access_quirks.md); the page around
+# it is built here, its phrase put past a long head, and it echoes a user agent — none of
+# which may reach the record.
+UNDECLARED_PAGE = (b"<!DOCTYPE html PUBLIC \"-//W3C//DTD XHTML 1.0 Transitional//EN\">\n<html>"
+                   b"<head><title>SEC.gov | Request Rate Threshold Exceeded</title><style>"
+                   + b"p { margin: 0 }\n" * 60 + b"</style></head><body><h1>Your Request "
+                   b"Originates from an Undeclared Automated Tool</h1><p>user agent: "
+                   b"x-client probe@example.com</p></body></html>")
+AKAMAI_PAGE = (b"<HTML><HEAD>\n<TITLE>Access Denied</TITLE>\n</HEAD><BODY>\n<H1>Access Denied"
+               b"</H1>\nYou don't have permission to access this on this server.</BODY></HTML>")
+
+
+def _http_error(url: str, code: int, body: bytes) -> urllib.error.HTTPError:
+    return urllib.error.HTTPError(url, code, "Forbidden", Message(), io.BytesIO(body))
+
+
 def _missing(url: str) -> urllib.error.HTTPError:
     """What SEC's storage answers for an object it does not have."""
-    return urllib.error.HTTPError(url, 403, "Forbidden", Message(), None)
+    return _http_error(url, 403, S3_ACCESS_DENIED)
+
+
+def _refused(url: str = "u") -> urllib.error.HTTPError:
+    """SEC refusing the client."""
+    return _http_error(url, 403, UNDECLARED_PAGE)
 
 
 def _rows(raw: bytes, source: str) -> list[dict]:
@@ -172,8 +208,10 @@ def _receipt(root: Path) -> dict:
 
 
 def _bdays(first: str, last: str) -> list[str]:
-    return [f"{d:%Y%m%d}" for d in pd.bdate_range(first, last)
-            if d.strftime("%Y-%m-%d") not in {"2026-11-26", "2026-12-25"}]
+    """EDGAR business days (weekdays less US federal holidays) as YYYYMMDD."""
+    from pandas.tseries.holiday import USFederalHolidayCalendar
+    closed = set(USFederalHolidayCalendar().holidays(first, last))
+    return [f"{d:%Y%m%d}" for d in pd.bdate_range(first, last) if d not in closed]
 
 
 # --------------------------------------------------------------------------------------- #
@@ -236,7 +274,7 @@ def test_the_1207_json_alone_yields_the_8k_and_form4_rows(tmp_path, monkeypatch)
     assert len(four) == 12 and set(four["date_filed"]) == {"20261207"}, line4
     assert set(four["index_source"]) == {"json"} and "2026-12-07: json ok" in line4
     # the form file was never needed for 12-07, and the run day itself is not posted yet
-    assert "2026-12-08: json HTTP 403, form HTTP 403" in line4, line4
+    assert "2026-12-08: json HTTP 403 missing, form HTTP 403 missing" in line4, line4
 
 
 # --------------------------------------------------------------------------------------- #
@@ -255,15 +293,17 @@ def test_every_day_asked_says_what_each_source_answered(tmp_path, monkeypatch):
                   fail={"index.20261208.json": [TimeoutError("read"), TimeoutError("read")]})
     line = _pull_8k(monkeypatch, tmp_path, sec, as_of="2026-12-10", days_back=8)
     for said in ("2026-12-09: json ok",
-                 "2026-12-08: json TimeoutError x2, form HTTP 403",
-                 "2026-12-07: json unusable (JSONDecodeError), form HTTP 403",
+                 "2026-12-08: json TimeoutError x2, form HTTP 403 missing",
+                 "2026-12-07: json unusable (JSONDecodeError), form HTTP 403 missing",
                  "2026-12-04: json ok",
-                 "2026-12-03: json HTTP 403, form ok"):
+                 "2026-12-03: json HTTP 403 missing, form ok"):
         assert said in line, (said, line)
     answers = _receipt(tmp_path)["index_answers"]
-    assert answers["2026-12-08"] == ["json TimeoutError x2", "form HTTP 403"]
-    assert answers["2026-12-03"][0] == "json HTTP 403" and answers["2026-12-03"][1].startswith(
-        "form ok (")
+    assert answers["2026-12-08"] == ["json TimeoutError x2", "form HTTP 403 missing"]
+    assert answers["2026-12-03"][0] == "json HTTP 403 missing" and answers["2026-12-03"][
+        1].startswith("form ok (")
+    # neither a transient failure nor a block page is "not published", a later day served
+    assert _receipt(tmp_path)["index_not_published"] == [] and "not published" not in line
     assert answers["2026-12-07"][0].startswith("json unusable (JSONDecodeError: ")
     assert _receipt(tmp_path)["index_sources"] == {
         "2026-12-09": "json", "2026-12-04": "json", "2026-12-03": "form"}
@@ -271,7 +311,7 @@ def test_every_day_asked_says_what_each_source_answered(tmp_path, monkeypatch):
     # BLANK, the old feed's word for "a block page or a format change"
     assert _receipt(tmp_path)["index_missing"] == ["2026-12-08"]
     assert _receipt(tmp_path)["index_ok"]["2026-12-07"] == 0
-    # a 403 (SEC does not have it) is asked once; a timeout is asked twice
+    # a 403 is asked once (here SEC does not have the file); a timeout is asked twice
     asked = sec.asked
     assert sum(u.endswith("form.20261208.idx") for u in asked) == 1
     assert sum(u.endswith("index.20261203.json") for u in asked) == 1
@@ -319,11 +359,11 @@ def test_no_source_at_all_is_failed_with_every_answer(tmp_path, monkeypatch):
                     as_of="2026-12-14", days_back=5)
     assert line.startswith("edgar_8k: FAILED (no usable EDGAR daily index in 5d: missing "
                            "['2026-12-11', '2026-12-10']"), line
-    assert ("2026-12-11: json HTTP 403, form HTTP 403 | "
-            "2026-12-10: json HTTP 403, form HTTP 403") in line, line
+    assert ("2026-12-11: json HTTP 403 missing, form HTTP 403 missing | "
+            "2026-12-10: json HTTP 403 missing, form HTTP 403 missing") in line, line
     line4 = _pull_4(monkeypatch, tmp_path, FakeSec(), as_of="2026-12-14")
     assert line4.startswith("form4: 0 rows across 5d") and "LOUD" in line4, line4
-    assert "2026-12-11: json HTTP 403, form HTTP 403" in line4, line4
+    assert "2026-12-11: json HTTP 403 missing, form HTTP 403 missing" in line4, line4
 
 
 # --------------------------------------------------------------------------------------- #
@@ -390,8 +430,13 @@ def test_the_gap_since_1204_is_recovered_marked_and_never_back_dated(tmp_path, m
 
 def test_an_interior_hole_is_recovered_not_only_the_days_after_the_newest(tmp_path,
                                                                           monkeypatch):
+    """The hole: 12-02's JSON timed out twice on the first run (a transient failure — a
+    day SEC answered "missing" for while serving 12-03 would be NOT PUBLISHED instead)."""
     held = {d: _redate(JSON_1207, d) for d in ("20261201", "20261203")}
-    _pull_4(monkeypatch, tmp_path, FakeSec(json_days=held), as_of="2026-12-04", days_back=4)
+    first = FakeSec(json_days={**held, "20261202": _redate(JSON_1207, "20261202")},
+                    fail={"index.20261202.json": [TimeoutError("read"), TimeoutError("read")]})
+    _pull_4(monkeypatch, tmp_path, first, as_of="2026-12-04", days_back=4)
+    assert set(_form4(tmp_path)["date_filed"]) == {"20261201", "20261203"}
     sec = FakeSec(json_days={**held, "20261202": _redate(JSON_1207, "20261202"),
                              **{d: _redate(JSON_1207, d) for d in _bdays("2026-12-04",
                                                                          "2026-12-11")}})
@@ -505,6 +550,215 @@ def test_an_archive_written_before_t431_appends_and_keeps_its_rows(tmp_path, mon
     old = four[four["date_filed"] == "20261204"]
     assert old["index_source"].isna().all() and old["recovered"].isna().all()
     assert set(four.loc[four["date_filed"] == "20261207", "index_source"]) == {"json"}
+
+
+# --------------------------------------------------------------------------------------- #
+# Review round 2 (2026-12-13)
+# --------------------------------------------------------------------------------------- #
+class _HttpResp(io.BytesIO):
+    """A response as urllib's HTTPS handler returns it; urllib's own error processor turns
+    a 403/404 into the HTTPError the archiver sees, carrying this body."""
+
+    def __init__(self, url: str, code: int, body: bytes) -> None:
+        super().__init__(body)
+        self.url, self.code, self.status, self.msg = url, code, code, "Forbidden"
+        self.headers = Message()
+
+    def info(self) -> Message:
+        return self.headers
+
+    def geturl(self) -> str:
+        return self.url
+
+
+@pytest.mark.parametrize("code, body, said, kind", [
+    (403, S3_ACCESS_DENIED, "HTTP 403 missing", "missing"),
+    (404, b"<html>Not Found</html>", "HTTP 404 missing", "missing"),
+    (403, UNDECLARED_PAGE, "HTTP 403 REFUSED (Undeclared Automated Tool)", "refused"),
+    (403, AKAMAI_PAGE, "HTTP 403 REFUSED (Access Denied)", "refused"),
+    (403, b"", "HTTP 403 REFUSED (an empty body)", "refused"),
+    (403, b"<html>no</html>", "HTTP 403 REFUSED (an unrecognised body)", "refused"),
+], ids=["s3_access_denied", "404", "undeclared_tool", "akamai", "empty", "unrecognised"])
+def test_1_a_real_403_says_whether_sec_lacks_the_file_or_refused_the_client(
+        monkeypatch, code, body, said, kind):
+    """Through the REAL transport (_get -> core/sec_http.fetch -> urllib) with only the
+    HTTPS handler's socket step faked: urllib raises the HTTPError itself."""
+    asked: list[str] = []
+
+    def https_open(self, req):  # noqa: ANN001
+        asked.append(req.full_url)
+        return _HttpResp(req.full_url, code, body)
+    monkeypatch.setattr(urllib.request.HTTPSHandler, "https_open", https_open)
+    day = ad._read_daily_index(pd.Timestamp("2026-12-24"), ad._FORMS_8K, timeout=5)
+    assert day.answers == [f"json {said}", f"form {said}"], asked
+    assert day.kinds == [kind, kind] and day.all_missing is (kind == "missing")
+    assert len(asked) == 2                                    # a 403/404: asked once each
+    assert "@" not in json.dumps([day.answers, day.details])  # nothing the page echoes
+
+
+def test_1_a_refused_day_is_said_and_never_counts_as_not_published(tmp_path, monkeypatch):
+    sec = FakeSec(json_days={d: _redate(JSON_1207, d) for d in ("20261208", "20261210")},
+                  fail={"index.20261209.json": [_refused()]})
+    line = _pull_8k(monkeypatch, tmp_path, sec, as_of="2026-12-11", days_back=4)
+    said = ["json HTTP 403 REFUSED (Undeclared Automated Tool)", "form HTTP 403 missing"]
+    assert "2026-12-09: " + ", ".join(said) in line, line
+    rec = _receipt(tmp_path)
+    assert rec["index_answers"]["2026-12-09"] == said
+    # a later day (12-10) was served, but SEC refused one source: missing, never closed
+    assert rec["index_missing"] == ["2026-12-09"] and rec["index_not_published"] == []
+    assert line.startswith("edgar_8k: PARTIAL (recent index missing or blank: "
+                           "['2026-12-09'])") and "not published" not in line, line
+    assert "@" not in line and "@" not in json.dumps(rec)
+
+
+def test_2_a_body_mostly_dated_another_day_is_unusable_for_the_day_asked(monkeypatch):
+    """Another day's file (a stale copy, a misplaced one) is never read as the day asked —
+    whichever source it is. The real 12-07 JSON's own off-date rows are a minority."""
+    n_json = len(json.loads(JSON_1207))
+    n_form = len(_rows(FORM_1204, "form"))
+    sec = FakeSec(json_days={"20261208": JSON_1207, "20261207": JSON_1207},
+                  form_days={"20261209": FORM_1204})
+    monkeypatch.setattr(ad, "_get", sec.get)
+    day = ad._read_daily_index(pd.Timestamp("2026-12-08"), ad._FORMS_8K, timeout=5)
+    assert day.rows is None and day.answers == [
+        f"json unusable (only 0 of {n_json} rows dated 2026-12-08)", "form HTTP 403 missing"]
+    day = ad._read_daily_index(pd.Timestamp("2026-12-09"), ad._FORMS_4, timeout=5)
+    assert day.rows is None and day.answers == [
+        "json HTTP 403 missing", f"form unusable (only 0 of {n_form} rows dated 2026-12-09)"]
+    off = sum(r["dateFiled"] != "20261207" for r in json.loads(JSON_1207))
+    assert 0 < off < n_json / 2                                # the real file's own mix
+    day = ad._read_daily_index(pd.Timestamp("2026-12-07"), ad._FORMS_8K, timeout=5)
+    assert day.answers == ["json ok"] and day.source == "json"
+
+
+@pytest.mark.parametrize("on_day, usable", [(20, True), (19, False)])
+def test_2_the_on_day_share_is_half_of_all_rows(monkeypatch, on_day, usable):
+    objs = json.loads(_redate(JSON_1207, "20261208"))
+    assert len(objs) == 39                                     # half is 19.5
+    body = json.dumps([{**o, "dateFiled": "20261208" if i < on_day else "20261207"}
+                       for i, o in enumerate(objs)]).encode()
+    monkeypatch.setattr(ad, "_get", FakeSec(json_days={"20261208": body}).get)
+    day = ad._read_daily_index(pd.Timestamp("2026-12-08"), ad._FORMS_4, timeout=5)
+    assert (f"json unusable (only {on_day} of 39 rows dated 2026-12-08)" in day.answers) \
+        is not usable, day.answers
+
+
+def _closure_sec(until: str) -> FakeSec:
+    """SEC around Christmas 2026 had it NOT published Christmas Eve: the JSON of every EDGAR
+    business day from 12-21 to ``until`` but 12-24 (a 403 'missing' for both files)."""
+    return FakeSec(json_days={d: _redate(JSON_1207, d) for d in _bdays("2026-12-21", until)
+                              if d != "20261224"})
+
+
+def test_3_a_day_sec_did_not_publish_is_said_never_partial_and_not_asked_again(
+        tmp_path, monkeypatch):
+    uni = _closure_sec("2027-01-19").universe
+    _pull_8k(monkeypatch, tmp_path, _closure_sec("2026-12-23"), as_of="2026-12-24",
+             universe=uni)
+    # 12-28: the window is 12-24 alone and no later day is served — FAILED, as before
+    line = _pull_8k(monkeypatch, tmp_path, _closure_sec("2026-12-24"), as_of="2026-12-28",
+                    universe=uni)
+    assert line.startswith("edgar_8k: FAILED (no usable EDGAR daily index") and \
+        "not published" not in line, line
+    # 12-29: 12-28 is served, so 12-24 (every source missing) is recorded, not PARTIAL
+    line = _pull_8k(monkeypatch, tmp_path, _closure_sec("2026-12-28"), as_of="2026-12-29",
+                    universe=uni)
+    assert line.startswith("edgar_8k: +"), line
+    assert f"{ad.EDGAR_NOT_PUBLISHED}: ['2026-12-24']" in line, line
+    rec = _receipt(tmp_path)
+    assert rec["index_not_published"] == ["2026-12-24"] and rec["index_missing"] == []
+    assert rec["reach_back"]["still_missing"] == [] and rec["ok"] is True
+    # 12-30: not asked again
+    sec = _closure_sec("2026-12-29")
+    line = _pull_8k(monkeypatch, tmp_path, sec, as_of="2026-12-30", universe=uni)
+    assert line.startswith("edgar_8k: +") and "20261224" not in str(sec.asked), line
+    # 2027-01-20: 12-24 is the day just past the 15-business-day reach — not given up
+    sec = _closure_sec("2027-01-19")
+    line = _pull_8k(monkeypatch, tmp_path, sec, as_of="2027-01-20", universe=uni)
+    assert line.startswith("edgar_8k: +") and "given up" not in line, line
+    assert "20261224" not in str(sec.asked)
+
+
+def test_3_form4_never_cries_loud_three_weeks_after_a_day_sec_did_not_publish(
+        tmp_path, monkeypatch):
+    _pull_4(monkeypatch, tmp_path, _closure_sec("2026-12-23"), as_of="2026-12-24")
+    line4 = _pull_4(monkeypatch, tmp_path, _closure_sec("2026-12-28"), as_of="2026-12-29")
+    # Christmas (in the Form 4 window) and Christmas Eve (reached back for) are both closed
+    assert f"{ad.EDGAR_NOT_PUBLISHED}: ['2026-12-25', '2026-12-24']" in line4, line4
+    assert not line4.endswith("LOUD"), line4
+    receipt = json.loads((tmp_path / ad.EDGAR_FORM4_RECEIPT).read_text())
+    assert receipt["index_not_published"] == ["2026-12-24", "2026-12-25"]
+    sec = _closure_sec("2027-01-19")
+    line4 = _pull_4(monkeypatch, tmp_path, sec, as_of="2027-01-20")
+    assert "GAVE UP" not in line4 and not line4.endswith("LOUD"), line4
+    assert "20261224" not in str(sec.asked)
+
+
+def test_4_the_form4_pull_stops_at_its_wall_clock_cap(tmp_path, monkeypatch):
+    """The only bound on a reach of 15 business days plus the window."""
+    every = {d: _redate(JSON_1207, d) for d in _bdays("2026-11-02", "2026-12-11")}
+    _pull_4(monkeypatch, tmp_path, FakeSec(json_days={"20261102": every["20261102"]}),
+            as_of="2026-11-03", days_back=2)
+    sec = FakeSec(json_days=every)
+    clock = {"t": 0.0}
+
+    def get(url: str, timeout: float = 90) -> bytes:
+        clock["t"] += 50.0                               # each request: 50 s of the 240 s
+        return sec.get(url, timeout)
+    monkeypatch.setattr(ad, "time", SimpleNamespace(monotonic=lambda: clock["t"],
+                                                    sleep=lambda s: None))
+    monkeypatch.setattr(ad, "_get", get)
+    with _out_dir_under_root(ad, tmp_path):
+        line4 = ad.pull_form4_index(as_of="2026-12-14")
+    asked = sum("/daily-index/" in u for u in sec.asked)
+    # 12-14 (two 403s), 12-11, 12-10, 12-09: the clock reads 250 s before the next day. The
+    # plan was 16 days (the window's 3 and 13 reached back for, 11-20 .. 12-09).
+    assert asked == 5, (asked, line4)
+    assert line4.count("not asked (time budget spent)") == 12, line4
+    assert set(_form4(tmp_path)["date_filed"]) == {"20261102", "20261211", "20261210",
+                                                   "20261209"}
+
+
+def test_5_a_carried_day_older_than_the_reach_leaves_the_carry_and_is_given_up(
+        tmp_path, monkeypatch):
+    _pull_8k(monkeypatch, tmp_path, FakeSec(json_days={"20261204": JSON_1204}),
+             as_of="2026-12-07", universe=_outage_sec().universe)
+    rec = _receipt(tmp_path)
+    # 11-19 is the day just past the reach of a 12-14 run; 11-02 is far past it
+    rec["index_unfinished"] = ["2026-11-02", "2026-11-19", "2026-12-08"]
+    (tmp_path / ad.EDGAR_8K_RECEIPT).write_text(json.dumps(rec))
+    sec = _outage_sec()
+    line = _pull_8k(monkeypatch, tmp_path, sec, as_of="2026-12-14")
+    assert _receipt(tmp_path)["index_unfinished"] == [], line
+    assert "asked again next run" not in line, line
+    assert "2026-11-19 (and any older day the panel does not hold) is given up" in line, line
+    assert "given up, never asked again: ['2026-11-02']" in line, line
+    assert not {"20261102", "20261119"} & set(sec.days_asked("json"))
+
+
+def test_6_a_form4_window_that_gave_no_row_is_loud(tmp_path, monkeypatch):
+    _pull_4(monkeypatch, tmp_path, FakeSec(json_days={"20261204": JSON_1204}),
+            as_of="2026-12-07")
+    gap_only = FakeSec(json_days={d: _redate(JSON_1207, d) for d in _bdays("2026-12-07",
+                                                                         "2026-12-09")})
+    line4 = _pull_4(monkeypatch, tmp_path, gap_only, as_of="2026-12-14")
+    assert line4.startswith("form4: archived 36 filings"), line4
+    assert ("the 5d window gave no row (missing ['2026-12-14', '2026-12-11', '2026-12-10'])"
+            in line4) and line4.endswith("— LOUD") and "GAVE UP" not in line4, line4
+
+
+def test_6_an_unreadable_receipt_is_said_in_the_line(tmp_path, monkeypatch):
+    sec = FakeSec(json_days={"20261207": JSON_1207})
+    tmp_path.mkdir(exist_ok=True)
+    (tmp_path / ad.EDGAR_8K_RECEIPT).write_text("{not json")
+    (tmp_path / ad.EDGAR_FORM4_RECEIPT).write_text("{not json")
+    line = _pull_8k(monkeypatch, tmp_path, sec, as_of="2026-12-08", days_back=2)
+    assert "the last receipt is unreadable (JSONDecodeError)" in line, line
+    line4 = _pull_4(monkeypatch, tmp_path, sec, as_of="2026-12-08", days_back=2)
+    assert "the last receipt is unreadable (JSONDecodeError)" in line4, line4
+    # and the next run reads the receipt this one wrote
+    assert "unreadable" not in _pull_8k(monkeypatch, tmp_path, sec, as_of="2026-12-08",
+                                        days_back=2)
 
 
 @pytest.mark.parametrize("day, quarter", [("2026-12-07", 4), ("2026-10-01", 4),
