@@ -1551,8 +1551,11 @@ def pull_form4_index(days_back: int = 5, *, as_of: str | None = None) -> str:
     try:
         t0 = time.monotonic()
         today = pd.Timestamp(as_of or pd.Timestamp.now()).normalize()
-        window = [today - pd.Timedelta(days=i) for i in range(days_back)]
-        window = [d for d in window if d.weekday() < 5]   # no dissemination on weekends
+        # The days_back calendar days ENDING today (today included, as before T-431), on the
+        # EDGAR business-day calendar the 8-K window and the reach-back use: no weekend and no
+        # federal holiday — EDGAR publishes no index on one, so a holiday is never asked, never
+        # missing and never recorded as not published.
+        window = _edgar_business_days_through(today, days_back)
         path = OUT_DIR / EDGAR_FORM4_INDEX
         _, closed_before, receipt_note = _receipt_carry(OUT_DIR / EDGAR_FORM4_RECEIPT)
         closed = {pd.Timestamp(d) for d in closed_before}
@@ -1739,6 +1742,12 @@ def _edgar_business_days(today: pd.Timestamp, days_back: int) -> list[pd.Timesta
     closed = set(USFederalHolidayCalendar().holidays(first - pd.Timedelta(days=7), today))
     days = pd.date_range(first, today - pd.Timedelta(days=1), freq="D") if first < today else []
     return [d for d in reversed(list(days)) if d.weekday() < 5 and d not in closed]
+
+
+def _edgar_business_days_through(today: pd.Timestamp, days_back: int) -> list[pd.Timestamp]:
+    """The EDGAR business days among the ``days_back`` calendar days ENDING ``today`` (today
+    included), newest first: the Form 4 window, on _edgar_business_days's calendar."""
+    return _edgar_business_days(today + pd.Timedelta(days=1), days_back + 1)
 
 
 # --- T-431 (2026-12-13): the EDGAR daily index, from either file SEC publishes ------------ #
