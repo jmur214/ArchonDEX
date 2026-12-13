@@ -57,6 +57,18 @@ Round 2 (fresh-context review, six MINOR findings, all fixed on the branch):
 - Surviving-mutant lesson again: `late = set(reach.ask) | closed` — the `| closed` only matters when
   the recorded day sits INSIDE the next run's normal window; a test that reaches back for it cannot
   see it. Parametrize such locks over BOTH paths that can ask the day, and assert which path asked.
+
+Round 4 (delta review APPROVE, MINORs):
+- TWO CALENDARS IN ONE PULL lie: the Form 4 window counted calendar weekdays (holidays in) while the
+  reach-back counted EDGAR business days, so Christmas was recorded "not published" and the line said
+  "asked again" on runs that never asked it. Every day list in one consumer must come from ONE calendar
+  (`_edgar_business_days`; the Form 4 window = `_edgar_business_days_through`, today included — kept its
+  calendar-day span so the "5d" labels stay true). My round-3 test had LOCKED the bug as expected.
+- A recorded day can read as HELD or as older than the archive (a fresh archive whose first run recorded
+  it; rows filed that day arriving in a later day's index) — the `d in closed` term is the only thing
+  that re-asks it. Bounds on an error body (bytes cap, time deadline) need their own locks: a dripping
+  fake fp through a real `HTTPError` + the module-`time` fake clock; `read1(0)` returning b"" makes
+  "drop the loop's byte condition" an EQUIVALENT mutant (the read size still caps it).
 - The reviewer's surviving mutants were all unlocked branches (Form 4 time cap, carry prune, window
   LOUD), and the prune hid a real bug: it kept the day just past the reach while the line said "asked
   again". Lock every cap/prune/LOUD branch with its own test when it is written.
