@@ -135,8 +135,12 @@ def test_the_8k_feed_and_the_body_fetch_ask_sec_hosts_only(monkeypatch, tmp_path
     monkeypatch.setattr(m, "_edgar_cik_map", lambda uni, today: ({1000: "ACME"}, 1.0))
     m.pull_8k_items(["ACME"], as_of="2026-09-17")
     eb.fetch_8k_text(1000, "0000001000-26-000001", primary_document="d.htm")
-    # three business-day indexes in the window + one filing body
-    assert len(seen) == 4 and all(m._is_sec_host(u) for u, _ in seen), seen
+    # three business days in the window, each asked for its JSON index and then (T-431: the
+    # stub's "{}" is no index) its form file, + one filing body. The failure message names
+    # URLs only: the user agents carry the contact address.
+    urls = [u for u, _ in seen]
+    assert len(seen) == 7 and all(m._is_sec_host(u) for u in urls), urls
+    assert sum("/daily-index/" in u for u in urls) == 6, urls
     assert all("@" in ua for _, ua in seen)            # SEC's policy: the declared contact
 
 

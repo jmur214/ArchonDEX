@@ -1,0 +1,518 @@
+"""T-431 (2026-12-13): SEC stopped publishing the daily FORM index after 2026-12-04.
+
+From 12-07 the EDGAR daily-index folder holds ``index.YYYYMMDD.json`` (and
+``company.YYYYMMDD.idx``); a request for the missing ``form.YYYYMMDD.idx`` answers HTTP 403.
+The 8-K feed and the Form 4 archive read only the form file, so both archived nothing from
+12-07, and the 403 was discarded. These locks drive both consumers through a fake SEC that
+serves TRIMMED REAL FILES (tests/fixtures/t431_edgar_index/, see its README entry):
+
+  * both ways — on 2026-12-04 (the one day SEC published both) the JSON path and the form
+    path give identical frames, and identical archives, for each consumer;
+  * the 12-07 JSON alone (the form file 403) yields the 8-K and Form 4 rows;
+  * every day asked says what each source answered; a 403/404 is asked once, a transient
+    failure twice;
+  * the self-heal: days the archive does not hold within 15 business days are asked again,
+    rows recovered that way say so (``recovered``), are never back-dated, and a gap older
+    than the reach is reported as given up; days a truncated run left unfinished are
+    carried in the receipt and asked again.
+
+No network: the transport (``_get``) is faked and sockets are refused.
+"""
+from __future__ import annotations
+
+import json
+import socket
+import urllib.error
+from email.message import Message
+from pathlib import Path
+from typing import Optional
+
+import pandas as pd
+import pytest
+
+import scripts.archive_altdata_t136 as ad
+from paper_trader.altdata_archive import _out_dir_under_root
+
+FIX = Path(__file__).parent / "fixtures" / "t431_edgar_index"
+FORM_1204 = (FIX / "form.20261204.idx").read_bytes()
+JSON_1204 = (FIX / "index.20261204.json").read_bytes()
+JSON_1207 = (FIX / "index.20261207.json").read_bytes()
+
+
+def _refuse(*_a: object, **_k: object) -> None:
+    raise OSError("network refused by the T-431 locks")
+
+
+@pytest.fixture(autouse=True)
+def _hermetic(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(socket.socket, "connect", _refuse)
+    monkeypatch.setattr(socket, "create_connection", _refuse)
+    monkeypatch.setattr(socket, "getaddrinfo", _refuse)
+    monkeypatch.setattr(ad, "EDGAR_8K_RATE_SLEEP_S", 0.0)
+    monkeypatch.setattr(ad, "SNAP_DATE", "2026-12-14")
+
+
+def _missing(url: str) -> urllib.error.HTTPError:
+    """What SEC's storage answers for an object it does not have."""
+    return urllib.error.HTTPError(url, 403, "Forbidden", Message(), None)
+
+
+def _rows(raw: bytes, source: str) -> list[dict]:
+    """(cik, accession, form, date) for every row of a fixture body (none for a body that
+    is not an index: the fake serves those too)."""
+    if source == "json":
+        try:
+            return [{"cik": int(r["cik"]), "acc": r["fileName"].rsplit("/", 1)[1][:-4],
+                     "form": r["formType"], "date": r["dateFiled"]} for r in json.loads(raw)]
+        except (ValueError, TypeError, KeyError, IndexError):
+            return []
+    out = []
+    for line in raw.decode("latin-1").splitlines():
+        p = line.split()
+        if len(p) >= 5 and p[-3].isdigit() and p[-1].startswith("edgar/"):
+            out.append({"cik": int(p[-3]), "acc": p[-1].rsplit("/", 1)[1][:-4],
+                        "form": p[0], "date": p[-2]})
+    return out
+
+
+def _redate(raw: bytes, day: str, ciks: Optional[set[int]] = None) -> bytes:
+    """The 12-07 JSON as if SEC had published it for ``day`` (YYYYMMDD): dates re-stamped
+    and each accession re-numbered `<filer agent>-<MM>-<DD><nnnn>` (one number per original
+    accession, so a filing listed under two CIKs keeps one), so every day holds its own
+    filings. ``ciks`` keeps only those filers."""
+    out: list[dict] = []
+    renum: dict[str, str] = {}
+    for r in json.loads(raw):
+        if ciks is not None and int(r["cik"]) not in ciks:
+            continue
+        acc = r["fileName"].rsplit("/", 1)[1][:-4]
+        new = renum.setdefault(acc, f"{acc[:10]}-{day[4:6]}-{day[6:8]}{len(renum):04d}")
+        out.append({**r, "dateFiled": day,
+                    "fileName": r["fileName"].replace(acc, new),
+                    "url": r["url"].replace(acc, new)})
+    return json.dumps(out).encode()
+
+
+class FakeSec:
+    """SEC as the archiver sees it: per-day JSON and form bodies (anything else is a 403),
+    the ticker map, and one submissions document per CIK built from every row it serves.
+    ``fail[url_suffix]`` raises its exceptions, in order, before the URL is served."""
+
+    def __init__(self, json_days: Optional[dict[str, bytes]] = None,
+                 form_days: Optional[dict[str, bytes]] = None,
+                 fail: Optional[dict[str, list[BaseException]]] = None) -> None:
+        self.json_days = dict(json_days or {})
+        self.form_days = dict(form_days or {})
+        self.fail = {k: list(v) for k, v in (fail or {}).items()}
+        self.asked: list[str] = []
+        rows = ([r for b in self.json_days.values() for r in _rows(b, "json")]
+                + [r for b in self.form_days.values() for r in _rows(b, "form")])
+        self.subs: dict[int, list[dict]] = {}
+        for r in rows:
+            if all(r["acc"] != x["acc"] for x in self.subs.get(r["cik"], [])):
+                self.subs.setdefault(r["cik"], []).append(r)
+        self.eightk_ciks = sorted({r["cik"] for r in rows if r["form"] == "8-K"})
+        self.universe = [f"T{c}" for c in self.eightk_ciks]
+
+    def get(self, url: str, timeout: float = 90) -> bytes:
+        assert ad._is_sec_host(url), url
+        self.asked.append(url)
+        for suffix, errs in self.fail.items():
+            if url.endswith(suffix) and errs:
+                raise errs.pop(0)
+        if url.endswith("/files/company_tickers.json"):
+            return json.dumps({str(i): {"cik_str": c, "ticker": f"T{c}", "title": f"T{c}"}
+                               for i, c in enumerate(self.eightk_ciks)}).encode()
+        name = url.rsplit("/", 1)[1]
+        if "/daily-index/" in url and name.startswith("index.") and name[6:14] in self.json_days:
+            return self.json_days[name[6:14]]
+        if "/daily-index/" in url and name.startswith("form.") and name[5:13] in self.form_days:
+            return self.form_days[name[5:13]]
+        if "/submissions/CIK" in url:
+            got = self.subs.get(int(url.rsplit("CIK", 1)[1][:10]), [])
+            return json.dumps({"filings": {"recent": {
+                "accessionNumber": [r["acc"] for r in got],
+                "filingDate": [f"{r['date'][:4]}-{r['date'][4:6]}-{r['date'][6:]}" for r in got],
+                "acceptanceDateTime": ["2026-12-04T16:05:00.000Z"] * len(got),
+                "form": [r["form"] for r in got], "items": ["8.01"] * len(got),
+                "primaryDocument": ["d.htm"] * len(got)}}}).encode()
+        raise _missing(url)
+
+    def days_asked(self, source: str) -> list[str]:
+        pre = "index." if source == "json" else "form."
+        return sorted({u.rsplit("/", 1)[1][len(pre):len(pre) + 8] for u in self.asked
+                       if "/daily-index/" in u and u.rsplit("/", 1)[1].startswith(pre)})
+
+
+def _pull_8k(monkeypatch: pytest.MonkeyPatch, root: Path, sec: FakeSec, as_of: str,
+             universe: Optional[list[str]] = None, **kw) -> str:
+    monkeypatch.setattr(ad, "_get", sec.get)
+    with _out_dir_under_root(ad, root):
+        return ad.pull_8k_items(sec.universe if universe is None else universe,
+                                as_of=as_of, **kw)
+
+
+def _pull_4(monkeypatch: pytest.MonkeyPatch, root: Path, sec: FakeSec, as_of: str,
+            days_back: int = 5) -> str:
+    monkeypatch.setattr(ad, "_get", sec.get)
+    with _out_dir_under_root(ad, root):
+        return ad.pull_form4_index(days_back=days_back, as_of=as_of)
+
+
+def _panel(root: Path) -> pd.DataFrame:
+    return pd.read_parquet(root / ad.EDGAR_8K_PANEL)
+
+
+def _form4(root: Path) -> pd.DataFrame:
+    return pd.read_parquet(root / ad.EDGAR_FORM4_INDEX)
+
+
+def _receipt(root: Path) -> dict:
+    return json.loads((root / ad.EDGAR_8K_RECEIPT).read_text())
+
+
+def _bdays(first: str, last: str) -> list[str]:
+    return [f"{d:%Y%m%d}" for d in pd.bdate_range(first, last)
+            if d.strftime("%Y-%m-%d") not in {"2026-11-26", "2026-12-25"}]
+
+
+# --------------------------------------------------------------------------------------- #
+# Both ways, on the real 2026-12-04 files
+# --------------------------------------------------------------------------------------- #
+def test_on_1204_the_json_and_the_form_file_give_the_same_8k_frame():
+    by_json = ad._index_8k_frame(ad._json_index_rows(JSON_1204, ad._FORMS_8K))
+    by_form = ad._parse_form_index_8k(FORM_1204.decode("latin-1"))
+    pd.testing.assert_frame_equal(by_json, by_form)
+    want = {r["acc"] for r in _rows(JSON_1204, "json") if r["form"] == "8-K"}
+    assert len(by_json) == len(want) == 8 and set(by_json["accession"]) == want
+    amended = {r["acc"] for r in _rows(JSON_1204, "json") if r["form"] == "8-K/A"}
+    assert amended and not amended & set(by_json["accession"])        # 8-K/A excluded
+
+
+def test_on_1204_the_json_and_the_form_file_give_the_same_form4_frame():
+    by_json = ad._form4_frame(ad._json_index_rows(JSON_1204, ad._FORMS_4))
+    by_form = ad._form4_frame(ad._form_index_rows(FORM_1204.decode("latin-1"), ad._FORMS_4))
+    pd.testing.assert_frame_equal(by_json, by_form)
+    assert len(by_json) == 16 and set(by_json["form_type"]) == {"4"}   # 4/A excluded
+    # the one name longer than the form file's 60-character column reads the same both ways
+    long = by_json[by_json["cik"] == "1558786"]["company"]
+    assert list(long) == ["Trust dated 9/28/2000 between Alfred M. Rankin, Jr., as Trus"]
+    full = [r["companyName"] for r in json.loads(JSON_1204) if r["cik"] == "1558786"]
+    assert len(full[0]) > 60                                           # the JSON has it whole
+
+
+def test_on_1204_each_archive_is_the_same_whichever_file_served_it(tmp_path, monkeypatch):
+    by = {"json": FakeSec(json_days={"20261204": JSON_1204}),
+          "form": FakeSec(form_days={"20261204": FORM_1204})}
+    for src, sec in by.items():
+        line = _pull_8k(monkeypatch, tmp_path / src, sec, as_of="2026-12-07", days_back=4)
+        assert line.startswith("edgar_8k: +8 new"), line
+        _pull_4(monkeypatch, tmp_path / src, sec, as_of="2026-12-07", days_back=4)
+    p = {s: _panel(tmp_path / s).sort_values("accession").reset_index(drop=True) for s in by}
+    f = {s: _form4(tmp_path / s).sort_values("file_name").reset_index(drop=True) for s in by}
+    assert set(p["json"]["index_source"]) == {"json"} and set(p["form"]["index_source"]) == {"form"}
+    assert set(f["json"]["index_source"]) == {"json"} and set(f["form"]["index_source"]) == {"form"}
+    same = ["fetched_at", "index_source"]
+    pd.testing.assert_frame_equal(p["json"].drop(columns=same), p["form"].drop(columns=same))
+    pd.testing.assert_frame_equal(f["json"].drop(columns=["index_source"]),
+                                  f["form"].drop(columns=["index_source"]))
+    assert len(f["json"]) == 16 and not f["json"]["recovered"].any()
+
+
+# --------------------------------------------------------------------------------------- #
+# The 12-07 JSON alone (the form file 403s)
+# --------------------------------------------------------------------------------------- #
+def test_the_1207_json_alone_yields_the_8k_and_form4_rows(tmp_path, monkeypatch):
+    sec = FakeSec(json_days={"20261207": JSON_1207})
+    line = _pull_8k(monkeypatch, tmp_path, sec, as_of="2026-12-08", days_back=2)
+    want = {r["acc"] for r in _rows(JSON_1207, "json") if r["form"] == "8-K"}
+    assert len(want) == 10 and line.startswith("edgar_8k: +10 new"), line
+    assert "2026-12-07: json ok" in line, line
+    panel = _panel(tmp_path)
+    assert set(panel["accession"]) == want and set(panel["index_source"]) == {"json"}
+    assert _receipt(tmp_path)["index_sources"] == {"2026-12-07": "json"}
+    line4 = _pull_4(monkeypatch, tmp_path, sec, as_of="2026-12-08", days_back=2)
+    four = _form4(tmp_path)
+    assert len(four) == 12 and set(four["date_filed"]) == {"20261207"}, line4
+    assert set(four["index_source"]) == {"json"} and "2026-12-07: json ok" in line4
+    # the form file was never needed for 12-07, and the run day itself is not posted yet
+    assert "2026-12-08: json HTTP 403, form HTTP 403" in line4, line4
+
+
+# --------------------------------------------------------------------------------------- #
+# Every day asked says what each source answered
+# --------------------------------------------------------------------------------------- #
+def test_every_day_asked_says_what_each_source_answered(tmp_path, monkeypatch):
+    """12-03: no JSON (before SEC published one), the form file serves. 12-04: both, the
+    JSON serves. 12-07: a block page instead of JSON, no form file. 12-08: the JSON times
+    out twice, no form file. 12-09: the JSON serves."""
+    block = b"<html><body>Request Rate Threshold Exceeded</body></html>"
+    sec = FakeSec(json_days={"20261204": JSON_1204, "20261207": block,
+                             "20261208": JSON_1207,
+                             "20261209": _redate(JSON_1207, "20261209")},
+                  form_days={"20261203": FORM_1204.replace(b"20261204", b"20261203"),
+                             "20261204": FORM_1204},
+                  fail={"index.20261208.json": [TimeoutError("read"), TimeoutError("read")]})
+    line = _pull_8k(monkeypatch, tmp_path, sec, as_of="2026-12-10", days_back=8)
+    for said in ("2026-12-09: json ok",
+                 "2026-12-08: json TimeoutError x2, form HTTP 403",
+                 "2026-12-07: json unusable (JSONDecodeError), form HTTP 403",
+                 "2026-12-04: json ok",
+                 "2026-12-03: json HTTP 403, form ok"):
+        assert said in line, (said, line)
+    answers = _receipt(tmp_path)["index_answers"]
+    assert answers["2026-12-08"] == ["json TimeoutError x2", "form HTTP 403"]
+    assert answers["2026-12-03"][0] == "json HTTP 403" and answers["2026-12-03"][1].startswith(
+        "form ok (")
+    assert answers["2026-12-07"][0].startswith("json unusable (JSONDecodeError: ")
+    assert _receipt(tmp_path)["index_sources"] == {
+        "2026-12-09": "json", "2026-12-04": "json", "2026-12-03": "form"}
+    # a day no source served is missing; a day whose body held no row (the block page) is
+    # BLANK, the old feed's word for "a block page or a format change"
+    assert _receipt(tmp_path)["index_missing"] == ["2026-12-08"]
+    assert _receipt(tmp_path)["index_ok"]["2026-12-07"] == 0
+    # a 403 (SEC does not have it) is asked once; a timeout is asked twice
+    asked = sec.asked
+    assert sum(u.endswith("form.20261208.idx") for u in asked) == 1
+    assert sum(u.endswith("index.20261203.json") for u in asked) == 1
+    assert sum(u.endswith("index.20261208.json") for u in asked) == 2
+
+
+def test_a_server_error_is_asked_twice_and_served_on_the_second_ask(tmp_path, monkeypatch):
+    err = urllib.error.HTTPError("u", 503, "Unavailable", Message(), None)
+    sec = FakeSec(json_days={"20261207": JSON_1207}, fail={"index.20261207.json": [err]})
+    line = _pull_8k(monkeypatch, tmp_path, sec, as_of="2026-12-08", days_back=2)
+    assert line.startswith("edgar_8k: +10 new") and "2026-12-07: json ok" in line, line
+    assert sum(u.endswith("index.20261207.json") for u in sec.asked) == 2
+
+
+@pytest.mark.parametrize("bad, why", [
+    (b'{"cik": "1"}', "not a list"),
+    (b"[1, 2]", "not an object"),
+    (json.dumps([{"cik": "1", "companyName": "X", "formType": "8-K",
+                  "dateFiled": "20261204"}]).encode(), "no field fileName"),
+    (JSON_1204.replace(b'"dateFiled":"20261204"', b'"dateFiled":"2026-12-04"'), "dateFiled="),
+    (JSON_1204.replace(b'"cik":"2969"', b'"cik":"CIK2969"'), "cik="),
+    (JSON_1204.replace(b"edgar/data/2969/0001193125-26-487753.txt", b"2969/x.htm"), "fileName="),
+], ids=["a_dict", "not_objects", "a_field_renamed", "iso_dates", "cik_text", "file_html"])
+def test_a_json_of_another_shape_is_unusable_on_record_and_the_form_file_is_read(
+        tmp_path, monkeypatch, bad, why):
+    with pytest.raises(ValueError, match=why):
+        ad._json_index_rows(bad, ad._FORMS_8K)
+    sec = FakeSec(json_days={"20261204": bad}, form_days={"20261204": FORM_1204})
+    line = _pull_8k(monkeypatch, tmp_path, sec, as_of="2026-12-07", days_back=4)
+    assert line.startswith("edgar_8k: +8 new"), line
+    assert "2026-12-04: json unusable (ValueError), form ok" in line, line
+    assert set(_panel(tmp_path)["index_source"]) == {"form"}
+
+
+def test_a_json_holding_no_row_of_the_form_is_followed_by_the_form_file(tmp_path, monkeypatch):
+    no_8k = json.dumps([r for r in json.loads(JSON_1204) if r["formType"] != "8-K"]).encode()
+    sec = FakeSec(json_days={"20261204": no_8k}, form_days={"20261204": FORM_1204})
+    line = _pull_8k(monkeypatch, tmp_path, sec, as_of="2026-12-07", days_back=4)
+    assert "2026-12-04: json no 8-K row, form ok" in line, line
+    assert len(_panel(tmp_path)) == 8
+
+
+def test_no_source_at_all_is_failed_with_every_answer(tmp_path, monkeypatch):
+    line = _pull_8k(monkeypatch, tmp_path, FakeSec(json_days={"20261204": JSON_1204}),
+                    as_of="2026-12-14", days_back=5)
+    assert line.startswith("edgar_8k: FAILED (no usable EDGAR daily index in 5d: missing "
+                           "['2026-12-11', '2026-12-10']"), line
+    assert ("2026-12-11: json HTTP 403, form HTTP 403 | "
+            "2026-12-10: json HTTP 403, form HTTP 403") in line, line
+    line4 = _pull_4(monkeypatch, tmp_path, FakeSec(), as_of="2026-12-14")
+    assert line4.startswith("form4: 0 rows across 5d") and "LOUD" in line4, line4
+    assert "2026-12-11: json HTTP 403, form HTTP 403" in line4, line4
+
+
+# --------------------------------------------------------------------------------------- #
+# The self-heal
+# --------------------------------------------------------------------------------------- #
+def _outage_sec() -> FakeSec:
+    """SEC on 2026-12-14: the 12-04 files, then the JSON only for 12-07 .. 12-11."""
+    return FakeSec(json_days={"20261204": JSON_1204, "20261207": JSON_1207,
+                              **{d: _redate(JSON_1207, d) for d in _bdays("2026-12-08",
+                                                                          "2026-12-11")}},
+                   form_days={"20261204": FORM_1204})
+
+
+def test_the_gap_since_1204_is_recovered_marked_and_never_back_dated(tmp_path, monkeypatch):
+    """The 2026-12-14 case: the archives hold 12-04; 12-07 .. 12-11 were never archived.
+    The normal window (days_back=5) reaches only 12-10 and 12-11."""
+    root = tmp_path / "r"
+    day1 = FakeSec(json_days={"20261204": JSON_1204}, form_days={"20261204": FORM_1204})
+    _pull_8k(monkeypatch, root, day1, as_of="2026-12-07", days_back=5,
+             universe=_outage_sec().universe)
+    _pull_4(monkeypatch, root, day1, as_of="2026-12-07")
+    first_stamp = set(_panel(root)["fetched_at"])
+
+    sec = _outage_sec()
+    line = _pull_8k(monkeypatch, root, sec, as_of="2026-12-14", days_back=5)
+    assert line.startswith("edgar_8k: +"), line
+    assert sec.days_asked("json") == ["20261207", "20261208", "20261209", "20261210",
+                                      "20261211"]
+    assert ("reach-back (<= 15 business days) asked ['2026-12-09', '2026-12-08', "
+            "'2026-12-07']") in line, line
+    panel = _panel(root)
+    new = panel[~panel["fetched_at"].isin(first_stamp)]
+    late = new[new["index_date"] <= "2026-12-09"]
+    assert set(late["index_date"]) == {"2026-12-07", "2026-12-08", "2026-12-09"}
+    assert late["recovered"].astype(bool).all()
+    assert not new[new["index_date"] >= "2026-12-10"]["recovered"].astype(bool).any()
+    assert set(new["index_source"]) == {"json"}
+    # never back-dated: one stamp for the run, after the filing; old rows untouched
+    assert new["fetched_at"].nunique() == 1
+    assert (pd.to_datetime(new["fetched_at"]).dt.tz_localize(None).dt.normalize()
+            > pd.to_datetime(late["index_date"]).max()).all()
+    old = panel[panel["fetched_at"].isin(first_stamp)]
+    assert set(old["index_date"]) == {"2026-12-04"} and not old["recovered"].astype(bool).any()
+    assert _receipt(root)["reach_back"]["recovered_days"] == ["2026-12-09", "2026-12-08",
+                                                              "2026-12-07"]
+
+    line4 = _pull_4(monkeypatch, root, sec, as_of="2026-12-14")
+    four = _form4(root)
+    late4 = four[four["date_filed"].isin(["20261207", "20261208", "20261209"])]
+    assert len(late4) == 36 and late4["recovered"].astype(bool).all(), line4
+    on_time = four[four["date_filed"].isin(["20261210", "20261211"])]
+    assert len(on_time) == 24 and not on_time["recovered"].astype(bool).any()
+    assert set(late4["archive_vintage"]) == {"2026-12-14"}             # the recovering run
+    assert "reach-back asked ['2026-12-09', '2026-12-08', '2026-12-07']" in line4, line4
+    assert "36 filing(s) recovered" in line4, line4
+
+    # the next morning: the gap is closed, nothing old is asked again or re-stamped
+    nxt = _outage_sec()
+    _pull_8k(monkeypatch, root, nxt, as_of="2026-12-15", days_back=5)
+    _pull_4(monkeypatch, root, nxt, as_of="2026-12-15")
+    assert not {"20261207", "20261208", "20261209"} & set(nxt.days_asked("json"))
+    assert _form4(root).set_index("file_name").loc[late4["file_name"], "recovered"].all()
+
+
+def test_an_interior_hole_is_recovered_not_only_the_days_after_the_newest(tmp_path,
+                                                                          monkeypatch):
+    held = {d: _redate(JSON_1207, d) for d in ("20261201", "20261203")}
+    _pull_4(monkeypatch, tmp_path, FakeSec(json_days=held), as_of="2026-12-04", days_back=4)
+    sec = FakeSec(json_days={**held, "20261202": _redate(JSON_1207, "20261202"),
+                             **{d: _redate(JSON_1207, d) for d in _bdays("2026-12-04",
+                                                                         "2026-12-11")}})
+    line = _pull_4(monkeypatch, tmp_path, sec, as_of="2026-12-14")
+    assert "20261202" in sec.days_asked("json"), line
+    four = _form4(tmp_path)
+    assert four.loc[four["date_filed"] == "20261202", "recovered"].astype(bool).all()
+
+
+def test_an_empty_archive_does_not_reach_back(tmp_path, monkeypatch):
+    sec = _outage_sec()
+    _pull_8k(monkeypatch, tmp_path, sec, as_of="2026-12-14", days_back=5)
+    _pull_4(monkeypatch, tmp_path, sec, as_of="2026-12-14")
+    assert sec.days_asked("json") == ["20261210", "20261211", "20261214"]
+    assert not _form4(tmp_path)["recovered"].astype(bool).any()
+
+
+def test_a_gap_older_than_the_reach_is_given_up_out_loud(tmp_path, monkeypatch):
+    every = {d: _redate(JSON_1207, d) for d in _bdays("2026-11-02", "2026-12-11")}
+    first = FakeSec(json_days={"20261102": every["20261102"]})
+    _pull_8k(monkeypatch, tmp_path, first, as_of="2026-11-03", days_back=2,
+             universe=FakeSec(json_days=every).universe)
+    _pull_4(monkeypatch, tmp_path, first, as_of="2026-11-03", days_back=2)
+    sec = FakeSec(json_days=every)
+    line = _pull_8k(monkeypatch, tmp_path, sec, as_of="2026-12-14", days_back=5)
+    # 15 business days before 12-14 reach back to 11-20 (Thanksgiving 11-26 is closed)
+    assert sec.days_asked("json")[0] == "20261120", sec.days_asked("json")
+    assert line.startswith("edgar_8k: PARTIAL (the gap runs past the 15-business-day reach: "
+                           "2026-11-19 (and any older day the panel does not hold) is given "
+                           "up)"), line
+    line4 = _pull_4(monkeypatch, tmp_path, FakeSec(json_days=every), as_of="2026-12-14")
+    assert "GAVE UP on 2026-11-19" in line4 and line4.endswith("— LOUD"), line4
+
+
+def test_a_truncated_run_carries_its_unfinished_days_and_the_next_run_finishes(
+        tmp_path, monkeypatch):
+    """Without the carry the truncated days are lost: the one company recorded on each day
+    makes the panel 'hold' it, and the next window no longer reaches it."""
+    root = tmp_path / "r"
+    day1 = FakeSec(json_days={"20261204": JSON_1204})
+    _pull_8k(monkeypatch, root, day1, as_of="2026-12-07", days_back=5,
+             universe=_outage_sec().universe)
+    line = _pull_8k(monkeypatch, root, _outage_sec(), as_of="2026-12-14", days_back=5,
+                    max_submissions=1)
+    assert line.startswith("edgar_8k: PARTIAL") and "TRUNCATED" in line, line
+    carried = _receipt(root)["index_unfinished"]
+    assert carried == ["2026-12-07", "2026-12-08", "2026-12-09", "2026-12-10", "2026-12-11"]
+    # a run that stops before reading any index keeps the carry as it stood
+    assert _pull_8k(monkeypatch, root, _outage_sec(), as_of="2026-12-14",
+                    universe=[]).startswith("edgar_8k: FAILED (empty universe")
+    assert _receipt(root)["index_unfinished"] == carried
+    sec = _outage_sec()
+    line = _pull_8k(monkeypatch, root, sec, as_of="2026-12-15", days_back=5)
+    assert {"20261207", "20261208", "20261209"} <= set(sec.days_asked("json")), line
+    want = {r["acc"] for d in _bdays("2026-12-07", "2026-12-11")
+            for r in _rows(sec.json_days[d], "json") if r["form"] == "8-K"}
+    assert want <= set(_panel(root)["accession"])
+    assert _receipt(root)["index_unfinished"] == []
+
+
+def test_a_truncated_first_run_still_finishes_its_days(tmp_path, monkeypatch):
+    """The panel held nothing before, so every day it holds now is an unfinished one."""
+    line = _pull_8k(monkeypatch, tmp_path, _outage_sec(), as_of="2026-12-14", days_back=8,
+                    max_submissions=1)
+    assert "TRUNCATED" in line, line
+    assert _receipt(tmp_path)["index_unfinished"] == [
+        "2026-12-07", "2026-12-08", "2026-12-09", "2026-12-10", "2026-12-11"]
+    sec = _outage_sec()
+    _pull_8k(monkeypatch, tmp_path, sec, as_of="2026-12-16", days_back=2)
+    assert set(_bdays("2026-12-07", "2026-12-11")) <= set(sec.days_asked("json"))
+    want = {r["acc"] for d in _bdays("2026-12-07", "2026-12-11")
+            for r in _rows(sec.json_days[d], "json") if r["form"] == "8-K"}
+    assert want <= set(_panel(tmp_path)["accession"])
+    assert _receipt(tmp_path)["index_unfinished"] == []
+
+
+def test_under_the_budget_the_newest_filing_goes_first(tmp_path, monkeypatch):
+    ciks = sorted({r["cik"] for r in _rows(JSON_1207, "json") if r["form"] == "8-K"})
+    small, large = ciks[0], ciks[-1]                     # CIK order would pick `small`
+    sec = FakeSec(json_days={"20261207": _redate(JSON_1207, "20261207", {small}),
+                             "20261211": _redate(JSON_1207, "20261211", {large})})
+    line = _pull_8k(monkeypatch, tmp_path, sec, as_of="2026-12-14", days_back=8,
+                    max_submissions=1)
+    assert "TRUNCATED" in line, line
+    assert set(_panel(tmp_path)["cik"]) == {large}
+    assert _receipt(tmp_path)["index_unfinished"] == ["2026-12-07"]
+
+
+def test_a_window_that_served_nothing_is_failed_even_when_the_gap_was_recovered(
+        tmp_path, monkeypatch):
+    day1 = FakeSec(json_days={"20261204": JSON_1204})
+    _pull_8k(monkeypatch, tmp_path, day1, as_of="2026-12-07", days_back=5,
+             universe=_outage_sec().universe)
+    gap_only = FakeSec(json_days={d: _redate(JSON_1207, d) for d in ("20261207", "20261208")})
+    line = _pull_8k(monkeypatch, tmp_path, gap_only, as_of="2026-12-14", days_back=5,
+                    universe=_outage_sec().universe)
+    assert line.startswith("edgar_8k: FAILED (no usable EDGAR daily index in 5d: missing "
+                           "['2026-12-11', '2026-12-10']"), line
+    panel = _panel(tmp_path)
+    assert panel.loc[panel["index_date"].isin(["2026-12-07", "2026-12-08"]),
+                     "recovered"].astype(bool).sum() == 20
+
+
+def test_an_archive_written_before_t431_appends_and_keeps_its_rows(tmp_path, monkeypatch):
+    legacy = ad._form4_frame(ad._form_index_rows(FORM_1204.decode("latin-1"), ad._FORMS_4))
+    legacy.to_parquet(tmp_path / ad.EDGAR_FORM4_INDEX, index=False)   # the pre-T-431 columns
+    _pull_4(monkeypatch, tmp_path, FakeSec(json_days={"20261207": JSON_1207}),
+            as_of="2026-12-08", days_back=2)
+    four = _form4(tmp_path)
+    assert len(four) == 16 + 12
+    old = four[four["date_filed"] == "20261204"]
+    assert old["index_source"].isna().all() and old["recovered"].isna().all()
+    assert set(four.loc[four["date_filed"] == "20261207", "index_source"]) == {"json"}
+
+
+@pytest.mark.parametrize("day, quarter", [("2026-12-07", 4), ("2026-10-01", 4),
+                                          ("2026-09-30", 3), ("2027-01-04", 1)])
+def test_the_index_urls(day, quarter):
+    d = pd.Timestamp(day)
+    ymd = d.strftime("%Y%m%d")
+    base = f"https://www.sec.gov/Archives/edgar/daily-index/{d.year}/QTR{quarter}/"
+    assert ad._daily_index_url(d, "json") == f"{base}index.{ymd}.json"
+    assert ad._daily_index_url(d, "form") == f"{base}form.{ymd}.idx"
+    assert ad.EDGAR_INDEX_SOURCES == ("json", "form")

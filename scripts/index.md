@@ -212,6 +212,9 @@
 - **Class `_RequestBudget`**: A request cap and a wall-clock deadline (time.monotonic()) shared by one run's
   - `def take()`
 - **Class `_SeriesResult`**: No docstring
+- **Class `_IndexDay`**: One business day's daily index as read: the rows of the asked forms (None when no
+  - `def note()`
+- **Class `_ReachBack`**: The self-heal's plan for one run (T-431): the days to ask beyond the window.
 - **Function `pull_gpr()`**: No docstring
 - **Function `pull_epu()`**: No docstring
 - **Function `snapshot_polymarket()`**: No docstring
