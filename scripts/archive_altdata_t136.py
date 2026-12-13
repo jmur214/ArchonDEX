@@ -1499,7 +1499,8 @@ def snapshot_cef() -> str:
 
 EDGAR_FORM4_INDEX = "edgar_form4_index.parquet"
 # T-431: what each run asked and was answered, and the days recorded as not published by SEC
-# (so they are not asked again). Small; rides the alt-data directory sync like the 8-K one.
+# (asked again while inside the reach). Small; rides the alt-data directory sync like the 8-K
+# one.
 EDGAR_FORM4_RECEIPT = "edgar_form4_fetch_receipt.json"
 EDGAR_FORM4_RECEIPT_SCHEMA = "edgar_form4_fetch_receipt/v1"
 EDGAR_FORM4_TIMEOUT_S = 30              # per request, in total (core/sec_http.py)

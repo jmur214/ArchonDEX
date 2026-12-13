@@ -664,8 +664,11 @@ def _form4_receipt(root: Path) -> dict:
     return json.loads((root / ad.EDGAR_FORM4_RECEIPT).read_text())
 
 
+@pytest.mark.parametrize("wide", [False, True], ids=["reached_back_for", "in_the_window"])
 def test_3a_a_day_published_late_is_archived_recovered_and_the_closure_clears(
-        tmp_path, monkeypatch):
+        tmp_path, monkeypatch, wide):
+    """On 12-30 the recorded day is either reached back for or, with a 7-day window, inside
+    the normal window: recovered=True either way (it was recorded, so it is late)."""
     uni = _closure_sec("2026-12-30").universe
     _pull_8k(monkeypatch, tmp_path, _closure_sec("2026-12-23"), as_of="2026-12-24",
              universe=uni)
@@ -684,16 +687,20 @@ def test_3a_a_day_published_late_is_archived_recovered_and_the_closure_clears(
     assert not line4.endswith("LOUD"), line4
     # 12-30: SEC has posted 12-24 late. Asked again, archived recovered, the record clears.
     sec = _closure_sec("2026-12-29", published_1224=True)
-    line = _pull_8k(monkeypatch, tmp_path, sec, as_of="2026-12-30", universe=uni)
+    line = _pull_8k(monkeypatch, tmp_path, sec, as_of="2026-12-30", universe=uni,
+                    **({"days_back": 7} if wide else {}))
     assert _asked(sec, "20261224") and "2026-12-24: published late, served json" in line, line
     assert line.startswith("edgar_8k: +"), line
     panel = _panel(tmp_path)
     late = panel[panel["index_date"] == "2026-12-24"]
     assert len(late) == 10 and late["recovered"].astype(bool).all()
-    assert _receipt(tmp_path)["index_not_published"] == []
+    rec = _receipt(tmp_path)
+    assert rec["index_not_published"] == []
+    assert ("2026-12-24" in rec["reach_back"]["asked"]) is not wide   # which path asked it
     sec4 = _closure_sec("2026-12-29", published_1224=True)
-    line4 = _pull_4(monkeypatch, tmp_path, sec4, as_of="2026-12-30")
+    line4 = _pull_4(monkeypatch, tmp_path, sec4, as_of="2026-12-30", days_back=7 if wide else 5)
     assert "2026-12-24: published late, served json" in line4, line4
+    assert ("2026-12-24" in _form4_receipt(tmp_path)["reach_back"]["asked"]) is not wide
     four = _form4(tmp_path)
     late4 = four[four["date_filed"] == "20261224"]
     assert len(late4) == 12 and late4["recovered"].astype(bool).all()
