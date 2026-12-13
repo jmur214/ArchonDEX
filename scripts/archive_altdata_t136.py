@@ -1545,7 +1545,8 @@ def pull_form4_index(days_back: int = 5, *, as_of: str | None = None) -> str:
     the newest copy, so a row seen on four mornings carries the fourth): it never was a
     first-seen stamp, and a recovered row carries its recovering run's date, never an
     earlier one. A receipt (EDGAR_FORM4_RECEIPT) keeps each run's answers and the days
-    recorded as not published by SEC (EDGAR_NOT_PUBLISHED), which are not asked again."""
+    recorded as not published by SEC (EDGAR_NOT_PUBLISHED), which are asked again while
+    inside the reach (SEC has published a day late, out of order)."""
     try:
         t0 = time.monotonic()
         today = pd.Timestamp(as_of or pd.Timestamp.now()).normalize()
@@ -1554,10 +1555,9 @@ def pull_form4_index(days_back: int = 5, *, as_of: str | None = None) -> str:
         path = OUT_DIR / EDGAR_FORM4_INDEX
         _, closed_before, receipt_note = _receipt_carry(OUT_DIR / EDGAR_FORM4_RECEIPT)
         closed = {pd.Timestamp(d) for d in closed_before}
-        reach = _edgar_reach_back(today, window, _form4_held_days(path), skip=closed)
-        late = set(reach.ask)
-        skipped = _iso_days(d for d in window if d in closed)
-        planned = [*(d for d in window if d not in closed), *reach.ask]
+        reach = _edgar_reach_back(today, window, _form4_held_days(path), recheck=closed)
+        late = set(reach.ask) | closed        # a closed day served now was published late
+        planned = [*window, *reach.ask]
         frames, hit, days = [], [], []
         for d in planned:
             if time.monotonic() - t0 > EDGAR_FORM4_TIME_BUDGET_S:
@@ -1569,25 +1569,22 @@ def pull_form4_index(days_back: int = 5, *, as_of: str | None = None) -> str:
                 frames.append(part.assign(index_source=day.source, recovered=d in late))
                 hit.append(f"{d.date()}:{len(part)}")
         served = {day.day for day in days if day.rows is not None}
-        closed_new = _iso_days(_not_published(days))
-        not_pub = set(closed_new) | set(closed_before)
+        keep_from = str(reach.oldest_kept.date()) if reach.oldest_kept is not None else ""
+        cl = _closures(days, closed_before, keep_from)
+        not_pub = set(cl.record)
         miss = [ds for ds in _iso_days(planned) if pd.Timestamp(ds) not in served
                 and ds not in not_pub]
         sources = _sources_text(days, planned[len(days):])
-        keep_from = str(reach.oldest_kept.date()) if reach.oldest_kept is not None else ""
         _write_form4_receipt({
             "as_of": str(today.date()), "days_back": days_back,
             "index_answers": {str(x.day.date()): x.details for x in days},
             "index_sources": {str(x.day.date()): x.source for x in days if x.source},
             "index_missing": miss, "not_asked": _iso_days(planned[len(days):]),
-            "index_not_published": sorted(d for d in not_pub if d >= keep_from),
+            "index_not_published": cl.record,
             "reach_back": {"bdays": EDGAR_REACH_BACK_BDAYS, "asked": _iso_days(reach.ask),
-                           "not_published_new": closed_new, "gave_up": reach.gave_up},
+                           **cl.receipt(), "gave_up": reach.gave_up},
             "notes": [receipt_note] if receipt_note else []})
-        said = ((f"; {EDGAR_NOT_PUBLISHED}: {closed_new}" if closed_new else "")
-                + (f"; not asked (recorded as not published by SEC): {skipped}"
-                   if skipped else "")
-                + (f"; {receipt_note}" if receipt_note else ""))
+        said = cl.said() + (f"; {receipt_note}" if receipt_note else "")
         if not frames:
             return (f"form4: 0 rows across {days_back}d (missing {miss}) — LOUD{said}; "
                     f"sources [{sources}]")
@@ -1783,7 +1780,11 @@ EDGAR_INDEX_ATTEMPTS = 2                # for any other failure
 # timeout once). Read to classify, never stored.
 EDGAR_INDEX_ERROR_BODY_BYTES = 4096
 EDGAR_INDEX_ERROR_BODY_S = 2.0
-_S3_MISSING_MARK = b"AccessDenied"      # S3's error code (an Akamai block says "Access Denied")
+# S3's error code element. SEC's real missing-object body (captured 2026-12-13 from
+# form.20261207.idx) begins `<?xml version="1.0" encoding="UTF-8"?>\n<Error><Code>AccessDenied
+# </Code><Message>Access Denied</Message><RequestId>` (one line); an Akamai block page says
+# "Access Denied" in prose and carries no such element.
+_S3_MISSING_MARK = b"<Code>AccessDenied</Code>"
 _SEC_REFUSAL_PHRASES = (b"Undeclared Automated Tool", b"Request Rate Threshold Exceeded",
                         b"Access Denied")
 # The real 2026-12-07 JSON: 4,091 of 4,166 rows dated 12-07, 40 dated 12-04 and 25 dated
@@ -1792,10 +1793,13 @@ _SEC_REFUSAL_PHRASES = (b"Undeclared Automated Tool", b"Request Rate Threshold E
 # sources are judged by the same rule.
 EDGAR_INDEX_MIN_ON_DAY_SHARE = 0.5
 # A day EVERY source answered "missing" for (never refused, never a transient failure) while
-# a LATER day asked in the same run was served: SEC's index moved past it, so SEC did not
-# publish it — a closure off the federal calendar (Christmas Eve 2026 is plausible). It is
-# said in the line, kept in the receipt, never counted as missing, PARTIAL or given up, and
-# not asked again. No hand-kept closure list.
+# a LATER day asked in the same run was served: SEC has not published it — a closure off the
+# federal calendar (Christmas Eve 2026 is plausible), or a day it posts late: it published
+# index.20261204.json on 12-10, after the JSONs of 12-07, 12-08 and 12-09. So the day is
+# said in the line and kept in the receipt, never counted as missing, PARTIAL or given up,
+# and ASKED AGAIN on every run while it is inside the reach (_closures): served later, its
+# rows are archived recovered=True ("published late") and the record clears; past the reach
+# unserved, it is reported once. No hand-kept closure list.
 EDGAR_NOT_PUBLISHED = "not published by SEC (every source missing; a later day served)"
 # The form file's company column is 60 characters wide; a longer name is cut there (1 of
 # 1,085 Form 4 rows on 2026-12-04). The JSON's whole name is cut to the same width, so the
@@ -2037,6 +2041,48 @@ def _not_published(days: list[_IndexDay]) -> list[pd.Timestamp]:
     return [x.day for x in days if newest is not None and x.day < newest and x.all_missing]
 
 
+@dataclass
+class _Closures:
+    """One run's days not published by SEC (EDGAR_NOT_PUBLISHED), from the record the last
+    receipt kept and what this run was answered."""
+    record: list[str]                # the record after this run: asked again next run
+    new: list[str]                   # recorded by this run
+    still: list[str]                 # recorded before, still not served
+    late: list[tuple[str, str]]      # (day, source): recorded before, served now
+    expired: list[str]               # recorded before, now past the reach unserved
+
+    def said(self) -> str:
+        n = EDGAR_REACH_BACK_BDAYS
+        parts = ([f"{EDGAR_NOT_PUBLISHED}: {self.new}"] if self.new else [])
+        if self.still:
+            parts.append(f"still not published by SEC, asked again while inside the "
+                         f"{n}-business-day reach: {self.still}")
+        parts += [f"{d}: published late, served {src}" for d, src in self.late]
+        if self.expired:
+            parts.append(f"not published by SEC within the {n}-business-day reach: "
+                         f"{self.expired}")
+        return "".join(f"; {p}" for p in parts)
+
+    def receipt(self) -> dict:
+        return {"not_published_new": self.new, "published_late": [d for d, _ in self.late],
+                "not_published_expired": self.expired}
+
+
+def _closures(days: list[_IndexDay], before: Iterable[str], keep_from: str) -> _Closures:
+    """Bring the not-published record up to date: a recorded day served now was published
+    late (its record clears); one older than ``keep_from`` (the oldest day inside the
+    reach) and still unserved leaves the record, reported once; a day this run found is
+    added. A recorded day asked again and answered otherwise than "missing" (refused, a
+    timeout) stays recorded: that answer says nothing new about whether SEC published it."""
+    served = {str(x.day.date()): x.source for x in days if x.rows is not None}
+    found, had = set(_iso_days(_not_published(days))), set(before)
+    record = sorted(d for d in had | found if d not in served and d >= keep_from)
+    return _Closures(record=record, new=sorted(found - had),
+                     still=[d for d in record if d in had],
+                     late=[(d, str(served[d])) for d in sorted(had) if d in served],
+                     expired=sorted(d for d in had if d < keep_from and d not in served))
+
+
 def _iso_days(days: Iterable[pd.Timestamp]) -> list[str]:
     return [str(pd.Timestamp(d).date()) for d in days]
 
@@ -2065,12 +2111,13 @@ class _ReachBack:
 def _edgar_reach_back(today: pd.Timestamp, window: list[pd.Timestamp],
                       held: set[pd.Timestamp],
                       pending: Iterable[pd.Timestamp] = (),
-                      skip: Iterable[pd.Timestamp] = ()) -> _ReachBack:
+                      recheck: Iterable[pd.Timestamp] = ()) -> _ReachBack:
     """The self-heal (T-431): the EDGAR business days to ask BEYOND the normal window —
     every day within EDGAR_REACH_BACK_BDAYS business days before ``today`` that falls after
     the OLDEST day the archive holds and that it does not hold, and every ``pending`` day
-    (one a previous run left unfinished) whatever the archive holds. A ``skip`` day (one
-    recorded as not published by SEC) is neither asked nor given up.
+    (one a previous run left unfinished) whatever the archive holds. A ``recheck`` day (one
+    recorded as not published by SEC) is asked again whatever the archive holds, and is
+    never given up (_closures reports it when it leaves the reach).
 
     Not only the days after the NEWEST it holds: that misses a hole between two held days
     (one day's index lost, the next one read). After the oldest, so an archive does not
@@ -2088,13 +2135,12 @@ def _edgar_reach_back(today: pd.Timestamp, window: list[pd.Timestamp],
     days = _edgar_recent_business_days(today, EDGAR_REACH_BACK_BDAYS + 1)
     reach, edge = days[:EDGAR_REACH_BACK_BDAYS], days[EDGAR_REACH_BACK_BDAYS:]
     first, again, in_window = (min(held) if held else None), set(pending), set(window)
-    closed = set(skip)
+    closed = set(recheck)
 
     def _unheld(d: pd.Timestamp) -> bool:
-        return d not in closed and (
-            d in again or (first is not None and d > first and d not in held))
-    ask = [d for d in reach if d not in in_window and _unheld(d)]
-    gave_up = next((str(d.date()) for d in edge if _unheld(d)), None)
+        return d in again or (first is not None and d > first and d not in held)
+    ask = [d for d in reach if d not in in_window and (d in closed or _unheld(d))]
+    gave_up = next((str(d.date()) for d in edge if d not in closed and _unheld(d)), None)
     return _ReachBack(ask, gave_up, reach[-1] if reach else None)
 
 
@@ -2203,16 +2249,15 @@ def _pull_8k_items(universe: Iterable[str] | None, *, as_of: str | None, days_ba
     panel = OUT_DIR / EDGAR_8K_PANEL
     have, held = _8k_panel_state(panel)                  # unreadable = FAILED, never "empty"
     carried, closed_before, receipt_note = _receipt_carry(OUT_DIR / EDGAR_8K_RECEIPT)
-    closed = {pd.Timestamp(d) for d in closed_before}    # recorded: SEC did not publish
+    closed = {pd.Timestamp(d) for d in closed_before}    # recorded: SEC had not published
     # Newest first: the prior business day's index is the one this run must not miss. The
-    # normal window is asked first, then the days the panel does not hold and the days the
-    # last receipt left unfinished (T-431). A day recorded as not published is not asked.
+    # normal window is asked first, then the days the panel does not hold, the days the last
+    # receipt left unfinished, and the days recorded as not published by SEC (T-431).
     window = _edgar_business_days(today, days_back)
     reach = _edgar_reach_back(today, window, held, pending=[pd.Timestamp(d) for d in carried],
-                              skip=closed)
-    late = set(reach.ask)
-    skipped = _iso_days(d for d in window if d in closed)
-    planned = [*(d for d in window if d not in closed), *reach.ask]
+                              recheck=closed)
+    late = set(reach.ask) | closed          # a closed day served now was published late
+    planned = [*window, *reach.ask]
     index_ok: dict[str, int] = {}                        # date -> 8-K rows in that index
     frames: list[pd.DataFrame] = []
     days: list[_IndexDay] = []
@@ -2235,11 +2280,11 @@ def _pull_8k_items(universe: Iterable[str] | None, *, as_of: str | None, days_ba
             index_ok[ds] = 0                             # a body, but no 8-K row in it
     unasked = planned[len(days):]
     sources = _sources_text(days, unasked)
-    closed_new = _iso_days(_not_published(days))
-    not_pub = set(closed_new) | set(closed_before)
+    keep_from = str(reach.oldest_kept.date()) if reach.oldest_kept is not None else ""
+    cl = _closures(days, closed_before, keep_from)
+    not_pub = set(cl.record)
     missing = [ds for ds in _iso_days(planned) if ds not in index_ok and ds not in not_pub]
     served = {ds for ds, n in index_ok.items() if n}
-    keep_from = str(reach.oldest_kept.date()) if reach.oldest_kept is not None else ""
     still_carried = sorted(d for d in carried if d not in served and d >= keep_from)
     # carried days now older than the reach are never asked again: given up, out loud
     dropped = sorted(d for d in carried if d < keep_from and d != reach.gave_up)
@@ -2251,17 +2296,15 @@ def _pull_8k_items(universe: Iterable[str] | None, *, as_of: str | None, days_ba
                           **{ds: ["not asked (time budget spent)"]
                              for ds in _iso_days(unasked)}},
         "index_sources": {str(x.day.date()): x.source for x in days if x.source},
-        "index_not_published": sorted(d for d in not_pub if d >= keep_from),
+        "index_not_published": cl.record,
         "reach_back": {"bdays": EDGAR_REACH_BACK_BDAYS, "asked": asked_late,
                        "recovered_days": [ds for ds in asked_late if ds in served],
                        "still_missing": [ds for ds in asked_late
                                          if ds not in served and ds not in not_pub],
                        "carried_unfinished": carried, "carried_given_up": dropped,
-                       "not_published_new": closed_new, "gave_up": reach.gave_up},
+                       **cl.receipt(), "gave_up": reach.gave_up},
         "notes": [receipt_note] if receipt_note else []}
-    said = ((f"; {EDGAR_NOT_PUBLISHED}: {closed_new}" if closed_new else "")
-            + (f"; not asked (recorded as not published by SEC): {skipped}" if skipped else "")
-            + (f"; {receipt_note}" if receipt_note else ""))
+    said = cl.said() + (f"; {receipt_note}" if receipt_note else "")
 
     def _why(ds_list: list[str]) -> str:
         gone = [ds for ds in ds_list if ds not in index_ok and ds not in not_pub]

@@ -14,7 +14,8 @@ see its README entry):
     failure twice; a 403 says whether SEC lacks the file ("missing") or REFUSED the client;
   * a body most of whose rows are dated another day is unusable for the day asked;
   * a day every source answered "missing" for while a later day was served is recorded as
-    not published by SEC: no PARTIAL, no "given up", not asked again;
+    not published by SEC: no PARTIAL, no "given up"; it is asked again while inside the
+    reach (SEC posts days late), archived recovered when served, reported once if never;
   * the self-heal: days the archive does not hold within 15 business days are asked again,
     rows recovered that way say so (``recovered``), are never back-dated, and a gap older
     than the reach is reported as given up; days a truncated run left unfinished are
@@ -62,7 +63,8 @@ def _hermetic(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 # What SEC's storage answers for an object it does not have: a 403 carrying S3's AccessDenied
-# error document (the shape S3 returns; the ids here are placeholders).
+# error document. Byte-identical through `<RequestId>` to SEC's real body, captured 2026-12-13
+# from form.20261207.idx; the ids after it are placeholders.
 S3_ACCESS_DENIED = (b'<?xml version="1.0" encoding="UTF-8"?>\n<Error><Code>AccessDenied</Code>'
                     b"<Message>Access Denied</Message><RequestId>0000000000000000</RequestId>"
                     b"<HostId>placeholder</HostId></Error>")
@@ -381,10 +383,12 @@ def test_the_gap_since_1204_is_recovered_marked_and_never_back_dated(tmp_path, m
     """The 2026-12-14 case: the archives hold 12-04; 12-07 .. 12-11 were never archived.
     The normal window (days_back=5) reaches only 12-10 and 12-11."""
     root = tmp_path / "r"
+    # day 1's window is 12-04 alone: the fake has no 12-03, which would otherwise be recorded
+    # as not published (12-04 served) and asked again on 12-14
     day1 = FakeSec(json_days={"20261204": JSON_1204}, form_days={"20261204": FORM_1204})
-    _pull_8k(monkeypatch, root, day1, as_of="2026-12-07", days_back=5,
+    _pull_8k(monkeypatch, root, day1, as_of="2026-12-07", days_back=4,
              universe=_outage_sec().universe)
-    _pull_4(monkeypatch, root, day1, as_of="2026-12-07")
+    _pull_4(monkeypatch, root, day1, as_of="2026-12-07", days_back=4)
     first_stamp = set(_panel(root)["fetched_at"])
 
     sec = _outage_sec()
@@ -643,55 +647,90 @@ def test_2_the_on_day_share_is_half_of_all_rows(monkeypatch, on_day, usable):
         is not usable, day.answers
 
 
-def _closure_sec(until: str) -> FakeSec:
-    """SEC around Christmas 2026 had it NOT published Christmas Eve: the JSON of every EDGAR
-    business day from 12-21 to ``until`` but 12-24 (a 403 'missing' for both files)."""
+def _closure_sec(until: str, published_1224: bool = False) -> FakeSec:
+    """SEC around Christmas 2026 with Christmas Eve NOT (yet) published: the JSON of every
+    EDGAR business day from 12-21 to ``until`` but 12-24 (a 403 'missing' for both files),
+    unless ``published_1224`` — SEC posting it late, as it posted index.20261204.json on
+    12-10, after 12-07, 12-08 and 12-09."""
     return FakeSec(json_days={d: _redate(JSON_1207, d) for d in _bdays("2026-12-21", until)
-                              if d != "20261224"})
+                              if published_1224 or d != "20261224"})
 
 
-def test_3_a_day_sec_did_not_publish_is_said_never_partial_and_not_asked_again(
+def _asked(sec: FakeSec, ymd: str) -> bool:
+    return any("/daily-index/" in u and ymd in u for u in sec.asked)
+
+
+def _form4_receipt(root: Path) -> dict:
+    return json.loads((root / ad.EDGAR_FORM4_RECEIPT).read_text())
+
+
+def test_3a_a_day_published_late_is_archived_recovered_and_the_closure_clears(
         tmp_path, monkeypatch):
-    uni = _closure_sec("2027-01-19").universe
+    uni = _closure_sec("2026-12-30").universe
     _pull_8k(monkeypatch, tmp_path, _closure_sec("2026-12-23"), as_of="2026-12-24",
              universe=uni)
-    # 12-28: the window is 12-24 alone and no later day is served — FAILED, as before
-    line = _pull_8k(monkeypatch, tmp_path, _closure_sec("2026-12-24"), as_of="2026-12-28",
-                    universe=uni)
-    assert line.startswith("edgar_8k: FAILED (no usable EDGAR daily index") and \
-        "not published" not in line, line
-    # 12-29: 12-28 is served, so 12-24 (every source missing) is recorded, not PARTIAL
+    _pull_4(monkeypatch, tmp_path, _closure_sec("2026-12-23"), as_of="2026-12-24")
+    # 12-29: 12-28 is served and 12-24 is missing at every source — recorded, not PARTIAL
     line = _pull_8k(monkeypatch, tmp_path, _closure_sec("2026-12-28"), as_of="2026-12-29",
                     universe=uni)
+    line4 = _pull_4(monkeypatch, tmp_path, _closure_sec("2026-12-28"), as_of="2026-12-29")
     assert line.startswith("edgar_8k: +"), line
     assert f"{ad.EDGAR_NOT_PUBLISHED}: ['2026-12-24']" in line, line
     rec = _receipt(tmp_path)
     assert rec["index_not_published"] == ["2026-12-24"] and rec["index_missing"] == []
     assert rec["reach_back"]["still_missing"] == [] and rec["ok"] is True
-    # 12-30: not asked again
-    sec = _closure_sec("2026-12-29")
-    line = _pull_8k(monkeypatch, tmp_path, sec, as_of="2026-12-30", universe=uni)
-    assert line.startswith("edgar_8k: +") and "20261224" not in str(sec.asked), line
-    # 2027-01-20: 12-24 is the day just past the 15-business-day reach — not given up
-    sec = _closure_sec("2027-01-19")
-    line = _pull_8k(monkeypatch, tmp_path, sec, as_of="2027-01-20", universe=uni)
-    assert line.startswith("edgar_8k: +") and "given up" not in line, line
-    assert "20261224" not in str(sec.asked)
-
-
-def test_3_form4_never_cries_loud_three_weeks_after_a_day_sec_did_not_publish(
-        tmp_path, monkeypatch):
-    _pull_4(monkeypatch, tmp_path, _closure_sec("2026-12-23"), as_of="2026-12-24")
-    line4 = _pull_4(monkeypatch, tmp_path, _closure_sec("2026-12-28"), as_of="2026-12-29")
-    # Christmas (in the Form 4 window) and Christmas Eve (reached back for) are both closed
-    assert f"{ad.EDGAR_NOT_PUBLISHED}: ['2026-12-25', '2026-12-24']" in line4, line4
+    # Christmas (in the Form 4 window) and Christmas Eve (reached back for)
+    assert f"{ad.EDGAR_NOT_PUBLISHED}: ['2026-12-24', '2026-12-25']" in line4, line4
     assert not line4.endswith("LOUD"), line4
-    receipt = json.loads((tmp_path / ad.EDGAR_FORM4_RECEIPT).read_text())
-    assert receipt["index_not_published"] == ["2026-12-24", "2026-12-25"]
-    sec = _closure_sec("2027-01-19")
-    line4 = _pull_4(monkeypatch, tmp_path, sec, as_of="2027-01-20")
-    assert "GAVE UP" not in line4 and not line4.endswith("LOUD"), line4
-    assert "20261224" not in str(sec.asked)
+    # 12-30: SEC has posted 12-24 late. Asked again, archived recovered, the record clears.
+    sec = _closure_sec("2026-12-29", published_1224=True)
+    line = _pull_8k(monkeypatch, tmp_path, sec, as_of="2026-12-30", universe=uni)
+    assert _asked(sec, "20261224") and "2026-12-24: published late, served json" in line, line
+    assert line.startswith("edgar_8k: +"), line
+    panel = _panel(tmp_path)
+    late = panel[panel["index_date"] == "2026-12-24"]
+    assert len(late) == 10 and late["recovered"].astype(bool).all()
+    assert _receipt(tmp_path)["index_not_published"] == []
+    sec4 = _closure_sec("2026-12-29", published_1224=True)
+    line4 = _pull_4(monkeypatch, tmp_path, sec4, as_of="2026-12-30")
+    assert "2026-12-24: published late, served json" in line4, line4
+    four = _form4(tmp_path)
+    late4 = four[four["date_filed"] == "20261224"]
+    assert len(late4) == 12 and late4["recovered"].astype(bool).all()
+    # Christmas is no EDGAR business day: it stays recorded until it passes the reach
+    assert _form4_receipt(tmp_path)["index_not_published"] == ["2026-12-25"]
+
+
+def test_3b_a_day_never_published_is_asked_through_the_reach_and_reported_once(
+        tmp_path, monkeypatch):
+    runs = ["2026-12-24", "2026-12-28", "2026-12-29", "2026-12-30", "2027-01-19",
+            "2027-01-20", "2027-01-21"]
+    uni = _closure_sec("2027-01-20").universe
+    lines, lines4, asked = {}, {}, {}
+    for day in runs:
+        prev = (pd.Timestamp(day) - pd.Timedelta(days=1)).strftime("%Y-%m-%d")
+        sec, sec4 = _closure_sec(prev), _closure_sec(prev)
+        lines[day] = _pull_8k(monkeypatch, tmp_path, sec, as_of=day, universe=uni)
+        lines4[day] = _pull_4(monkeypatch, tmp_path, sec4, as_of=day)
+        asked[day] = (_asked(sec, "20261224"), _asked(sec4, "20261224"))
+    # 12-28: the 8-K window is 12-24 alone and no later day is served — FAILED, as before
+    assert lines["2026-12-28"].startswith("edgar_8k: FAILED (no usable EDGAR daily index") \
+        and "not published" not in lines["2026-12-28"], lines["2026-12-28"]
+    # asked again on every run while inside the reach (12-24 is the oldest day of 01-19's
+    # reach), not once it has left it (it is the day just past 01-20's)
+    assert [asked[d] for d in runs[2:]] == [(True, True)] * 3 + [(False, False)] * 2
+    assert ("still not published by SEC, asked again while inside the 15-business-day "
+            "reach: ['2026-12-24']") in lines["2026-12-30"], lines["2026-12-30"]
+    once = "not published by SEC within the 15-business-day reach"
+    for got in (lines, lines4):
+        assert [d for d in runs if once in got[d]] == ["2027-01-20"], got["2027-01-20"]
+        for d in runs[2:]:
+            assert not got[d].startswith(("edgar_8k: PARTIAL", "edgar_8k: FAILED")), got[d]
+            assert "given up" not in got[d] and "GAVE UP" not in got[d], got[d]
+            assert not got[d].endswith("LOUD"), got[d]
+    assert f"{once}: ['2026-12-24']" in lines["2027-01-20"]
+    assert f"{once}: ['2026-12-24', '2026-12-25']" in lines4["2027-01-20"]
+    assert _receipt(tmp_path)["index_not_published"] == []
 
 
 def test_4_the_form4_pull_stops_at_its_wall_clock_cap(tmp_path, monkeypatch):
