@@ -2267,7 +2267,8 @@ def _pull_8k_items(universe: Iterable[str] | None, *, as_of: str | None, days_ba
         gone = [ds for ds in ds_list if ds not in index_ok and ds not in not_pub]
         empty = [ds for ds in ds_list if index_ok.get(ds) == 0]
         return (f"missing {gone}" if gone else "") + (
-            f"; readable but holding no 8-K row (a block page or a format change): {empty}"
+            f"; readable but holding no 8-K row (a block page, another day's file or a format "
+            f"change): {empty}"
             if empty else "")
 
     if not served:
@@ -2355,7 +2356,7 @@ def _pull_8k_items(universe: Iterable[str] | None, *, as_of: str | None, days_ba
         partial.append(f"the prior business day's index ({prior}) is missing")
     elif prior and index_ok[prior] == 0:
         partial.append(f"the prior business day's index ({prior}) holds no 8-K row "
-                       f"(a block page or a format change)")
+                       f"(a block page, another day's file or a format change)")
     older = [d for d in need if d != prior and not index_ok.get(d)] if not failed else []
     if older:
         partial.append(f"recent index missing or blank: {older}")
