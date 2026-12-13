@@ -11,11 +11,14 @@ see its README entry):
     path give identical frames, and identical archives, for each consumer;
   * the 12-07 JSON alone (the form file 403) yields the 8-K and Form 4 rows;
   * every day asked says what each source answered; a 403/404 is asked once, a transient
-    failure twice; a 403 says whether SEC lacks the file ("missing") or REFUSED the client;
+    failure twice; a 403 says whether SEC lacks the file ("missing") or REFUSED the client,
+    from at most 4 KB of its body read within 2 s;
+  * the Form 4 window is on the EDGAR business-day calendar: a holiday is never asked;
   * a body most of whose rows are dated another day is unusable for the day asked;
   * a day every source answered "missing" for while a later day was served is recorded as
     not published by SEC: no PARTIAL, no "given up"; it is asked again while inside the
-    reach (SEC posts days late), archived recovered when served, reported once if never;
+    reach (SEC posts days late) whatever the archive holds and through an early-exit run,
+    archived recovered when served, reported once if never;
   * the self-heal: days the archive does not hold within 15 business days are asked again,
     rows recovered that way say so (``recovered``), are never back-dated, and a gap older
     than the reach is reported as given up; days a truncated run left unfinished are
@@ -615,6 +618,63 @@ def test_1_a_refused_day_is_said_and_never_counts_as_not_published(tmp_path, mon
     assert "@" not in line and "@" not in json.dumps(rec)
 
 
+class _Drip:
+    """An HTTP error body that arrives ``chunk`` bytes per read, each read taking ``step``
+    seconds on a fake clock. Counts the reads and the bytes it handed out."""
+
+    def __init__(self, body: bytes, chunk: int, clock: dict, step: float = 0.0) -> None:
+        self.body, self.chunk, self.clock, self.step = body, chunk, clock, step
+        self.served = self.reads = 0
+        self.closed = False
+
+    def read1(self, n: int = -1) -> bytes:
+        self.reads += 1
+        self.clock["t"] += self.step
+        out = self.body[self.served:self.served + min(self.chunk, n if n >= 0 else self.chunk)]
+        self.served += len(out)
+        return out
+
+    def read(self, n: int = -1) -> bytes:
+        return self.read1(n)
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def _drip_error(monkeypatch: pytest.MonkeyPatch, body: bytes, chunk: int,
+                step: float) -> tuple[urllib.error.HTTPError, _Drip]:
+    clock = {"t": 0.0}
+    monkeypatch.setattr(ad, "time", SimpleNamespace(monotonic=lambda: clock["t"],
+                                                    sleep=lambda s: None))
+    drip = _Drip(body, chunk, clock, step)
+    return urllib.error.HTTPError("u", 403, "Forbidden", Message(), drip), drip  # type: ignore[arg-type]
+
+
+def test_1_an_error_body_is_read_to_4_kb_and_never_past_it(monkeypatch):
+    """A 403 page longer than 4 KB is read to its 4,096th byte and no further, and a refusal
+    phrase past that byte is not seen: the label says what was read, never more."""
+    page = b"<html>" + b"x" * 5000 + b"Undeclared Automated Tool</html>"
+    err, drip = _drip_error(monkeypatch, page, chunk=1000, step=0.0)
+    body = ad._error_body(err)
+    assert body == page[:4096] and drip.served == 4096 and drip.closed
+    assert ad._http_answer(403, body) == ("refused", "HTTP 403 REFUSED (an unrecognised body)")
+    err, drip = _drip_error(monkeypatch, page[:4000] + b"Undeclared Automated Tool", 1000, 0.0)
+    assert ad._http_answer(403, ad._error_body(err))[1] == \
+        "HTTP 403 REFUSED (Undeclared Automated Tool)"
+
+
+def test_1_an_error_body_is_abandoned_after_2_seconds(monkeypatch):
+    """A server trickling its error body cannot hold the run: reading stops when 2 s have
+    passed (a fake clock; 100 bytes every 0.5 s), whatever has arrived by then is classified,
+    and the connection is closed."""
+    page = b"x" * 3000 + S3_ACCESS_DENIED
+    err, drip = _drip_error(monkeypatch, page, chunk=100, step=0.5)
+    body = ad._error_body(err)
+    assert drip.reads == 4 and body == page[:400] and drip.closed      # t = 0, .5, 1, 1.5
+    # what the deadline cut off is not read: the missing-object mark never arrived
+    assert ad._http_answer(403, body)[0] == "refused"
+
+
 def test_2_a_body_mostly_dated_another_day_is_unusable_for_the_day_asked(monkeypatch):
     """Another day's file (a stale copy, a misplaced one) is never read as the day asked —
     whichever source it is. The real 12-07 JSON's own off-date rows are a minority."""
@@ -662,13 +722,29 @@ def test_1_the_form4_window_is_on_the_edgar_business_day_calendar(today, days_ba
     assert [str(d.date()) for d in got] == want
 
 
-def _closure_sec(until: str, published_1224: bool = False) -> FakeSec:
+def _closure_sec(until: str, published_1224: bool = False,
+                 bodies: Optional[dict[str, bytes]] = None) -> FakeSec:
     """SEC around Christmas 2026 with Christmas Eve NOT (yet) published: the JSON of every
     EDGAR business day from 12-21 to ``until`` but 12-24 (a 403 'missing' for both files),
     unless ``published_1224`` — SEC posting it late, as it posted index.20261204.json on
-    12-10, after 12-07, 12-08 and 12-09."""
-    return FakeSec(json_days={d: _redate(JSON_1207, d) for d in _bdays("2026-12-21", until)
-                              if published_1224 or d != "20261224"})
+    12-10, after 12-07, 12-08 and 12-09. ``bodies`` replaces a published day's JSON."""
+    days = {d: _redate(JSON_1207, d) for d in _bdays("2026-12-21", until)
+            if published_1224 or d != "20261224"}
+    return FakeSec(json_days={**days, **{d: b for d, b in (bodies or {}).items() if d in days}})
+
+
+def _some_rows_dated(raw: bytes, day: str, n: int = 2) -> bytes:
+    """``raw`` with its first ``n`` 8-K and ``n`` Form 4 rows dated ``day``: filings made
+    that day and disseminated in this later day's index (a minority: the body stays usable)."""
+    left = {"8-K": n, "4": n}
+    out = []
+    for r in json.loads(raw):
+        if left.get(r["formType"], 0) > 0:
+            left[r["formType"]] -= 1
+            r = {**r, "dateFiled": day}
+        out.append(r)
+    assert not any(left.values())
+    return json.dumps(out).encode()
 
 
 def _asked(sec: FakeSec, ymd: str) -> bool:
@@ -726,6 +802,75 @@ def test_3a_a_day_published_late_is_archived_recovered_and_the_closure_clears(
     # on 12-30 covers it)
     assert _form4_receipt(tmp_path)["index_not_published"] == []
     assert not _asked(sec4, "20261225") and "2026-12-25" not in line4, line4
+
+
+@pytest.mark.parametrize("case", ["fresh_archive", "held_by_a_later_index"])
+def test_3c_a_recorded_day_is_asked_again_even_when_the_archive_reads_it_as_held(
+        tmp_path, monkeypatch, case):
+    """The reach-back asks the days after the archive's OLDEST held day that it does not
+    hold; a recorded day is asked WHATEVER the archive holds. Two ways a recorded day falls
+    outside that rule: the archive began on the run that recorded it (its oldest held day is
+    newer), or rows FILED that day reached the archive from a later day's index (it reads as
+    held). Either way SEC's late copy must still be asked and archived "published late"."""
+    bodies = ({"20261228": _some_rows_dated(_redate(JSON_1207, "20261228"), "20261224")}
+              if case == "held_by_a_later_index" else {})
+    uni = _closure_sec("2026-12-30").universe
+    if case == "held_by_a_later_index":                  # the archives hold 12-23 already
+        _pull_8k(monkeypatch, tmp_path, _closure_sec("2026-12-23"), as_of="2026-12-24",
+                 universe=uni)
+        _pull_4(monkeypatch, tmp_path, _closure_sec("2026-12-23"), as_of="2026-12-24")
+    # 12-29: windows of six calendar days cover 12-24 (missing) and 12-28 (served): recorded
+    _pull_8k(monkeypatch, tmp_path, _closure_sec("2026-12-28", bodies=bodies),
+             as_of="2026-12-29", universe=uni, days_back=6)
+    _pull_4(monkeypatch, tmp_path, _closure_sec("2026-12-28", bodies=bodies),
+            as_of="2026-12-29", days_back=6)
+    assert _receipt(tmp_path)["index_not_published"] == ["2026-12-24"]
+    assert _form4_receipt(tmp_path)["index_not_published"] == ["2026-12-24"]
+    panel, four = _panel(tmp_path), _form4(tmp_path)
+    if case == "fresh_archive":                          # 12-24 is older than both archives
+        assert panel["index_date"].min() == "2026-12-28" and four["date_filed"].min() == "20261228"
+    else:                                                # 12-24 reads as held in both
+        assert (panel["index_date"] == "2026-12-24").sum() == 2
+        assert (four["date_filed"] == "20261224").sum() == 2
+    # 12-30, the default windows (12-24 outside both): only the record can ask it
+    sec = _closure_sec("2026-12-29", published_1224=True, bodies=bodies)
+    sec4 = _closure_sec("2026-12-29", published_1224=True, bodies=bodies)
+    line = _pull_8k(monkeypatch, tmp_path, sec, as_of="2026-12-30", universe=uni)
+    line4 = _pull_4(monkeypatch, tmp_path, sec4, as_of="2026-12-30")
+    for s, got in ((sec, line), (sec4, line4)):
+        assert _asked(s, "20261224") and "2026-12-24: published late, served json" in got, got
+    assert _receipt(tmp_path)["index_not_published"] == []
+    assert _form4_receipt(tmp_path)["index_not_published"] == []
+    panel, four = _panel(tmp_path), _form4(tmp_path)
+    late = panel[panel["accession"].str.contains("-12-24", regex=False)]
+    late4 = four[four["file_name"].str.contains("-12-24", regex=False)]
+    assert len(late) == 10 and late["recovered"].astype(bool).all(), line
+    assert len(late4) == 12 and late4["recovered"].astype(bool).all(), line4
+
+
+@pytest.mark.parametrize("stop", ["empty_universe", "raised"])
+def test_3d_an_early_exit_receipt_keeps_the_not_published_record(tmp_path, monkeypatch, stop):
+    """A run that stops before reading any index writes a receipt too; the record it found
+    must survive it, or the next run forgets that the day was recorded and cannot say it
+    was published late."""
+    uni = _closure_sec("2026-12-31").universe
+    _pull_8k(monkeypatch, tmp_path, _closure_sec("2026-12-23"), as_of="2026-12-24",
+             universe=uni)
+    _pull_8k(monkeypatch, tmp_path, _closure_sec("2026-12-28"), as_of="2026-12-29",
+             universe=uni)
+    assert _receipt(tmp_path)["index_not_published"] == ["2026-12-24"]
+    with monkeypatch.context() as m:
+        if stop == "raised":
+            m.setattr(ad, "_edgar_cik_map", lambda *a: (_ for _ in ()).throw(RuntimeError("x")))
+        line = _pull_8k(m, tmp_path, _closure_sec("2026-12-29"), as_of="2026-12-30",
+                        universe=[] if stop == "empty_universe" else uni)
+    assert line.startswith("edgar_8k: FAILED ("), line
+    rec = _receipt(tmp_path)
+    assert rec["ok"] is False and rec["index_not_published"] == ["2026-12-24"], rec
+    sec = _closure_sec("2026-12-30", published_1224=True)
+    line = _pull_8k(monkeypatch, tmp_path, sec, as_of="2026-12-31", universe=uni)
+    assert _asked(sec, "20261224") and "2026-12-24: published late, served json" in line, line
+    assert _receipt(tmp_path)["index_not_published"] == []
 
 
 def test_3b_a_day_never_published_is_asked_through_the_reach_and_reported_once(
