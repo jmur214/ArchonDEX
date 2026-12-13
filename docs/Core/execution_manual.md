@@ -568,6 +568,13 @@ pytest -v tests/test_golden_path.py                  # Edge cases (data gaps, cr
 
 ### UTILITY & CLEANUP
 ```bash
+# Generated per-directory index.md files (engines/*, orchestration, scripts): regenerate,
+# or only report drift (exit 1 + "DRIFT <file>" when a docstring/class change is not
+# reflected; exit 0 + "index drift: none" when clean). Run --check before committing a
+# change that adds/renames a class or function in a synced directory.
+python scripts/sync_docs.py
+python scripts/sync_docs.py --check
+
 # Backup and start fresh backtest
 python -m scripts.run_backtest --fresh
 

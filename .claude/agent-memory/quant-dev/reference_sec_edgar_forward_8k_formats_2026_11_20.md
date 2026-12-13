@@ -7,6 +7,8 @@ metadata:
 
 Verified against real SEC responses on 2026-11-20 (SEC hosts only, the archiver's SEC user agent):
 
+- **SUPERSEDED for days after 2026-12-04:** SEC stopped publishing the form file; from 12-07 read
+  `index.<YYYYMMDD>.json` in the same folder (a missing object answers 403). See [[t431-edgar-daily-index-json]].
 - Daily form index `https://www.sec.gov/Archives/edgar/daily-index/<YYYY>/QTR<q>/form.<YYYYMMDD>.idx`:
   fixed-width lines `FORM  COMPANY NAME...  CIK  DATE  edgar/data/<cik>/<accession>.txt`; split on
   whitespace and read from the END (company names contain spaces). Form "8-K" exact excludes 8-K/A. The
