@@ -1,6 +1,6 @@
 ---
 name: t431-edgar-daily-index-json
-description: T-431 (2026-12-13) — SEC ended the daily FORM index after 2026-12-04; the 8-K feed and Form 4 archive now read index.YYYYMMDD.json first; JSON shape, identity tricks, the 15-bday self-heal, vintage semantics, 403 missing-vs-REFUSED, off-day and closure rules, and the interpreter dropping late filings
+description: T-431 (2026-12-13) — SEC ended the daily FORM index after 2026-12-04; the 8-K feed and Form 4 archive now read index.YYYYMMDD.json first; JSON shape, identity tricks, the 15-bday self-heal, vintage semantics, 403 missing-vs-REFUSED (keyed on <Code>AccessDenied</Code>), off-day rule, closures RE-ASKED inside the reach (SEC posts out of order), and the interpreter dropping late filings
 metadata:
   type: project
 ---
@@ -39,12 +39,24 @@ Round 2 (fresh-context review, six MINOR findings, all fixed on the branch):
 - A 403 is two things: S3 `AccessDenied` body = missing object; any other 403 (the Archives host's
   "Undeclared Automated Tool" page) = SEC REFUSED the client. Read the error body (bounded bytes AND
   time, read1 loop — the HTTPError fp is outside sec_http's deadline) and record only a FIXED label;
-  refusal pages can echo request data. The real missing-object body text was never seen from here.
+  refusal pages can echo request data. The director captured the real missing-object body (12-13,
+  form.20261207.idx): `<?xml ...?>\n<Error><Code>AccessDenied</Code><Message>Access Denied</Message>
+  <RequestId>` — the classifier keys on `<Code>AccessDenied</Code>`, never bare "AccessDenied" (an
+  Akamai block page says "Access Denied" in prose).
 - Off-day rule: a body with < half of ALL rows dated the day asked is unusable. Real files: form 12-04
   99.5 %, JSON 12-04 100 %, JSON 12-07 98.2 % on-day — the rule has wide margin.
 - Closure rule: every source "missing" + a later day served in the same run = not published by SEC,
-  recorded in a receipt (Form 4 got one) and skipped by the reach-back. It re-labels a fake's
-  "missing day between two served days" — test holes must be TRANSIENT failures now.
+  recorded in a receipt (Form 4 got one). It re-labels a fake's "missing day between two served
+  days" — test holes must be TRANSIENT failures now.
+- Round 3 CORRECTED the closure rule: SEC publishes OUT OF ORDER (index.20261204.json appeared on
+  12-10, after 12-07/08/09), so "skip it forever" lost real data. A recorded day is RE-ASKED every run
+  while inside the 15-bday reach; served later → `recovered=True` + "<day>: published late, served
+  <src>" and the record clears; past the reach → reported ONCE, never PARTIAL/given up. The gave_up
+  edge check must exclude recorded days, and the record must survive until the run where the day IS
+  the edge, or the edge reports it as "given up" (the `>=` vs `>` boundary mutant showed exactly that).
+- Surviving-mutant lesson again: `late = set(reach.ask) | closed` — the `| closed` only matters when
+  the recorded day sits INSIDE the next run's normal window; a test that reaches back for it cannot
+  see it. Parametrize such locks over BOTH paths that can ask the day, and assert which path asked.
 - The reviewer's surviving mutants were all unlocked branches (Form 4 time cap, carry prune, window
   LOUD), and the prune hid a real bug: it kept the day just past the reach while the line said "asked
   again". Lock every cap/prune/LOUD branch with its own test when it is written.
