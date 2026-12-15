@@ -342,7 +342,10 @@ def _mirror_book(orders, pre_trade_positions, filled_at_capture):
     journal with ONE fill predicate and ONE sign rule, so the two cannot drift.
 
     basis     — net dollars this account has paid: Σ ±filled_qty x avg price over
-                every journal fill (unchanged from T-357).
+                every journal fill (unchanged from T-357). It is ZERO OR NEGATIVE on
+                real days: a short's proceeds, or a closed book that made money
+                (account 3, 23 sessions of 2026-08-31..11-04). None ONLY when the
+                journal holds no priced fill at all, where nothing is known.
     positions — broker truth at the PRE-TRADE capture plus every fill the journal
                 recorded SINCE that capture (T-401 item 4). The mirror used the
                 pre-trade capture alone, so on a rebalance day it paired
@@ -351,12 +354,13 @@ def _mirror_book(orders, pre_trade_positions, filled_at_capture):
                 journal has not seen yet is in NEITHER number, so the slice is a
                 consistent pre-fill view instead of a half-updated one. With no
                 fill since the capture the positions are the capture, unchanged."""
-    basis = 0.0
+    basis = None
     positions = {t: int(q) for t, q in (pre_trade_positions or {}).items()}
     for o in orders:
         fq = int(getattr(o, "filled_qty", 0) or 0)
         fp = getattr(o, "filled_avg_price", None)
         if fq > 0 and fp:
+            basis = basis or 0.0
             sign = 1 if str(o.side).lower() in ("buy", "long", "cover") else -1
             basis += sign * fq * float(fp)
             new = fq - int(filled_at_capture.get(o.client_order_id, 0) or 0)
@@ -1912,7 +1916,10 @@ def main(argv=None, *, now=None, client=None, cloud=None, root=None,
             # and written no mirror at all, silently, forever.
             closes=_last_closes(sleeve_closes),
             tier_cap=float(_mirror_cap or 0) or None,
-            basis_dollars=(_basis if _basis > 0 else None),
+            # None only when the journal has no fill (T-401 refresh). The old
+            # `_basis > 0` test dropped a zero/negative basis: a flat book that had
+            # made money read exactly its cap, a short read "no basis supplied".
+            basis_dollars=_basis,
             prev_tier_equity=_prev.tier_equity,
             prev_tier_cap=_prev.tier_cap,
             prev_unavailable_reason=_prev.reason,

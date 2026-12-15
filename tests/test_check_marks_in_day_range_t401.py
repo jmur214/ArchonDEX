@@ -110,8 +110,13 @@ def test_REVIEW_C_a_raising_fetch_and_an_existing_target_are_exit_2(tmp_path, mo
     partial = [p for p in tmp_path.iterdir() if p.name.startswith(".yf.fetching-")]
     assert len(partial) == 1 and [f.name for f in partial[0].iterdir()] == ["MTUM.csv"], \
         "the partial fetch is left beside, under its own name (nothing is deleted)"
+    # a HEALTHY second source, so only the existing target can refuse (the failing
+    # fetch above would have returned 2 whatever the guard did)
+    _fake_yfinance(monkeypatch, _real_bars)
     out.mkdir()
-    assert ck.main(args) == 2
+    assert ck.main([*args, "--split", "MTUM:2026-11-05:4", "--since", SINCE]) == 2
+    assert "already exists" in capsys.readouterr().err
+    assert list(out.iterdir()) == []
 
 
 def test_REVIEW_C_unparseable_inputs_are_exit_2(tmp_path):

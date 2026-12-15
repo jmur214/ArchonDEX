@@ -680,6 +680,7 @@ def test_LOCK_R3_a_fill_already_inside_the_capture_is_never_published_twice(tmp_
     assert b.held() == {"MTUM": 25, "SGOV": 6, "VOO": 13}
     assert s["tier_equity"] is None and s["cash"] is None, s
     assert "positions disagree after trading" in s["tier_equity_unknown_reason"]
+    assert "tier_equity and tier cash withheld" in s["tier_equity_unknown_reason"]
     assert _rows(s) == b.held(), "the rows show the broker, never the doubled book"
     assert s["total_change"] is None and s["day_change"] is None
 
@@ -751,3 +752,74 @@ def test_LOCK_R3_a_failed_re_read_withholds_rather_than_vouching(tmp_path, monke
     assert s["tier_equity"] is None
     assert "could not be re-read after trading (ConnectionError)" in \
         s["tier_equity_unknown_reason"], s
+
+
+# =========================================================================== #
+# 5. account 3's path (llm_analyst) — a net basis at or below zero (2026-12-15)
+# =========================================================================== #
+class _NotesCloud(_Cloud):
+    def pull_readonly_from(self, source_prefix, rels) -> dict:
+        return {"enabled": True, "source": source_prefix, "ok": True, "rels": {}}
+
+
+def _analyst_day(root: Path, broker: _FillingBroker, day: dt.date, spy_weight: float,
+                 capsys) -> dict:
+    """One account-3 run acting on a schema-valid note dated the day before."""
+    asof, h64 = (day - dt.timedelta(days=1)).isoformat(), "a" * 64
+    d = root / "data/intel/analyst_notes"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / f"note_{asof}.json").write_text(json.dumps({
+        "as_of": asof, "market_assessment": "test",
+        "hypothetical_actions": [{"account": "shadow", "symbol": "SPY",
+                                  "set_weight": spy_weight, "target_weight": spy_weight}],
+        "provenance": {"model_id_requested": "m", "model_id_served": "m",
+                       "prompt_version": "daily/v2", "prompt_sha256": h64,
+                       "input_bundle_sha256": h64},
+        "usage": {"input_tokens": 1, "output_tokens": 1, "cost_usd": 0.0}}))
+    broker.begin(day)
+    drv.main(["--allocator", "mean_variance", "--strategy", "llm_analyst",
+              "--sleeve-notional-cap", "10000"],
+             now=dt.datetime(day.year, day.month, day.day, 14, 55, tzinfo=dt.timezone.utc),
+             client=broker, cloud=_NotesCloud(), root=str(root))
+    out = capsys.readouterr().out
+    assert "11. MIRROR   tier_equity" in out, out[-2000:]
+    return json.loads((root / SLICE_REL).read_text())
+
+
+def test_LOCK_5_a_short_and_a_closed_winner_keep_their_tier_cash(tmp_path, capsys):
+    """The driver passed the basis only when it was POSITIVE. On account 3's real
+    journal it was zero or below on 23 sessions (2026-08-31..11-04): an open short
+    read null with a false reason ("no basis supplied"), and a flat book that had
+    made money read exactly its cap with total_change 0.00 — the profit dropped."""
+    _base_root(tmp_path)
+    b = _FillingBroker()
+    b.px.update({"SPY": 700.0, "AGG": 96.0, "GLD": 340.0})
+    marks = tmp_path / "data/state/price_basis_marks.json"      # past the seeding day
+    marks.parent.mkdir(parents=True, exist_ok=True)
+    marks.write_text(json.dumps({"marks": {t: {"px": b.px[t], "run_date": "2026-11-16"}
+                                           for t in ("SPY", "AGG", "GLD")}}))
+    short = _analyst_day(tmp_path, b, dt.date(2026, 11, 17), -0.10, capsys)
+    assert b.held() == {"SPY": -1}
+    assert short["cash"] == 10_700.0, "the short's proceeds are tier cash"
+    assert short["tier_equity"] == 10_000.0 and short["total_change"] == 0.0, short
+    assert "tier_equity_unknown_reason" not in short
+
+    b.px["SPY"] = 690.0                                         # covered at a $10 profit
+    flat = _analyst_day(tmp_path, b, dt.date(2026, 11, 18), 0.0, capsys)
+    assert b.held() == {} and flat["positions"] == []
+    assert flat["cash"] == flat["tier_equity"] == 10_010.0, "the closed profit is kept"
+    assert flat["total_change"] == 10.0 and flat["day_change"] == 10.0
+
+
+def test_LOCK_5_held_shares_with_no_journal_fill_stay_unknown():
+    """The fail-closed half: shares this journal never bought have no known cost, so
+    the basis is None — passing 0.0 would claim the whole cap as cash beside them."""
+    staged = types.SimpleNamespace(client_order_id="a", ticker="VOO", side="buy",
+                                   filled_qty=0, filled_avg_price=None)
+    basis, pos = drv._mirror_book([staged], {"VOO": 12}, {})
+    assert basis is None and pos == {"VOO": 12}
+    s = build_slice(account_id="x", strategy="x", run_date="2026-11-17", as_of="t",
+                    canonical=True, positions=pos, closes={"VOO": 600.0},
+                    tier_cap=10_000.0, basis_dollars=basis)
+    assert s["tier_equity"] is None and s["cash"] is None and s["total_change"] is None
+    assert "tier cash unknown" in s["tier_equity_unknown_reason"]
