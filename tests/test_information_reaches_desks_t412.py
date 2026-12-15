@@ -265,6 +265,8 @@ def _hermetic(mp: pytest.MonkeyPatch) -> None:
         mp.setattr(ad, name, lambda *_a, **_k: "stubbed (no network in this lock)")
     for name in _POS_STUBBED:
         mp.setattr(ap, name, lambda *_a, **_k: "stubbed (no network in this lock)")
+    import scripts.archive_short_interest as si            # T-432
+    mp.setattr(si, "pull_short_interest", lambda *_a, **_k: "stubbed (no network in this lock)")
     mp.setattr(ad, "_get", _fake_sec_get)
     mp.setattr(ad, "EDGAR_8K_RATE_SLEEP_S", 0.0)
     import intelligence.event_call.eightk_body as eb

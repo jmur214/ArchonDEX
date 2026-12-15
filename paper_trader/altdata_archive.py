@@ -1,6 +1,9 @@
 """Fail-open alt-data + positioning archiving for the daily cloud pulse
 (T-2026-07-07-290 deliverable 1).
 
+T-432 (2026-12-15): FINRA short interest has its own reader,
+``scripts/archive_short_interest`` (asks by settlement date); the rest is as below.
+
 The two T-136 archivers (``scripts/archive_altdata_t136`` — GPR/EPU/GDELT/
 Polymarket/Kalshi/KXFED/FRED — and ``scripts/archive_positioning_t136`` —
 FINRA/SEC/NAAIM) run daily on the local Mac via launchd. This module folds
@@ -258,10 +261,23 @@ def run_altdata_archive(root: str, *, days_back: int = 10,
                 ("ftd", ap.pull_sec_ftd),
                 ("naaim", ap.pull_naaim),
                 ("margin", ap.pull_finra_margin),
-                ("short_interest", ap.pull_finra_short_interest),
+                # T-432: that module's pull_finra_short_interest is NOT run here any more. It
+                # never asked for the mid-month file when the 15th fell on a weekend
+                # (2026-08-14 and 2026-11-13 were missed). The reader below replaces it; the
+                # old function stays where it is, for the laptop's own job.
             ])
     except Exception as exc:
         reports.append(f"[C] archive_positioning import FAILED ({type(exc).__name__}: {exc})")
+
+    # T-432: short interest by FINRA's settlement calendar. Its own import and its own group,
+    # so a broken positioning module cannot take it down, and it takes its directory as an
+    # argument (under the run's root) instead of a module global.
+    try:
+        import scripts.archive_short_interest as si
+        _run_group("C", [("short_interest",
+                          lambda: si.pull_short_interest(root_p / POSITIONING_REL))])
+    except Exception as exc:
+        reports.append(f"[C] archive_short_interest import FAILED ({type(exc).__name__}: {exc})")
 
     # --- freshness: dedup hides silent breakage, so count TODAY-stamped rows in
     # the 24/7 snapshot sources. Zero across all of them = degraded (LOUD). ---

@@ -99,6 +99,9 @@ class TestRunArchive:
                                 (lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))
                                 if pos_raises else ok)
         monkeypatch.setattr(ap, "pull_regsho_short_volume", lambda days_back: "ok")
+        # T-432: the reader that replaced pull_finra_short_interest in the daily run.
+        import scripts.archive_short_interest as si
+        monkeypatch.setattr(si, "pull_short_interest", ok)
 
     def test_a_raising_source_never_propagates(self, monkeypatch, tmp_path):
         def boom():
@@ -270,6 +273,8 @@ def _stub_collectors(monkeypatch):
         if hasattr(ap, name):
             monkeypatch.setattr(ap, name, ok)
     monkeypatch.setattr(ap, "pull_regsho_short_volume", lambda days_back: "ok")
+    import scripts.archive_short_interest as si
+    monkeypatch.setattr(si, "pull_short_interest", ok)
 
 
 class TestAlarmMessagesDoNotContradictTheirNumbers:
