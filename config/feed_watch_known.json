@@ -1,0 +1,25 @@
+{
+ "_what": "Declared exceptions of the daily feed watch (scripts/feed_watch.py, T-433). known_states: exact fault ids that are understood, with a reason and an expiry at most 120 days after the declaration; after it the fault is reported again. acknowledged_holes: a feed, exact days, and why they can never be recovered. An incomplete entry is ignored and reported. Never acknowledge a hole without knowing why it exists.",
+ "known_states": [
+  {
+   "ids": [
+    "run:account-2:halted",
+    "run:account-2:reconcile",
+    "run:account-2:unexplained-position",
+    "run:account-2:frozen:MTUM"
+   ],
+   "reason": "Account 2 has been halted on purpose since the MTUM 4-for-1 split of 2026-11-05 was never applied to its ledger. Its reset is prepared and on hold for the owner. Only these four statements about it are silenced: a missed run, an unfinished run, a new frozen ticker or any information fault on account 2 is still reported.",
+   "declared": "2026-12-15",
+   "expires": "2027-01-29"
+  },
+  {
+   "ids": [
+    "channel:family_tracker(deploy_candidate):cash_rate"
+   ],
+   "reason": "The channel check runs only in account 1's container, and the file it wants (data/state/deploy_candidate_tracking.json) is written by account 2 under its own S3 prefix, so account 1 can never see it. It has read 'cannot be checked' on every run. The fix is to declare the channel on account 2, or to drop the row.",
+   "declared": "2026-12-15",
+   "expires": "2027-03-31"
+  }
+ ],
+ "acknowledged_holes": []
+}

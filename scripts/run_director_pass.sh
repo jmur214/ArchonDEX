@@ -30,7 +30,50 @@ mkdir -p "$LOG_DIR"
 LOG="$LOG_DIR/director_$(date +%Y-%m-%d).log"
 SNS_TOPIC="arn:aws:sns:us-east-1:407539788432:archondex-paper-alerts"
 
+# T-433: THE FEED WATCH — the owner hears about an information feed that went dark or has a
+# gap. The cloud's own checks say so in a heartbeat nobody reads; SEC's outage silenced the
+# event desk for four days in 2026-12 and nothing paged.
+#   rc 10 = subject.txt and message.txt are ready: publish them and, ONLY if the publish
+#           succeeded, --commit, so a failed publish is tried again tomorrow.
+#   rc 0  = nothing new to say.     anything else = the watch itself broke: say that.
+# $1 is empty, or --drill: the same path with a labelled message; the state is not touched.
+# perl's alarm survives exec and is the hard bound (the script's own budget is 900 s).
+feed_watch() {
+  local out="$LOG_DIR/feed_watch" rc subject message
+  /usr/bin/perl -e 'alarm shift; exec @ARGV; exit 127' 1500 \
+    "$PY" scripts/feed_watch.py --out-dir "$out" $1 2>&1
+  rc=$?
+  echo "=== feed watch rc=$rc ${1:-} ==="
+  [ "$rc" -eq 0 ] && return 0
+  if [ "$rc" -eq 10 ]; then
+    subject="$(cat "$out/subject.txt")"
+    message="$(cat "$out/message.txt")"
+  else
+    echo "FEED_WATCH_BROKEN rc=$rc"
+    subject="ArchonDEX feed watch BROKEN (launchd)"
+    message="run_director_pass.sh $(date '+%Y-%m-%d %H:%M %Z'): scripts/feed_watch.py ended with rc=$rc, so no information feed was checked today. See data/logs/director_pass/$(basename "$LOG") in the worktree that ran it."
+  fi
+  if ! "$AWS" sns publish --profile archondex --region us-east-1 \
+      --topic-arn "$SNS_TOPIC" --subject "$subject" --message "$message" 2>&1; then
+    echo "FEED_WATCH_SNS_PUBLISH_FAILED (nothing saved; tried again tomorrow; falling back to local notification)"
+    osascript -e "display notification \"feed watch could not send its email — see log\" with title \"ArchonDEX ALERT\" sound name \"Basso\"" \
+      2>&1 || echo "FEED_WATCH_LOCAL_NOTIFY_FAILED"
+    return 1
+  fi
+  [ "$rc" -eq 10 ] || return 1
+  "$PY" scripts/feed_watch.py --out-dir "$out" --commit $1 2>&1 \
+    || { echo "FEED_WATCH_COMMIT_FAILED (the same email will be sent again tomorrow)"; return 1; }
+}
+
 {
+  # FEED WATCH DRILL (ARCHONDEX_FEED_WATCH_DRILL=1): only that step, with a labelled message,
+  # published for real. No sync, no director pass, no census, no state.
+  if [ -n "${ARCHONDEX_FEED_WATCH_DRILL:-}" ]; then
+    echo "=== feed watch DRILL $(date '+%Y-%m-%d %H:%M:%S %Z') repo=$REPO aws=$AWS ==="
+    cd "$REPO" || exit 1
+    feed_watch --drill
+    exit $?
+  fi
   echo "=== director pass $(date '+%Y-%m-%d %H:%M:%S %Z') repo=$REPO aws=$AWS ==="
   cd "$REPO" || exit 1
   git fetch origin --quiet 2>&1 || echo "DIRECTOR_FETCH_FAILED (continuing; base may be stale)"
@@ -87,4 +130,6 @@ SNS_TOPIC="arn:aws:sns:us-east-1:407539788432:archondex-paper-alerts"
     osascript -e "display notification \"laptop clock census MISS rc=$CRC — see log\" with title \"ArchonDEX ALERT\" sound name \"Basso\"" \
       2>&1 || echo "LAPTOP_CENSUS_LOCAL_NOTIFY_FAILED"
   fi
+
+  feed_watch ""
 } >> "$LOG" 2>&1
