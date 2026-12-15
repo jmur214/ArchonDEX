@@ -51,9 +51,14 @@ def test_persistence_baseline_in_unit_interval():
 
 
 def _recs(model_probs, outcomes, baseline_key=None, baseline_vals=None):
+    # T-426: a G1 row needs its dates (one note per day here, resolved the same day); a
+    # row without them is left out of the pool and counted, never scored.
+    days = pd.bdate_range("2026-01-02", periods=len(outcomes))
     out = []
     for i, (p, o) in enumerate(zip(model_probs, outcomes)):
-        r = {"resolvable": True, "probability": p, "outcome": o, "category": "c"}
+        d = days[i].date().isoformat()
+        r = {"resolvable": True, "probability": p, "outcome": o, "category": "c",
+             "note_date": d, "resolve_date": d, "prediction_id": f"r{i:03d}"}
         if baseline_key:
             r[baseline_key] = baseline_vals[i]
         out.append(r)
@@ -71,12 +76,15 @@ def test_amended_g1_skilled_clears_hedger_fails():
 
 def test_recalibration_reveals_hedged_discrimination():
     # a DISCRIMINATING but HEDGED model: prob 0.55 when outcome 1, 0.45 when 0 (compressed to 0.5).
-    # raw Brier is poor; walk-forward isotonic (fit on earlier history) recovers the discrimination.
+    # raw Brier is poor; point-in-time isotonic (fit on the outcomes resolved before the
+    # note date — T-426) recovers the discrimination. Each row is written and resolved the
+    # same day, so the later days' rows have 30+ earlier-resolved rows to learn from.
     recs = []
     for i in range(60):
         o = i % 2
+        day = f"2026-08-{(i % 27) + 1:02d}"
         recs.append({"resolvable": True, "outcome": o, "probability": 0.55 if o else 0.45,
-                     "category": "c", "resolve_date": f"2026-08-{(i % 27) + 1:02d}",
+                     "category": "c", "note_date": day, "resolve_date": day,
                      "prediction_id": f"p{i:03d}"})
     g1 = eh._g1_block(recs)
     assert g1["brier_recalibrated"] < g1["brier_raw"]        # recalibration is the honest read

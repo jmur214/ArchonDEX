@@ -8,8 +8,10 @@ from intelligence.analyst import fleet_scoring as fs
 
 
 def _rec(pid, sym, by, prob, outcome, src, day="2026-08-01", resolvable=True):
+    # T-426: a scored row carries its note date (written and resolved on `day` here); a
+    # row without one is dropped and makes the A/B INCONCLUSIVE.
     return {"prediction_id": pid, "source": src, "probability": prob, "outcome": outcome,
-            "resolvable": resolvable, "resolve_date": day, "category": "px",
+            "resolvable": resolvable, "note_date": day, "resolve_date": day, "category": "px",
             "resolver": {"type": "price_above", "symbol": sym, "level": 100.0,
                          "direction": "above", "by_date": by}}
 

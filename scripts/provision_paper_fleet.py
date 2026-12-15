@@ -50,6 +50,11 @@ FLEET = [
     # deploy-drift class that produced the July outage. Only the STRATEGY changes.
     # The offense question is not lost — it lives on in the damped_offense_t298
     # virtual book, which keeps accruing untouched.
+    # CORRECTION (T-425, 2026-12-01): the two notes above were never true. The
+    # damped_offense_t298 book never accrued a clean day — its stance feed was
+    # unreachable from the account-1 run from its first session — and it is now
+    # RETIRED. Its record is the frozen S3 object plus
+    # Archive/paper_trader_damped_offense_t425/. Comment-only: nothing here renders.
     dict(key="offense-sso", strategy="deploy_candidate", minute=50,
          # T-327 ruling (2026-08-28): a dormant account's dead-man alarm sat in
          # standing ALARM for six weeks — noise that blunts the channel. While

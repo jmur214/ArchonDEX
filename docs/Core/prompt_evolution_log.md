@@ -359,3 +359,441 @@ stands, and the book-comparison common window remains 2026-09-11. A note that
 now completes where it previously truncated is the same arm answering the same
 question with the same inputs — the counterfactual is "no note at all", not "a
 different note".
+
+---
+
+## Evolution #5 — 2026-11-30 (T-419): the `no_action_reason` cap, 300 → 2000 characters
+
+**Not a prompt change and not an information-set change.** Both analyst arms see
+what they saw yesterday. Only a VALIDATION bound moves
+(`note_schema.NO_ACTION_REASON_MAX_CHARS`), and it is logged here for the reason
+Evolution #4 was: it decides which notes exist after it.
+
+**Why.** No prompt states a length for `no_action_reason` (they ask for "one
+line"), and a breach voided the whole note — its predictions with it. Replaying
+all 150 archived replies through the real services (the replay matches the
+cloud's note files on all 150 days at the old cap), nine notes were lost to it:
+
+| arm | dates | characters |
+|---|---|---:|
+| agentic | 09-21, 10-05, 10-09, 10-20, 11-03, 11-16, 11-27, 11-30 | 309–461 |
+| constrained | 11-10 | 333 |
+
+Nine of the agentic arm's 18 stated reasons are 300 characters or more. The text
+is stored exactly as written; past 2000 the note is still refused whole.
+
+**Pre-stated outcome measure:** over the next 20 sessions, zero notes in either
+arm rejected for `no_action_reason`. A rejection at the new bound means the
+replies have changed character, and the question is then why, not a higher bound.
+
+**Revert ID:** set `NO_ACTION_REASON_MAX_CHARS = 300` in
+`intelligence/analyst/note_schema.py` (one line; readers and writer share it).
+
+**Cohort impact: no new cohort, but a visible coverage step.** A no-view day whose
+reason runs past 300 characters now leaves a note where it used to leave none, in
+both arms alike. The nine voided notes stay missing; they are not backfilled.
+Readers re-validate with their own copy of the schema, so the readers' images
+(the shadow books, account 3's constructor) must carry the bound no later than
+the writer's.
+
+---
+
+## `event_interpreter/v2` — the resolver is the claim (evidence 2026-11-30, bumped 2026-11-30, T-419)
+
+**Version + file:** `event_interpreter/v2` — `config/prompts/event_interpreter/v2.txt`,
+SHA-256 `a01ae6c2e3f93c4877a7104eed4382fcc2bc348291bfb7ca82ac4ef45e371f09`.
+`v1.txt` stays on disk unmodified (`ecd3cbda…9b1b`). A test pins both hashes.
+
+> **[2026-11-30, added the same day] THE TEXT OF v2 WAS REVISED ONCE BEFORE ITS FIRST
+> USE.** The hash above is the FIRST text's. The file on disk is now
+> `b6be18892cb4bd631f1c88c3f37e04cc21b97062e1f6cdb31e7eda965fd3ec2a`. No forward
+> record carries the first hash: the event ledger was empty when the text changed.
+> What changed, why, and what it was tested on are in **"Revision before first
+> use"** at the end of this entry. Everything between here and that note describes
+> the first text and is left as it was written.
+
+**Scope of change** (by `diff v1.txt v2.txt`). Byte-identical to v1: the role
+lines, the SECURITY paragraph, the output-object header, the event taxonomy,
+`materiality` and `direction` (lines 2–4 and 6–22). Changed: the version line;
+the output-format sentence (still "JSON only", reworded); `rationale` gains
+"Your reasoning goes here."; and from the `predictions` block to the end —
+resolvers and the closing rules — the file is rewritten. v1 showed two resolver
+examples and one `op`; v2 states the three resolver types an event call may use,
+every field, the six `relative_return` ops with their exact comparison, and ONE
+sentence per resolver that the statement must be. It also forbids negation, a
+price level from memory, and any claim the three resolvers cannot express. It
+ships with `event_call/v2` (`event_schema.EventPrediction`), which refuses a
+statement that is not its resolver's sentence, and with four new ops in the
+eval harness (`gte`, `lte`, `within`, `outside`).
+
+**Trigger.** The first 109 live replies under v1 (2026-11-25 .. 11-30), replayed
+offline. None was ever accepted (a parsing defect, fixed in the same task), so
+this is what the ledger WOULD have held:
+
+| of the 134 predictions v1's schema accepts | count |
+|---|---:|
+| a two-sided band ("within ±3 %") on a one-sided resolver | 33 |
+| "underperforms by more than X" with the margin's sign reversed | 9 |
+| already expired on the day they were made | 8 |
+
+A stock that fell 20 % would have scored a "within ±3 %" claim TRUE. Beyond
+those, 42 predictions used a resolver type or op the harness does not have, and
+negated statements were scored as their opposite ("will not outperform by more
+than 150 bps" on a resolver that scores outperforming by more than 150 bps).
+
+**Pre-stated outcome measure** (written 2026-11-30, before any forward v2 record):
+
+1. **Primary — nothing is scored on a claim nobody made.** In a hand read of the
+   first 50 accepted predictions, the model's `statement` and the rendered
+   `claim` beside it say the same thing in all 50. One disagreement is a defect
+   in `prediction_problem`, to be fixed there — not in the prompt.
+2. **The desk still gets through.** At least 70 % of replies are accepted over
+   the first 100 forward calls. The live smoke was 10 of 10, which with ten calls
+   supports no figure tighter than that. Below 50 % the daily line's
+   `invalid_reasons` names the rule that is biting; read it before editing anything.
+3. **Guardrail — no price from memory.** `price_above` appears only where the
+   document states the level (the service refuses any other).
+4. **Honest null.** Acceptance is not skill. Whether the calls are any good is
+   the forward bar pre-registered in
+   `docs/Audit/event_interpreter_design_t304_2026_07_10.md`, which this bump does
+   not touch.
+
+**Revert ID.** Not one edit. `event_call/v2` refuses every v1-shaped reply (0 of
+the 109 archived ones pass), so restoring `v1.txt` in
+`paper_trader/intel_pulse.py` alone would leave a desk that keeps nothing. A
+revert is the whole T-419 event-contract commit.
+
+**Cohort note: there is no v1 cohort.** The event ledger was empty at the bump,
+so every forward event record is v2 from its first row. The analyst arms are
+untouched: their notes are still validated against resolver/v1, which refuses
+the four new ops, and a test locks that.
+
+**The smoke is not a forward record.** Ten paid calls on 2026-11-30 (ten documents
+filed 11-25 and 11-27, $0.06) went to a scratch directory, never the ledger. Two
+of the replies are vendored as test fixtures.
+
+**Addendum, 2026-11-30 (review round 3) — the prompt is unchanged; what accepts
+its replies is stricter.** Same file, same SHA-256, no version bump: no record
+exists yet, and the prompt already says "copy the sentence and fill in the
+values". An independent review got 37 of 106 adversarial statement/resolver
+pairs through the first cut of `event_call/v2`, which checked a statement by
+rules over its words, and scored as a different claim. The schema now requires:
+
+- the statement to EQUAL the resolver's sentence (whitespace, case and one final
+  period aside). Measure 1 above is therefore mechanical for the statement; the
+  hand read still checks the rendered `claim`;
+- the resolver's subject (`symbol` / `symbol_a`) to be the document's own
+  issuer, and `symbol_a != symbol_b`;
+- a trading session inside the window (`core/nyse_calendar.py`);
+- the five fields the service owns (`as_of`, `source`, `document_ref`, `symbol`,
+  `file_date`) to be the service's: a reply that states another value is refused.
+
+Re-run on the final code: the reviewer's 106 pairs — 15 accepted, each of them
+the resolver's own sentence, none scored as another claim; the 109 archived v1
+replies — 0 accepted; the 10 smoke replies — 10 accepted, all 19 statements
+byte-equal to the sentence and about the issuer. Known cost, to watch under
+measure 2: a statement that writes a level as `35.00` or `$35` where the
+resolver holds `35` is refused (`statement_not_canonical`); no `price_above`
+prediction has been observed yet.
+
+**Revision before first use, 2026-11-30 (review round 4) — the text of v2 was
+edited in place, once, and this is why that was allowed.** A prompt is edited by
+bumping its version, never in place: a record's `prompt_version` must name one
+text. That rule protects records. On 2026-11-30 there were none — the event
+ledger was empty, the interpreter had never had a reply accepted, and the first
+text had been sent to the model exactly ten times, in a smoke that wrote to a
+scratch directory. So the director ruled the text be corrected under the same
+version rather than leave a `v2` that was never used and start the record at
+`v3`. From the first forward record on, the rule holds without exception.
+
+- **Hashes.** First text `a01ae6c2e3f93c4877a7104eed4382fcc2bc348291bfb7ca82ac4ef45e371f09`;
+  revised text `b6be18892cb4bd631f1c88c3f37e04cc21b97062e1f6cdb31e7eda965fd3ec2a`
+  (pinned by `tests/test_t419_event_resolver_contract.py`). `v1.txt` unchanged.
+- **Why.** The first text said "start_date is file_date or later". A document is
+  called up to three days after it is filed, so a window that opens at the filing
+  date counts closes already known when the model is asked: a drawdown that has
+  happened, a relative move already made. 18 of the 19 windows of the first smoke
+  opened at the filing date. For a forward record that decides a prediction
+  before it is written.
+- **Scope of change** (by `diff`, 18 lines added and 9 removed, in seven places;
+  the role lines, the SECURITY paragraph, the taxonomy, the eleven sentences and
+  the closing rules are byte-identical):
+  1. `start_date` is `as_of` or later, never earlier — said for `relative_return`,
+     for `dd_exceeds` and in the dates paragraph; the worked example now says
+     which `as_of` it was written for;
+  2. `symbol_b` is exactly one of twelve named funds (SPY and the eleven sector
+     SPDRs) where the first text said "SPY, or a sector ETF";
+  3. the bounds the schema enforces: a margin at most 10000 bps and a band at
+     least 1 (the table's `M (> 0)` became `M (≥ 1)`), a drawdown threshold from 1
+     to under 100, a level above 0, an end date within 365 days of `as_of`;
+  4. a window must hold a trading day; `symbol` / `symbol_a` is the bundle's own
+     symbol; the five fields the service fills are to be omitted, or equal the
+     bundle's.
+- **What it ships with** (`event_schema`, same commits): `window_starts_before_as_of`,
+  `resolver_benchmark_not_allowed`, `resolver_value_out_of_bounds`,
+  `expiry_too_far`, a tighter ticker pattern, and exact arithmetic for a move that
+  lands on its threshold (`eval_harness`, event-ledger records only).
+- **The first text's ten replies against the revised rules:** recorded below with
+  the revised text's own smoke.
+- **Pre-stated outcome measures: unchanged** (1–4 above). Measure 2's floor for
+  the bounded smoke of the revised text was set before it ran: at least 7 of 10
+  replies accepted, or stop and report before changing anything else.
+
+**The smoke of the revised text, 2026-11-30 (not a forward record).** Ten paid
+calls through the real `run_forward`, the real SEC body fetch and the real model
+adapter into a scratch directory — the same ten documents as the first smoke
+(three filed 11-27, seven filed 11-25; called 11-30), `claude-haiku-4-5-20251001`,
+$0.0599 by the cost governor's own rows (41,361 input / 3,702 output tokens).
+
+| | first text | revised text |
+|---|---:|---:|
+| replies accepted when written | 10 of 10 | 10 of 10 |
+| the same replies against the final rules | 1 of 10 | 10 of 10 |
+| predictions | 19 | 15 |
+| statements byte-equal to the resolver's sentence | 19 | 15 |
+| windows opening before the call date | 18 | 0 |
+| windows opening on the call date | 1 | 15 |
+| benchmark | SPY ×18 | SPY ×14, XLU ×1 |
+
+Nine of the first text's ten replies are refused under the final rules, each for
+`window_starts_before_as_of` and for nothing else. The tenth (one prediction,
+its window on the call date) is accepted. Under the revised text the resolver
+shapes were `within` ×10, `gt` ×2, `lt` ×2, `gte` ×1: no `price_above` and no
+`dd_exceeds`, so the level rules and the drawdown bounds have still not met a
+live reply. All ten replies were fenced, as before. Two are vendored as
+`tests/fixtures/t419/event_replies_v2_revised_2026_11_30.json`; the first text's
+two stay beside them.
+
+---
+
+## `event_interpreter/v3` — the filing's press release is read (evidence 2026-12-01, bumped 2026-12-01, T-422)
+
+**Version + file:** `event_interpreter/v3` — `config/prompts/event_interpreter/v3.txt`,
+SHA-256 `7b254ea4b5193dcabbf660ca60bafbe982d8345186450b1e2e230e37651d0290`. `v2.txt` is
+frozen and unmodified (`b6be18892cb4bd631f1c88c3f37e04cc21b97062e1f6cdb31e7eda965fd3ec2a`, the
+text the forward ledger uses from 2026-12-02); a test pins both. New with it: the INPUT
+VERSION `8k_main+ex99/v1` (v1 and v2 are `8k_main/v1`), set by
+`event_service.INPUT_VERSION_BY_PROMPT` from the prompt version, never by a separate switch.
+Approved by the owner 2026-12-01.
+
+**Scope of change** (by `diff v2.txt v3.txt`). Line 1 (the version) and ONE inserted
+paragraph of 13 lines after the opening paragraph: an 8-K document is the whole filing — the
+main document (`document_text`) and its EX-99 exhibits (`exhibits`, each with `type`,
+`description`, `status`, `truncated`, `text`) — and `exhibits_status` is `read`, `none`,
+`partial` or `failed`, with "never conclude from its absence that the filing has none" after
+`partial` / `failed`. Everything else is byte-identical: the role lines, the SECURITY
+paragraph, the output object, the taxonomy, the resolver contract, the eleven sentences, the
+closing rules (`tests/test_t422_event_exhibits.py` compares the lines). The OUTPUT contract is
+unchanged: replies are validated against `event_call/v2` and the harness scores the same ops.
+What changes is the input: the bundle gains `exhibits_status` and `exhibits`; the price-level
+rule and `input_document_sha256` cover the main text and the exhibit text (joined by blank
+lines, no label — a label "EX-99.1" would put a number into the text the level is looked for
+in).
+
+**Trigger — what the reader read until now.** By code: `run_forward._attach_body` →
+`eightk_body.fetch_8k_text` → the filing's PRIMARY document only (the 8-K cover form), first
+60,000 characters; every allowlisted item of a filing is handed that same text. By one filing:
+ADI `0000006281-26-000087` (items 2.02, 9.01, filed 2026-11-24): 4,086 characters of cover
+boilerplate and "the full text of the press release ... is furnished herewith as Exhibit 99.1"
+— not one number. The release, `adiq426exhibit991.htm` (462,476 bytes), was never fetched. On
+the smoke below, the v2 reply on MAA said it in its own words: "the 8-K itself contains no
+substantive financial, operational, or strategic information — only a notice that a
+presentation exhibit will be available". The read-only replay (EDGAR daily form index
+2026-10-20 .. 11-30, S&P 500 members, 943 8-Ks; the laptop restart at 14:33 CST killed it after
+905 filings, 26 of 28 index days, the last two being the low-volume 11-27 and 11-30): 99.8 % of
+the 429 filings carrying item 2.02 attach an EX-99 (median exhibit text 38,306 characters, p90
+79,610), and 51 % of the 445 allowlisted filings without 2.02 (median 7,198). Over all filings
+with an EX-99: p50 29,986, p90 72,663, p95 101,341, max 235,934 characters; 509 attach one
+EX-99, 128 two, 19 three or more.
+
+**The fetch.** The filing's document list from `{accession}-index-headers.html` (~5 KB), then
+each EX-99.* document in filing order, through `eightk_body._get` — the body fetch's own
+User-Agent, SEC-only transport and 0.13 s rate sleep (≤ 7.7 req/s, serial) — and the body's own
+`_html_to_text`. Replay: 0 index fetch failures, 0 parse failures, 1.92 SEC GETs and 1.37 s per
+filing (p95 2.83 s). The replay found one trap, fixed before any use: two filings (DOC, UDR)
+attach a PDF beside every HTML EX-99 under the same type; they now count as unofficial copies
+(listed, not read, no failure) — re-read live, both are `read`.
+
+**The cap: `EXHIBIT_MAX_CHARS` = 30,000 characters per filing, shared in filing order;
+`EXHIBIT_MAX_DOCS` = 4.** Measured on the replay (888 allowlisted filings, 1,191 item
+documents; tokens at the smoke's measured 3.43 characters a token on exhibit text, and at a
+conservative 3.0; Haiku 4.5 input $1 per million tokens):
+
+| cap (chars) | + chars per document | + $ per document | filings cut (of 661 with an EX-99) | + $/month at 802 docs (12-month mean) |
+|---:|---:|---:|---:|---:|
+| 10,000 | 6,522 | 0.0022 – 0.0024 | 519 | 1.73 – 1.94 |
+| 20,000 | 11,721 | 0.0037 – 0.0042 | 426 | 2.94 – 3.33 |
+| **30,000** | **15,939** | **0.0049 – 0.0056** | **331** | **3.93 – 4.46** |
+| 40,000 | 18,979 | 0.0058 – 0.0066 | 218 | 4.64 – 5.27 |
+| 60,000 | 22,301 | 0.0068 – 0.0077 | 92 | 5.41 – 6.16 |
+
+Where the 30,000 cut falls, on 20 long earnings releases (2.02, exhibit text over 30,000): the
+headline revenue / earnings wording appears in the first 3,500 characters in 19 of the 19
+where it was found; outlook / guidance wording appears before 30,000 in 20 of 20; the
+financial statements begin at a median 20,522 characters (p25 18,956, p75 28,822). The cap
+keeps the narrative, the reported numbers, the outlook and the head of the statements and
+cuts the back half of the tables; going to 60,000 buys mostly tables for about $1.50 a month
+more. Every exhibit records its full length, the length read and `truncated`.
+
+**Cost and the governor.** Volume: 802 allowlisted 8-K item documents a month on the 12-month
+research-panel mean (Jun 2025 – May 2026), 1,125 in the peak month (Feb 2026), 1,260 at the
+pulse's own ceiling (60 a run × 21 runs); the replay window ran 45.8 a day. A v2 call costs
+about $0.005 – 0.006 (smoke; live event calls 2026-11-25 .. 12-01: $0.005 – 0.010). The event
+desk at v3: about $9 a month at the mean volume, $12 – 13 in a peak month, $14 – 15 at the
+ceiling; with the analyst, agentic arm, watchdog and scan (about $2.2 – 2.6 a month, Sep – Nov)
+the total stays at $11 – 17 a month. The governor still caps it: the event desk runs on the
+shared ledger with a $20 line ($30 less the $10 reserve) and each call is checked BEFORE it is
+made at a projected $0.10, which exceeds the worst-case v3 call (60,000 main + 30,000 exhibit
+characters at 3 characters a token + the prompt + 1,500 output tokens ≈ $0.040). So the event
+desk's calls are the first refused (`skipped:budget_breach`; the batch stops and the rest
+defer), the analyst steps continue to $30, and no step can pass $30. A test holds the refusal
+under v3. Time: +1.4 s per new filing before its first call (cached for its other items), about
++45 s of the 240 s run budget on a mean replay day.
+
+**Pre-stated outcome measure** (written 2026-12-01, before any forward v3 record):
+
+1. **Primary — the exhibits are read.** Over the first 100 forward v3 8-K documents,
+   `exhibits_status` is `read` or `none` for at least 95; `failed` + `partial` at most 5 (the
+   replay: 0 of 905 after the PDF-twin fix). Above that, read `exhibit_failed_reasons` in the
+   EVENT-FEED line before changing anything.
+2. **The record still gets through.** At least 70 % of replies accepted over the first 100
+   forward v3 calls (v2's measure 2, unchanged). The smoke: 3 of 3.
+3. **Cost.** The event desk's spend in any calendar month at most $15; no
+   `skipped:budget_breach` on the event desk in the first full v3 month. Above it, lower the
+   cap — which is a new input version and a new prompt version, never an edit under v3.
+4. **Guardrail.** A `price_above` level is accepted only where the main document or an
+   exhibit states it; hand-read the first 10 such predictions against the exhibit text.
+5. **Honest null.** Reading the release is information, not skill. Whether v3 calls are better
+   than v2 calls is NOT tested by this bump: the v2 segment runs from 2026-12-02 to the first
+   T-422 run, a few days, too short for any comparison. Each segment is scored by
+   `prompt_version` against the forward bar pre-registered in
+   `docs/Audit/event_interpreter_design_t304_2026_07_10.md`, which this bump does not touch.
+
+**Revert ID.** `paper_trader/intel_pulse.py`: `config/prompts/event_interpreter/v3.txt` →
+`v2.txt` and `event_interpreter/v3` → `event_interpreter/v2`. Because the input follows the
+prompt, that one edit also stops the exhibit fetch, and the bundle is again the pre-T-422 one
+key for key (a test locks it). No data change.
+
+**Cohort note.** Two segments of one ledger. v2 rows (from 2026-12-02 until the first run on
+the T-422 image) read the main document only; v3 rows read main + EX-99. Every row written by
+T-422 code carries `input_version` and `event_call.inputs` (refs, `chars`, `chars_read`,
+`truncated`, `exhibits_status`, `exhibits_reason`, `exhibit_fetch_failed`,
+`unofficial_copies_skipped`); a row with no `input_version` is a v2 row written before T-422.
+The eval summary's `by_prompt_version` already separates the segments; a finer cut (rows whose
+exhibits could not be read) joins the prediction log to the ledger on `note_id`. A v3 call on
+an 8-K without its exhibits attached, or exhibits under v2, is refused before any spend, so
+neither segment can hold the other's input. The analyst arms' code and prompts are
+byte-identical, but the agentic arm's `query_events` returns event calls that are
+exhibit-informed from the first v3 row: the `rates_and_events_fed` treatment caveat in
+`config/information_cohorts.json` ("the press release is a separate exhibit it does not
+read") goes stale then. Whether that is a new analyst cohort is the analyst owner's call; it
+is not edited here.
+
+**The smoke is not a forward record.** Five paid calls on 2026-12-01 (the brief's maximum),
+`claude-haiku-4-5-20251001`, through the real `run_forward`, the real SEC body and exhibit
+fetch and the real model adapter, into a scratch directory outside the repository (lost in the
+14:33 restart; the figures below were read before it). Three 8-Ks filed 2026-11-30 under v3,
+then two of them under v2, so the exhibits' token cost is measured on the same documents.
+$0.0468 by the governor's own rows. No prompt caching occurred (both prompts are under the
+model's cacheable minimum).
+
+| document | prompt | exhibits read | input tokens | output | $ | result |
+|---|---|---|---:|---:|---:|---|
+| MAA `…26-482059#7.01` | v3 | EX-99.1, 63,811 → 30,000 chars (truncated) | 12,672 | 295 | 0.0141 | accepted |
+| PRU `…26-480753#7.01` | v3 | EX-99.1 – 99.4, 27,522 chars | 10,002 | 622 | 0.0131 | accepted |
+| DUK `…26-132820#8.01` | v3 | EX-99.1, 4,436 chars | 5,361 | 604 | 0.0084 | accepted |
+| MAA | v2 | — (`not_read`) | 3,514 | 297 | 0.0050 | accepted |
+| DUK | v2 | — (`not_read`) | 3,841 | 462 | 0.0062 | accepted |
+
+MAA under v2 was "routine, no substantive information"; under v3 the model read the
+conference deck (still routine, 0.22). PRU under v3 read the exhibits on the Japanese
+regulator's orders and called it `legal_regulatory`, bearish, 0.65. DUK's cover form already
+summarised its rate case, and both versions read it the same way.
+
+**Revision before first use, 2026-12-01 (review by execution) — the v3 text was edited in
+place, once.** No forward v3 row exists (the T-422 image is not deployed), so the director's
+T-419 rule applies: a text is corrected under its version only while nothing carries it. The
+hash above is the FIRST text's; the file is now
+`86d63fe348468c73926234d25e2d1603657b5510f296f551a9e8d5ffac2990c5` (pinned by
+`tests/test_t422_event_exhibits.py`). `v2.txt` is unchanged.
+
+- **Why.** EDGAR serves every document inside an SGML wrapper (`<DOCUMENT>`, `<TYPE>`,
+  `<SEQUENCE>`, `<FILENAME>`, `<DESCRIPTION>`, `<TEXT>`), which converts to 45–51 characters,
+  so an exhibit of nothing but images measured as a READ exhibit. Live: UDR
+  `0000074208-26-000090` (7.01; its only exhibit, 43 images) came back read at 45 characters,
+  and a real v3 call called the slide deck it never saw "routine_non_material … no substantive
+  developments". The fetch now strips the wrapper before measuring, and an exhibit with images
+  and under 200 characters of text is `empty`: its text is not handed on, the row records its
+  `images`, and the EVENT-FEED line counts `exhibits_empty`.
+- **Scope of change** (by `diff`): the `"read"` bullet of the inserted paragraph only — it now
+  names `over_char_cap` beside `over_doc_limit` (MINOR 4 of the same review: once the cap is
+  spent no further exhibit is fetched) and says that an exhibit with `"status": "empty"` is
+  images the model cannot see, never to be judged or read as "routine". Everything else is as
+  stamped above.
+- **Same review, code only:** a prompt file whose first line is not the call's
+  `prompt_version` is refused before any fetch (a v3 label on the v2 text ran and labelled its
+  rows v3); the run's time budget is checked before every exhibit GET, and a read it cuts short
+  defers the document instead of calling it on half a filing; a partial read is reported with
+  the exhibits read and not read; the $20 event line is locked through the real
+  `run_intel_pulse`.
+- **Pre-stated outcome measures: unchanged**, with `empty` counted as read for measure 1 —
+  the exhibit was fetched; what it shows is not text.
+
+---
+
+## Evolution #6 — 2026-12-03 (T-430): both analyst arms' output cap to 4,000 tokens, matched
+
+**Not a prompt change and not an information-set change.** Both arms see what they saw
+yesterday: same prompts (`daily/v4`, `daily_agentic/v2`), same tools, same bundle, same model.
+Only how much each arm is permitted to WRITE changes: the constrained arm 1,500 → 4,000, the
+agentic arm 3,000 → 4,000. Logged here for the reason Evolution #4 was: a generation parameter
+is provenance for every note produced after it. On the user's word (2026-12-03).
+
+**Why.** Measured on the cloud raw replies 2026-08-14 → 12-03, 78 days per arm: the
+constrained arm's reply was cut off at 1,500 on 5 days (08-27, 09-08, 10-15, 11-03, 12-02),
+each note voided; its median complete reply is ~3,300 characters and its longest ~4,700, so
+1,500 binds at the tail. The agentic arm has not been cut off since 09-28, but its longest reply
+(11-30, 7,212 characters ≈ 2,200 tokens) was ~75 % of its 3,000 cap. The model does not see the
+cap, so a higher one cannot make a reply longer or different; it only stops voiding the long
+ones. Equal caps take output budget out of the constrained-vs-agentic comparison.
+
+**How.** Before T-430 the constrained arm sent the shared governor cap
+(`llm.max_output_tokens`, 1,500), which the watchdog and the 8-K event interpreter also send.
+That key is unchanged, so they keep 1,500. The constrained arm now reads its own key,
+`tiers.daily_constrained` (4,000), as the agentic arm has read `tiers.daily_agentic` since
+T-360 (now 4,000). Both arms apply one rule (`analyst_service._arm_output_cap`: an arm's cap may
+raise the governor's, never lower it). Each raw reply records the cap handed to its model
+call: `raw_<date>.json` and `agentic_raw_<date>.json` gain `max_output_tokens`. The live adapter
+puts that value on the wire as `max_tokens` unless it is 0, which it replaces with
+`tiers.daily.max_output_tokens`; an arm's own cap is always a positive integer (a present
+malformed value — 0, -1, `true`, `"4000"`, `4000.9`, `null` — makes that arm's step
+`error:ValueError` with no call, never a silent fallback). The agentic cap binds each hop of
+its tool loop, as before.
+
+**Pre-stated outcome measure** (written 2026-12-03, before any reply under the new cap):
+
+1. **The artifact.** The first cloud `raw_<date>.json` and `agentic_raw_<date>.json` on the
+   T-430 image both carry `"max_output_tokens": 4000` (the cap handed to the model call); a
+   1,500 or 3,000 there means the image or the settings file is not the one shipped.
+2. **Truncation stops.** Over the first 20 sessions on the new image, no note in either arm is
+   voided `invalid:truncated`. A reply that stops at `max_tokens` with a 4,000 cap means the
+   replies have changed character, and the question is then why, not a higher cap.
+3. **Nothing else moves.** The typical reply is not longer: the median constrained reply stays
+   near ~3,300 characters (a higher cap the model does not see cannot lengthen it).
+4. **Timeout watch.** The adapter's 60-second request timeout (`api.timeout_seconds`, shared by
+   every caller) now bounds a reply up to 4,000 tokens on one non-streaming call. A
+   `skipped:model_call_error:ReadTimeout` in either arm's INTEL status is the sign it binds; it
+   voids the note (no raw file), and if the provider completes and bills a call the client gave
+   up on, the spend ledger does not record it (not established either way here). That knob is
+   shared and is not changed here.
+
+**Revert ID:** in `config/llm_settings.json` set `tiers.daily_constrained.max_output_tokens`
+to 1500 (or delete the block: the arm then sends the governor's 1,500 with no code change) and
+`tiers.daily_agentic.max_output_tokens` to 3000. Each raw file then records the reverted cap.
+
+**Cohort note.** No new prompt version and no new information set. A note that now completes
+where it was voided is the same arm answering the same question with the same inputs — the
+counterfactual is no note at all — but the coverage of the constrained arm steps up on the long
+days, so the boundary is stamped by the director in `config/information_cohorts.json` at the
+first-artifact read (the first run on the T-430 image, read from the recorded cap). This entry
+does not edit that file.

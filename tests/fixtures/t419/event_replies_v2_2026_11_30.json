@@ -1,0 +1,27 @@
+{
+ "_about": "T-419. Two replies of the event interpreter under event_interpreter/v2, from the bounded live smoke of 2026-11-30 (10 paid calls into a scratch directory, never the forward ledger; claude-haiku-4-5). `response` is byte-for-byte what the model returned — still inside a markdown fence, although v2 also asks for none. Both meet event_call/v2 as written: each statement is its resolver's own sentence. The filing text is NOT stored: the tests use a synthetic body.",
+ "replies": [
+  {
+   "case": "one_band_prediction",
+   "document_ref": "0001140361-26-045892#5.02",
+   "as_of": "2026-11-30",
+   "symbol": "VTRS",
+   "file_date": "2026-11-27",
+   "item_code": "5.02",
+   "model_id_served": "claude-haiku-4-5-20251001",
+   "prompt_sha256": "a01ae6c2e3f93c4877a7104eed4382fcc2bc348291bfb7ca82ac4ef45e371f09",
+   "response": "```json\n{\n  \"event_type\": \"routine_non_material\",\n  \"materiality\": 0.15,\n  \"direction\": \"neutral\",\n  \"rationale\": \"W. Don Cornwell's retirement from Viatris's Board of Directors effective December 1, 2026, with no disagreement cited, is a routine board composition change without material operational or strategic implications.\",\n  \"predictions\": [\n    {\n      \"statement\": \"VTRS's return is within 200 bps of SPY's from 2026-11-30 to 2026-12-14.\",\n      \"probability\": 0.72,\n      \"horizon\": \"10 trading days\",\n      \"resolver\": {\n        \"type\": \"relative_return\",\n        \"symbol_a\": \"VTRS\",\n        \"symbol_b\": \"SPY\",\n        \"start_date\": \"2026-11-30\",\n        \"end_date\": \"2026-12-14\",\n        \"op\": \"within\",\n        \"margin_bps\": 200\n      }\n    }\n  ],\n  \"suspected_prompt_injection\": false\n}\n```"
+  },
+  {
+   "case": "three_predictions",
+   "document_ref": "0001193125-26-480257#8.01",
+   "as_of": "2026-11-30",
+   "symbol": "XYZ",
+   "file_date": "2026-11-27",
+   "item_code": "8.01",
+   "model_id_served": "claude-haiku-4-5-20251001",
+   "prompt_sha256": "a01ae6c2e3f93c4877a7104eed4382fcc2bc348291bfb7ca82ac4ef45e371f09",
+   "response": "```json\n{\n  \"event_type\": \"legal_regulatory\",\n  \"materiality\": 0.72,\n  \"direction\": \"bearish\",\n  \"rationale\": \"Block, Inc. announced an agreement in principle to settle a federal securities class action for approximately $442.5 million, representing a material cash outflow and contingent liability that is subject to court approval and creates near-term uncertainty around the company's financial position.\",\n  \"predictions\": [\n    {\n      \"statement\": \"XYZ underperforms SPY by more than 300 bps from 2026-11-27 to 2026-12-15.\",\n      \"probability\": 0.38,\n      \"horizon\": \"15 trading days\",\n      \"resolver\": {\n        \"type\": \"relative_return\",\n        \"symbol_a\": \"XYZ\",\n        \"symbol_b\": \"SPY\",\n        \"start_date\": \"2026-11-27\",\n        \"end_date\": \"2026-12-15\",\n        \"op\": \"lt\",\n        \"margin_bps\": -300\n      }\n    },\n    {\n      \"statement\": \"XYZ's return is within 500 bps of SPY's from 2026-11-27 to 2026-12-31.\",\n      \"probability\": 0.52,\n      \"horizon\": \"30 trading days\",\n      \"resolver\": {\n        \"type\": \"relative_return\",\n        \"symbol_a\": \"XYZ\",\n        \"symbol_b\": \"SPY\",\n        \"start_date\": \"2026-11-27\",\n        \"end_date\": \"2026-12-31\",\n        \"op\": \"within\",\n        \"margin_bps\": 500\n      }\n    },\n    {\n      \"statement\": \"XYZ falls 10% or more below its highest close from 2026-11-27 to 2026-12-20.\",\n      \"probability\": 0.42,\n      \"horizon\": \"20 trading days\",\n      \"resolver\": {\n        \"type\": \"dd_exceeds\",\n        \"symbol\": \"XYZ\",\n        \"threshold_pct\": 10,\n        \"start_date\": \"2026-11-27\",\n        \"end_date\": \"2026-12-20\"\n      }\n    }\n  ],\n  \"suspected_prompt_injection\": false\n}\n```"
+  }
+ ]
+}

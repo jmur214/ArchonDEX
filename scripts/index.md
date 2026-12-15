@@ -208,16 +208,94 @@
 
 ### `archive_altdata_t136.py`
 **Module Docstring:** scripts/archive_altdata_t136.py
+- **Class `_UnparseableClose`**: A close time the API returned that does not parse: discovery fails closed on it
+- **Class `_RequestBudget`**: A request cap and a wall-clock deadline (time.monotonic()) shared by one run's
+  - `def take()`
+- **Class `_SeriesResult`**: No docstring
+- **Class `_IndexDay`**: One business day's daily index as read: the rows of the asked forms (None when no
+  - `def note()`
+  - `def all_missing()`: Every source answered definitively that SEC does not have the file.
+- **Class `_Closures`**: One run's days not published by SEC (EDGAR_NOT_PUBLISHED), from the record the last
+  - `def said()`
+  - `def receipt()`
+- **Class `_ReachBack`**: The self-heal's plan for one run (T-431): the days to ask beyond the window.
 - **Function `pull_gpr()`**: No docstring
 - **Function `pull_epu()`**: No docstring
 - **Function `snapshot_polymarket()`**: No docstring
-- **Function `snapshot_kalshi()`**: No docstring
+- **Function `select_kalshi_series()`**: The macro series to archive. Pure (no network).
+- **Function `discover_kalshi_series()`**: Write the reviewed series list (``config/kalshi_macro_series.json`` by default) from
+- **Function `load_kalshi_series()`**: (the listed series — ticker, category — and the config's `discovered` date). The
+- **Function `snapshot_kalshi()`**: Daily snapshot of the OPEN markets in every series listed in the reviewed config.
+- **Function `resolve_kalshi_snapshots()`**: Outcomes for the series_v1 snapshot rows, one GET per event. Never raises.
+- **Function `resolve_polymarket_snapshots()`**: Outcomes for the Polymarket snapshot rows, one GET per market. Never raises (one
 - **Function `snapshot_kxfed()`**: Daily snapshot of the FULL KXFED (Fed funds rate) bucket distribution —
 - **Function `pull_fred_rate_path()`**: The FRED resolution series (DFEDTARL/U + EFFR) — what the KXFED markets
 - **Function `snapshot_cef()`**: Daily CEF panel: NAV, price, DISCOUNT (+52wk avg, z-scores), distribution rate.
 - **Function `pull_form4_index()`**: EDGAR Form 4 (insider transactions) DAILY-INDEX archive.
+- **Function `pull_8k_items()`**: The forward 8-K feed for the tracked universe (see the block comment above). Never
 - **Function `pull_usaspending()`**: USASpending.gov federal contract awards (free, structured, underexplored).
-- **Function `pull_credit_spread_oas()`**: Deep ICE BofA OAS history: recover from Wayback (once), then append the live
+- **Function `pull_credit_spread_oas()`**: Deep ICE BofA OAS history: recover from Wayback, then append the live rolling tail
+- **Function `main()`**: No docstring
+
+### `archive_options_snapshots.py`
+**Module Docstring:** scripts/archive_options_snapshots.py
+- **Class `ConfigError`**: The universe config is missing or malformed: the run cannot know what to expect.
+- **Class `KeysError`**: Alpaca keys are missing or cannot go into a header (the message names no value).
+- **Class `SlotError`**: The requested slot does not match the clock; the rows would be mislabelled.
+- **Class `UnderlyingSpec`**: One declared underlying; an index declares a price proxy and may have no IV.
+- **Class `ArchiveConfig`**: The validated universe config (see config/options_archive_universe.json).
+  - `def declared()`
+  - `def required()`
+  - `def no_iv()`
+  - `def subset()`: The same rules on a declared subset (a smoke run); the subset is the denominator.
+- **Class `CalendarView`**: Alpaca's calendar around ``today`` next to the rules. ``is_open`` is the union: a day is
+  - `def is_open()`
+  - `def close_time()`
+  - `def disagreement()`
+  - `def record()`
+- **Class `Verdict`**: The day's judgement: status, whether to write, and the coverage detail.
+- **Class `ApiError`**: An Alpaca call failed for good. The message is built here (path, status, redacted
+  - `def __init__()`
+- **Class `AuthError`**: 401: the keys are wrong — every later call would fail the same way.
+- **Class `BudgetSpent`**: The run's wall-clock budget is gone; no further request is made.
+- **Class `AlpacaReadClient`**: GET-only Alpaca client: per-host pacing under the published limits, retries with backoff
+  - `def __init__()`
+  - `def set_budget()`
+  - `def budget_spent()`
+  - `def get()`
+  - `def calendar()`
+  - `def stock_snapshots()`
+  - `def contracts()`
+  - `def chain()`
+- **Class `RefPrice`**: The band/bound references and the stored underlying fields for one underlying.
+- **Class `UnderlyingResult`**: One underlying's rows plus what was expected, returned, and any error.
+- **Class `RunOutcome`**: A run's exit code, status, one-line message and its run-log record.
+- **Function `load_config()`**: Parse and validate the universe config. Every malformation is a ConfigError.
+- **Function `load_keys()`**: Alpaca keys from the process environment, else from ``env_file`` (read, not loaded into
+- **Function `nyse_holidays()`**: Full-day NYSE closures by rule (ad-hoc closures are only in Alpaca's calendar).
+- **Function `is_trading_day_rules()`**: No docstring
+- **Function `previous_trading_day_rules()`**: The latest rule-based trading day strictly before ``d``.
+- **Function `read_calendar()`**: Alpaca's calendar for +/-7 days. Usable only if every entry parses and the list holds a
+- **Function `resolve_session()`**: (session to capture, reason). None = nothing is due (closed day, near_close slot).
+- **Function `select_expiries()`**: The next ``n_weekly`` weekly expiries, then the next ``n_monthly`` monthlies.
+- **Function `parse_occ()`**: Vectorized OCC symbol parse: root (1-6 chars), YYMMDD, C/P, strike x1000 (8 digits).
+- **Function `real_quote_mask()`**: Rule v2: a row is a REAL quote only when its values are usable, never merely present:
+- **Function `coverage_table()`**: Per declared underlying: rows, real, listed (returned AND in the contract listing),
+- **Function `judge()`**: Fail closed, against what was EXPECTED. An underlying is covered when all hold:
+- **Function `empty_frame()`**: No docstring
+- **Function `to_table()`**: Coerce a frame to the fixed SCHEMA, value by value (an odd value becomes null).
+- **Function `snapshots_frame()`**: Flatten an Alpaca option-snapshot payload ({OCC symbol: snapshot}) into stored columns.
+- **Function `contracts_frame()`**: The trading API's option_contracts listing -> contract, root, expiry, style, OI.
+- **Function `dedup()`**: Union and dedup on (snap_date, slot, contract): a real-quote row beats a non-real one,
+- **Function `day_path()`**: No docstring
+- **Function `read_day()`**: A day file, or ValueError if it is unreadable or lacks a stored column.
+- **Function `write_day()`**: Merge with the session's existing file (dedup) and write atomically (temp +
+- **Function `reference_prices()`**: Delayed-SIP latest trade and this session's close for every stock/ETF and every declared
+- **Function `build_rows()`**: One underlying's stored rows in the fixed schema, with the real-quote flag.
+- **Function `fetch_underlying()`**: Contracts (expiries + OI), then one chain call per selected expiry. Any failure becomes
+- **Function `append_run_log()`**: No docstring
+- **Function `run_archive()`**: One archive run. Whatever happens, one record of it reaches the run log.
+- **Function `verify_store()`**: Is every session that is due captured? (now: a datetime in ET, or a date = 18:30 ET.)
 - **Function `main()`**: No docstring
 
 ### `archive_positioning_t136.py`
@@ -1059,6 +1137,7 @@
 - **Class `FleetVerdict`**: No docstring
   - `def detail()`
 - **Function `judge_heartbeat()`**: Problems in one account's heartbeat. An absent field is a problem, never a pass.
+- **Function `judge_source_register()`**: (problems, notes) in one account's ``source_register`` block. A MISSING block (when
 - **Function `judge_book()`**: Problems in one live_book/v1 state file.
 - **Function `evaluate()`**: No docstring
 - **Function `main()`**: No docstring
@@ -1206,7 +1285,8 @@
 - **Function `check_suite()`**: Run the fast tier; on FAILURE, persist WHICH tests failed.
 - **Function `check_doc_lint()`**: No docstring
 - **Function `check_index_drift()`**: The sync_docs index drift: index.md auto-generated sections that no longer match the code's
-- **Function `check_census()`**: Read-only census review. The census is the referee — the janitor READS it and
+- **Function `check_census()`**: The LAPTOP's clock census (T-428). Read-only; the census is the referee — the
+- **Function `laptop_census()`**: The laptop clock census as a NOTIFYING step, for a job that is not the janitor.
 - **Function `check_worktree_canon()`**: Worktree hygiene: is this worktree clean — apart from what this run wrote —
 - **Function `check_launchd_canon()`**: Registered launchd jobs must map to LIVE tasks, or carry an exemption.
 - **Function `check_relay_gap()`**: WHICH TREE DO TONIGHT'S CHECKS CERTIFY? A statement, never a gate (2026-10-14).
@@ -1926,6 +2006,18 @@
 **Module Docstring:** T-186 — one paper day in the cloud (EventBridge → Fargate → here).
 - **Class `_FailClosed`**: A [NN-FAIL-CLOSED] halt inside a strategy pipeline — carries the driver
   - `def __init__()`
+- **Class `_AltdataSync`**: The run's two alt-data pulls (S3 -> local, read-only for trading).
+  - `def __init__()`
+  - `def ensure()`
+- **Class `_AnyName`**: Stands in for the source_register module if it cannot even be imported: every
+  - `def event_interpreter_problems()`
+- **Class `_NullRegister`**: Stands in when the source register cannot be built: the run goes on, and the tail
+  - `def __init__()`
+  - `def arrived()`
+  - `def read()`
+  - `def outcome()`
+  - `def raised()`
+  - `def block()`
 - **Function `main()`**: Run one cloud paper day. ``now``/``client``/``cloud``/``root`` are injectable
 
 ### `run_paper_day_t163.py`
@@ -2316,6 +2408,134 @@
 - **Function `share_behind()`**: No docstring
 - **Function `cmd_probes()`**: POST-HOC DESCRIPTIONS requested by the independent review (round 1). NOT pre-registered, NOT a
 - **Function `cmd_btop50_get()`**: One GET to barclayhedge.com with a generic client name and no contact detail; the response
+- **Function `main()`**: No docstring
+
+### `t409_real_money_home.py`
+**Module Docstring:** T-409 — where the owner's real money should sit: an after-tax household decision study.
+- **Class `InputError`**: A load-bearing input is missing, unparseable, stale or md5-mismatched. The run halts.
+- **Class `ControlFailed`**: A positive control did not reproduce its published number. The run halts.
+- **Class `Owner`**: Owner facts (2026-11-20 answers) and labelled defaults; real 2026 dollars.
+- **Class `Config`**: No docstring
+- **Class `LotBook`**: Tax lots of one fund in the taxable account. All lots share the fund's price-only index.
+  - `def __init__()`
+  - `def buy()`
+  - `def value()`
+  - `def gain()`
+  - `def live()`
+  - `def sell_hifo()`: Highest basis per share first (the lowest gain per dollar sold).
+  - `def harvest()`: Realise every lot whose value is >= theta below its basis; the replacement keeps the shares.
+  - `def realize_gains_prorata()`: The robo's sell-and-rebuy: `frac` of every lot is sold and immediately rebought. A gain lot realises
+  - `def realize_lt_gains_upto()`: Sell long-term gain lots, largest gain per dollar first, until `room` of gain is realised.
+- **Class `TaxYear`**: No docstring
+- **Class `Arm`**: No docstring
+- **Class `PathInputs`**: One path: monthly arrays of length T (months), plus derived price-only indices.
+- **Class `ArmResult`**: No docstring
+- **Class `Progress`**: Arm-path progress on stderr. Never part of the results.
+  - `def __init__()`
+  - `def add()`
+- **Function `md5_of()`**: No docstring
+- **Function `require_file()`**: No docstring
+- **Function `read_manifest()`**: No docstring
+- **Function `load_french_daily()`**: Ken French daily factors -> DataFrame[mkt_rf, rf] in decimals, DatetimeIndex. Sentinels halt.
+- **Function `load_cpi()`**: No docstring
+- **Function `load_dividend_yield()`**: Shiller D/P (annual) by month from the repo CSV; carried forward past the last dividend, capped.
+- **Function `accrual_fractions()`**: Per-bar year fractions (fee basis 365.25, financing basis 360). 'bar252' reproduces T-315.
+- **Function `levered_fund_returns()`**: Daily-reset L-x fund: L*gross - (L-1)*(financing + spread) - ER, all per bar.
+- **Function `year_change_mask()`**: True on the first bar and on the first bar of each later calendar year (positional, T-399).
+- **Function `control_t399()`**: T-399 corrected static 2x on T-306 D-B, $10k, frozen T-315 conventions (bar252, add-back).
+- **Function `robo_daily()`**: Monthly-rebalanced proxy (T-287 robo_clean): legs net of ER, cash at the bill, 1.5 bp turnover.
+- **Function `accumulate_annual()`**: Contribute each January (first bar of each calendar year from `start`), compound daily.
+- **Function `control_t287()`**: T-287 canonical: buy-hold SPY TR and the schwab_like proxy, $7k each January from 2000-10-30.
+- **Function `run_controls()`**: Both controls must reproduce to within $1; otherwise HALT before any arm is computed.
+- **Function `build_monthly_panel()`**: Daily funds compounded to calendar months. Columns are monthly simple returns unless named.
+- **Function `apply_belief()`**: Shift the arithmetic equity return by h per year of calendar time, scaled by each fund's exposure.
+- **Function `stationary_bootstrap()`**: Politis-Romano stationary bootstrap of month indices (circular), shape (n_paths, length).
+- **Function `bracket_tax()`**: Ordinary federal tax on `taxable` with 2026 single brackets scaled by the CPI index `idx`.
+- **Function `annual_tax()`**: Incremental tax caused by the taxable account in one year (nominal), Form 1040 order.
+- **Function `zero_rate_room()`**: Largest extra long-term gain this year that adds no federal tax (income tax + NIIT), found by bisection
+- **Function `make_path()`**: No docstring
+- **Function `roth_contribution()`**: Real Roth contribution in January of 0-based year `year0` (prereg rev. 5 §2).
+- **Function `contribution_schedule()`**: Real contributions per month (taxable, Roth) and the real PV of all contributions after month t.
+- **Function `phase_of()`**: No docstring
+- **Function `wages_of()`**: No docstring
+- **Function `simulate()`**: Run one arm on one path, month by month (nominal dollars; reported in real 2026 dollars).
+- **Function `liquidation_tax()`**: The year-40 sale of every taxable lot, taxed through `annual_tax` (20 % bracket and NIIT included)
+- **Function `panel_arrays()`**: No docstring
+- **Function `run_paths()`**: No docstring
+- **Function `summarize()`**: Bootstrap paths carry Monte Carlo SEs and probabilities. Overlapping historical cohorts are NOT
+- **Function `cohort_index_paths()`**: Every pre-registered January start must fit the panel; one that does not HALTS (never a silent skip).
+- **Function `choose()`**: The owner's rule (prereg rev. 5 §3.4), per decision.
+- **Function `static_mix_returns()`**: No docstring
+- **Function `gate_and_sortino()`**: No docstring
+- **Function `load_jst()`**: No docstring
+- **Function `jst_cohorts()`**: Per JST country: 40-year cohorts of household 1x vs annual-reset leverage (pre-tax, uncapped by Roth
+- **Function `us_reset_calibration()`**: On the L1 panel: the same household rule with the daily-reset SSO blend (monthly steps, January
+- **Function `decision_rows()`**: Every row name `--decision-row` may take; the pair is offered only if both of its rows are run.
+- **Function `check_decision_row()`**: No docstring
+- **Function `resolve_pair()`**: Read each decision in both rows. Agreement is the choice; disagreement is the default arm, flagged. The
+- **Function `arm_path_total()`**: How many arm-paths `study` runs for `cfg` (the runtime is this times roughly 5-9 ms).
+- **Function `main_tree_of()`**: The main working tree behind `tree`: itself if it is one, the owner of a linked worktree, else None.
+- **Function `guarded_data_dirs()`**: Every data/ tree the run may not write under: the control root's, this checkout's, and the main tree's
+- **Function `logw()`**: No docstring
+- **Function `study()`**: No docstring
+- **Function `canonical_md5()`**: No docstring
+- **Function `independent_ref_terminal()`**: REF re-derived without the study's lot book, tax engine or schedule code. Valid only with zero
+- **Function `control_study_path()`**: The study's own path (French loader -> monthly panel -> simulate -> lots -> annual_tax at the final
+- **Function `cmd_run()`**: No docstring
+- **Function `print_summary()`**: No docstring
+- **Function `cmd_fetch()`**: No docstring
+- **Function `main()`**: No docstring
+
+### `t415_e2_coverage_census.py`
+**Module Docstring:** scripts/t415_e2_coverage_census.py
+- **Class `CensusError`**: A load-bearing input is missing or a control failed. Never degrade to a plausible count.
+- **Class `Inputs`**: No docstring
+  - `def membership()`
+  - `def calendar_csv()`
+  - `def processed_dir()`
+  - `def t265_dir()`
+  - `def calendar_pinned()`
+  - `def panel_8k()`
+  - `def live_tickers()`
+  - `def form345_glob()`
+  - `def wiki_html()`
+  - `def wanted_csv()`
+  - `def firstrate_csv()`
+- **Class `BarIndex`**: Dates with a usable bar (close > 0, volume > 0) per ticker, per coverage mode.
+  - `def processed_file()`
+  - `def t265_file()`
+  - `def dates()`
+- **Function `require()`**: No docstring
+- **Function `md5_file()`**: No docstring
+- **Function `md5_manifest()`**: md5 over sorted 'name:md5' lines — one pin for a directory's files actually read.
+- **Function `load_calendar()`**: No docstring
+- **Function `load_membership()`**: No docstring
+- **Function `load_issuer_symbols()`**: (sym, cik, first, last, n) from every Form 345 SUBMISSION table on disk.
+- **Function `normalize_symbol()`**: No docstring
+- **Function `load_live_maps()`**: No docstring
+- **Function `member_cik()`**: The CIK filing Forms 3/4/5 under this symbol around the membership interval (most filings).
+- **Function `resolve_candidates()`**: (own-ticker candidates, successor candidates, identity status) for one member interval.
+- **Function `departure_kind()`**: No docstring
+- **Function `classify_reason()`**: No docstring
+- **Function `load_changes()`**: No docstring
+- **Function `interval_coverage()`**: One row per (member interval, calendar year) with member-days and covered days per mode.
+- **Function `pct()`**: No docstring
+- **Function `coverage_by_year()`**: No docstring
+- **Function `coverage_by_kind()`**: No docstring
+- **Function `window_summary()`**: No docstring
+- **Function `earnings_events()`**: Deduped earnings releases with the first trading day the market can react on.
+- **Function `predict()`**: Each release at date d predicts the same-quarter release at d + 364, rolled to a trading day.
+- **Function `prediction_census()`**: How far "last year's release + 364 days" lands from the actual release, in TRADING days.
+- **Function `calendar_crosscheck()`**: 8-K reaction days against the pinned vendor calendar (`earnings_dates_pinned`, 2008+):
+- **Function `week_ends()`**: No docstring
+- **Function `announcers_per_week()`**: Distinct PIT members whose predicted reaction day falls in (week_end[i-1], week_end[i]].
+- **Function `weeks_summary()`**: No docstring
+- **Function `dated_member_share()`**: No docstring
+- **Function `departed_cik_share()`**: No docstring
+- **Function `firstrate_unlock()`**: Weekdays of under-covered wanted-list members a FirstRate `-DELISTED` series would reach
+- **Function `positive_controls()`**: Known answers on this module's own code path. A miss HALTS the census.
+- **Function `refuse_data_path()`**: The census never writes into any data tree (the worktree's, the main checkout's, or --data-root).
+- **Function `run()`**: No docstring
 - **Function `main()`**: No docstring
 
 ### `tail_rescore_t234.py`

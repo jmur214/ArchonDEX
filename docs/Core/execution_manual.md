@@ -568,6 +568,13 @@ pytest -v tests/test_golden_path.py                  # Edge cases (data gaps, cr
 
 ### UTILITY & CLEANUP
 ```bash
+# Generated per-directory index.md files (engines/*, orchestration, scripts): regenerate,
+# or only report drift (exit 1 + "DRIFT <file>" when a docstring/class change is not
+# reflected; exit 0 + "index drift: none" when clean). Run --check before committing a
+# change that adds/renames a class or function in a synced directory.
+python scripts/sync_docs.py
+python scripts/sync_docs.py --check
+
 # Backup and start fresh backtest
 python -m scripts.run_backtest --fresh
 
@@ -1160,6 +1167,60 @@ aws iam get-role-policy --role-name archondex-paper-scheduler-role \
 # regsho/FTD/short-interest/NAAIM/margin. Output: data/macro_data/alt/*.parquet
 .venv/bin/python scripts/archive_altdata_t136.py
 .venv/bin/python scripts/archive_positioning_t136.py
+# 2026-11-17 — the prediction-market archive:
+#  - kalshi_snapshots.parquet now reads the *_dollars / *_fp fields; every row from July
+#    to 2026-11-17 is price-less (the legacy fields went null);
+#  - polymarket_snapshots.parquet gains best_bid/best_ask/last_trade_price/spread/liquidity;
+#  - both REFUSE to write a day in which every price is null (a "FAILED … LOUD" line; the
+#    verifier's zero-fresh-rows gate then fails the wrapper);
+#  - kalshi_resolutions.parquet / polymarket_resolutions.parquet: each run looks up
+#    ≤ 300 captured-with-a-price markets past their close/end with no final outcome yet
+#    (local launchd path only; the cloud pulse runs the snapshots, not the resolvers).
+# Privacy: the owner's contact UA goes to sec.gov hosts ONLY; every other host gets
+# "ArchonDEX-research/1.0" (locks: tests/test_archive_altdata_ua_privacy.py).
+# 2026-11-19 (T-405) — the Kalshi archive selects by SERIES:
+#  - every kalshi_snapshots.parquet row before 2026-11-19 is a KXMVE sports parlay with no
+#    quote (kept, never rewritten); use rows with selector == "series_v1" (+ series_ticker);
+#  - the daily snapshot reads ONLY config/kalshi_macro_series.json (reviewed + committed;
+#    401 series on 2026-11-19: ~5.7k rows, ~400 requests, ~86 s, 2 workers). It writes
+#    NOTHING (FAILED … LOUD) when the list is missing/empty, no market comes back, any price
+#    is outside [0, 1] (a units change), or < 50 % of rows carry a real quote (bid > 0,
+#    last > 0, or 0 < ask < 1; 99.4 % on 2026-11-19). On a PARTIAL day (< 90 % of listed
+#    series completed — an empty pull counts as completed — or the budget cut the run) it
+#    keeps the real rows but the line says FAILED and the daily run exits 1, so the
+#    wrapper alarms. The line names the list's discovered date and WARNs past 60 days.
+#    The daily run exits 1 ONLY on a FAILED kalshi / kalshi_resolve / polymarket_resolve
+#    line (the other feeds stay gated by the freshness verifier and cadence budgets).
+#    The resolvers look up only rows with a real quote (locks:
+#    tests/test_archive_kalshi_series.py).
+#  - discovery keeps a series with an open event, or a recurring (not one_off) series whose
+#    latest settled event closed within 120 days (one quarterly cycle + 4 weeks; the close
+#    is read from the historical API when the event settled before the cutoff), so
+#    weekly/monthly/quarterly series between events stay listed; ~650 extra lookups.
+#  - kalshi_resolutions.parquet: resolves ONLY selector == "series_v1" rows, ONE GET PER
+#    EVENT (/events/{event_ticker}; ≤ 150 events/run, earliest close first; ~35-45 events
+#    close a day, so ~40 requests/day). Never-asked events go first; re-asks of events not
+#    yet settled follow, least recently asked first, and one whose close is > 30 days old is
+#    re-asked at most weekly. Markets settled before /historical/cutoff (~2 months back)
+#    leave the live API (the live event lists 0 markets, /markets/{t} 404s) but stay in
+#    the historical API: a ticker missing from its live event listing, or in an event that
+#    404s, is looked up by event in /historical/markets?event_ticker=, then on its own
+#    (live /markets/{t}, then /historical/markets/{t}; ≤ 50 tickers/run). It is recorded
+#    final "not_found" ONLY when both single-market endpoints 404, and never marked final
+#    from a listing that lacks it, nor from a single-market answer for another ticker.
+#    A ticker whose lookup errors gets a NON-final row (status "lookup_error",
+#    resolved_via "error") so the stale-event weekly hold applies to it — filter
+#    final == True for outcomes. New columns: expiration_value (the underlying's settle
+#    value), resolved_via (event | historical | market | market+historical | error).
+#    Kalshi timestamps come as "…:00Z" and "…:00.484355Z"; the module parses them with
+#    format="ISO8601" (pandas 3 otherwise NaTs the second shape silently), and discovery
+#    FAILS (config not written) if a returned lookback close does not parse.
+# Re-discover the series list from the live API (rewrites the config; ~3 min, ~600
+# requests; review the one-line-per-series diff before committing):
+.venv/bin/python scripts/archive_altdata_t136.py --discover-kalshi-series
+# Smoke the Kalshi snapshot + resolver into a scratch dir (NEVER data/):
+.venv/bin/python scripts/archive_altdata_t136.py --kalshi-only --out-dir /tmp/kalshi_smoke
+#   --kalshi-config PATH reads (snapshot) or writes (discovery) a different series list.
 
 # The scheduled path: launchd runs the wrapper daily at 17:30 CT (= 18:30 ET).
 # Wrapper logs to data/macro_data/alt/logs/archive_YYYY-MM-DD.log and prints
@@ -1227,7 +1288,8 @@ rm -f ~/Library/LaunchAgents/com.archondex.t295-population.plist
 ```bash
 # Freshness verifier — did TODAY's snapshot rows actually land? (The T-136
 # archivers exit 0 unconditionally; this is the real failure gate.)
-# rc 0 = all 24/7 sources fresh; 1 = zero-row source(s); 2 = verifier broke.
+# rc 0 = all 24/7 sources fresh; 1 = zero-row source(s) or the T-416 options check
+# failed; 2 = verifier broke.
 .venv/bin/python scripts/verify_altdata_snapshot.py
 
 # The wrapper runs it automatically after both archivers and alarms on ANY
@@ -1236,6 +1298,72 @@ rm -f ~/Library/LaunchAgents/com.archondex.t295-population.plist
 # NOTE: the launchd job is PERMANENT (canonical ~EOD 18:30 ET local series);
 # the cloud pulse's 09:45 ET capture is a separate pre-open series on S3.
 # Do NOT retire one into the other (program-doc amendment 2026-07-08).
+```
+
+### Options snapshot archive (T-416, 2026-11-20; hardened 2026-11-24) — our own quotes + IV history, forward
+
+```bash
+# Daily snapshot of option quotes, last trade, implied vol, greeks and OCC open interest
+# for the universe in config/options_archive_universe.json (SPY, QQQ, IWM, XSP + 45 large
+# S&P names; 4 weekly + 2 monthly expiries; strikes in [0.8 x min, 1.2 x max] of the session
+# close and the delayed-SIP last trade), from Alpaca's FREE "indicative" feed. GET-only.
+# Output: data/macro_data/options/options_snapshot_YYYY-MM-DD.parquet (one per ET session,
+# zstd, fixed schema, deduped on (snap_date, slot, contract)) + one JSON line per run,
+# including refused and crashed runs, in data/macro_data/options/_archive_runs.jsonl
+# (--verify needs it: it says what each run EXPECTED). An unreadable day file is renamed
+# _corrupt_...; nothing is deleted. Keys: env, else --env-file (default <repo>/.env).
+# rc 0 = OK or SKIP; 1 = FAILED; 2 = broken (keys/config/slot/crash); 142 = the wrapper's
+# hard bound killed it.
+.venv/bin/python scripts/archive_options_snapshots.py
+
+# SLOT. Default --slot eod captures the last session that has CLOSED: after the close it is
+# today; after midnight, before the open, on weekends and holidays it is the previous session,
+# captured late if it is missing (else SKIP). Between the open and the close eod is REFUSED
+# (rc 2): an intraday capture needs --slot near_close, which is refused outside the session.
+# Both slots live in one day file and never overwrite each other.
+.venv/bin/python scripts/archive_options_snapshots.py --slot near_close
+
+# Smoke into a scratch dir (NEVER data/). From an agent worktree pass the main .env:
+.venv/bin/python scripts/archive_options_snapshots.py --out-dir /tmp/opt_smoke \
+    --env-file /Users/jacksonmurphy/Dev/trading_machine-2/.env
+#   --underlyings SPY,AAPL,XSP  a declared SUBSET (it becomes the coverage denominator)
+#   --config PATH               a different universe file
+
+# COVERED = >= 10 real rows (rule v2) AND >= 30 % of the name's rows real AND >= 90 % of the
+# contracts the listing named came back AND >= 4 expiries came back AND no single (bid, ask)
+# on > 25 % of its real rows. FAILED = zero real quotes (nothing written), < 90 % of names
+# covered, or a REQUIRED one (SPY/QQQ/IWM/XSP) not covered (rows kept). The OK line names
+# every name that was not covered.
+
+# Store check only (no API call): re-judges the last due session BY CONTENT against the run
+# log, and requires an eod capture for EVERY session since the first file. A gap alarms every
+# day until it is recorded in the config: "acknowledged_gaps": {"2026-12-01": "reason"}.
+# rc 0 / 1.
+.venv/bin/python scripts/archive_options_snapshots.py --verify
+
+# CALENDAR: a day is skipped only when Alpaca's calendar AND the NYSE rules both say closed.
+# On an ad-hoc closure the run says CALENDAR DISAGREEMENT and fails (no fresh quotes) that day;
+# --verify excuses it from the next session on.
+
+# Scheduled path: run_altdata_archivers.sh runs it (rc printed as options=<rc>, its own
+# term in the ALTDATA_ARCHIVER_FAILED condition; the drill forces it to 99) under a 2400 s
+# hard bound (ARCHONDEX_OPTIONS_TIMEOUT_S) BEFORE verify_altdata_snapshot.py, whose LOCAL-ONLY
+# options check runs the same --verify logic. launchd fires at 17:30 LOCAL time: in a time zone
+# where that is before 16:00 ET the eod slot is refused, loudly.
+
+# INTRADAY capture (T-418): a second launchd job fires 11:30 CT = 12:30 ET, Monday-Friday,
+# and runs --slot near_close through its own wrapper. Log:
+# data/macro_data/alt/logs/options_intraday_YYYY-MM-DD.log. Outside 09:35-12:55 ET (a late
+# firing after the laptop woke) it logs OPTIONS_INTRADAY_MISSED and captures nothing; inside
+# the window a non-zero rc prints OPTIONS_INTRADAY_FAILED and alarms (SNS + local).
+bash scripts/run_options_intraday.sh           # manual invocation of the wrapper
+cp scripts/launchd/com.archondex.options-intraday.plist ~/Library/LaunchAgents/
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.archondex.options-intraday.plist
+launchctl kickstart gui/$(id -u)/com.archondex.options-intraday   # fire now (test)
+launchctl bootout gui/$(id -u)/com.archondex.options-intraday     # retire
+# The cloud paper path is unchanged (paper_trader/altdata_archive.py lists untouched).
+# Read the store:  pd.read_parquet("data/macro_data/options")  (the run log is skipped);
+#                  filter slot == "eod" for the daily series.
 ```
 
 ### THIRD-STREAM CANDIDATE BATTERY — same-day $0 verdict (2026-08-25, T-313 formalized)
@@ -1348,6 +1476,55 @@ vs its twin beyond 10 pp recorded as clean (a split or a bad mark — the record
 that date); a book parked 5+ sessions. An unreadable object is a FAIL, never a pass. The
 nightly janitor runs the same function as its `fleet_health` check. Run it at the start of any
 session that will say anything about the fleet.
+
+To read ONE paper-state object read-only (T-425, 2026-12-01), copy it to a scratch directory
+OUTSIDE `data/` (in a worktree `data/` is a symlink to main's live data):
+
+```bash
+aws s3 ls --profile archondex --recursive s3://archondex-results-407539788432/ | grep <name>   # find the key
+aws s3 cp --profile archondex --only-show-errors \
+  s3://archondex-results-407539788432/paper_state/data/state/<file>.json <scratch>/<file>.json
+```
+
+Account prefixes: `paper_state` (account 1), `paper_state_offense_sso` (account 2),
+`paper_state_ai_trader` (account 3). These are reads; never `cp` the other way.
+
+### T-412 — does the information reach the desks? (2026-11-20)
+
+```bash
+python -m pytest tests/test_information_reaches_desks_t412.py -q       # two real main() days, hermetic
+python -m pytest tests/test_t412_review_locks_2026_11_24.py -q         # the 2026-11-24 review, one lock per finding
+```
+
+No new CLI: the daily run (`scripts/run_paper_cloud_day.py`) does the work and prints it. On
+account 1, after the orders: `POST-TRADE PUSH` (the order journal is durable BEFORE the slow
+steps), then `ALTDATA-PULL early=` (only the few files read before step 7; step 7 still pulls the
+whole hoard, and pushes nothing when that pull was incomplete), `EDGAR-8K` (the forward 8-K item
+feed into `data/macro_data/alt/edgar_8k_items.parquet` + `edgar_8k_fetch_receipt.json`, SEC hosts
+only; a line starting `FAILED` or `PARTIAL` is a degraded feed and says why),
+`THESIS-FALSIFIERS[<desk>]` (fired / not_fired / pending / unresolvable), `EVENT-FEED` (what the
+event interpreter saw and called; since T-419 also `invalid=` / `skipped=` and, when either is
+non-zero, `invalid_reasons={cause: count}` / `skipped_reasons={…}` — the top five causes, the rest
+under `(other)`; the same counts ride in the register's `intel_pulse` outcome) and an `EVAL` line
+with the share of today's judged predictions that resolved, and the reasons and symbols of those
+that did not (if the eval step raises, the line is `EVAL warn: <error>` and
+`data/intel/analyst_eval_summary.json` is rewritten with `status: failed` and no metrics — the
+census clock `eval_scored_when_due` then reads MISS; it advances only on a summary with
+`status: ok` and today's `as_of`, and says what it found otherwise).
+Since T-422 (event_interpreter/v3) the `EVENT-FEED` line also carries
+`exhibits=read:<n>/none:<n>/failed:<n>` — per document called, whether the filing's EX-99
+press-release exhibits were read, the filing has none, or they could not be read (failed or
+partial) — and, when any failed, `exhibit_failed_reasons={cause (status): count}`; a failed
+read is a register problem by name, and its ledger row carries `exhibit_fetch_failed: true`.
+Each row of `data/intel/event_calls.jsonl` carries `input_version` and
+`event_call.inputs` (the documents read, their character counts, `truncated`).
+`python -m pytest tests/test_t422_event_exhibits.py -q` holds it. On EVERY account, at the tail:
+`12. SOURCES` — the
+source register (`paper_trader/source_register.py`), also written to the heartbeat as
+`source_register`. Read it as: each declared source, each reader, a verdict (fresh / absent /
+empty / stale / undated / read_before_arrival / not_run / retired) and the arrival steps; any
+verdict but fresh/retired is in `problems` and makes the block `degraded`. It never changes
+`canonical`.
 
 ### T-379 — CEF discount reversion, wide universe, one-day execution skip (2026-11-10)
 
@@ -1947,6 +2124,25 @@ python -m scripts.lazy_prices.b6_harness_sp --census-only --spec d_similarity --
 python -m pytest tests/test_b6_harness_sp.py -q
 ```
 
+T-265 arm (AMENDMENTS 5–8): the text stream's re-tries and gap fill, the text census, and the
+standalone T-265 harness (B-2's segment/death/ADV machinery by reference,
+`scripts/smallcap_t265_b2_common.py`). The harness verifies the freeze manifest, re-measures B-2's
+price census and HALTS (exit 2) on any mismatch or on a §7.7 floor (< 300 ranked / < 40 per tercile,
+after the ADV band) before any return.
+
+```bash
+python -m scripts.lazy_prices.b6_stream_t265 --retry-errors --min-interval 0.45 --disk-floor 10   # re-attempt CIKs whose only record is a transient failure
+python -m scripts.lazy_prices.b6_stream_t265 --overlap-fill --min-interval 0.45 --disk-floor 10   # AMENDMENT 7: the 252 S&P-overlap firms with unfetched 2015+ filings, full history
+python -m scripts.lazy_prices.b6_stream_t265 --overlap-fill --shard 0/2 --min-interval 0.45 --disk-floor 10   # two workers (0/2 and 1/2) together <= 4.5 req/s; SIGTERM flushes, resumable by CIK
+python -m scripts.lazy_prices.b6_census --t265                # text-only census: coverage, rates vs S&P, the fill check, eligibility on the S&P harness's grid
+python -m scripts.lazy_prices.b6_census --t265-fill-pop       # AMENDMENT 8's ONE population-controlled fill check (exit 0 PASS / 2 FAIL)
+python -m scripts.lazy_prices.b6_harness_t265 --write-manifest   # once, at the freeze: every T-265 signal file + rows + md5, LM md5
+python -m scripts.lazy_prices.b6_harness_t265 --census-only --all --out data/b6_local/harness_t265/census
+python -m scripts.lazy_prices.b6_harness_t265 --smoke --out data/b6_local/harness_t265/smoke   # first 12 months, sanity only, never quoted
+python -m scripts.lazy_prices.b6_harness_t265 --all --out data/b6_local/harness_t265/run1   # gate + H_OOS + diagnostics; run twice, compare results.md5
+python -m pytest tests/test_b6_t265_fill.py tests/test_b6_harness_t265.py -q
+```
+
 ## B-5 levered diversified book vs 1× SPY under Roth financing (T-382, added 2026-11-11)
 A standalone harness (the T-311 pattern; never `BacktestController`). Pre-registration:
 `docs/Sources/prereg_b5_levered_diversified_2026-11-11.md`, frozen at `535a3fc`, amendment 1 at
@@ -2084,3 +2280,56 @@ python -m pytest tests/test_t398_stacked_trend_overlay.py -q   # Panel on a synt
 ```
 Verdict: `docs/Audit/t398_stacked_trend_overlay_verdict_2026-11-14.md` (H1 NOT MET; the interval
 straddles zero).
+
+## T-415 (E-2) — survivorship and announcement-date census (added 2026-11-20)
+A read-only, COUNTS-ONLY census for candidate E-2 (the earnings-announcement premium as a weekly
+basket of PIT S&P 500 members). No return, price-level statistic or portfolio is computed: price
+files are read for the dates of usable bars only, 8-Ks for dates, times and items only.
+- Inputs (md5-pinned in the output): the PIT membership, the SPY calendar, `data/processed` and
+  T-265 bars (dates), the T-137 8-K panel, the live SEC ticker map, the Form 345 SUBMISSION tables
+  (symbol → CIK), the Wikipedia changes snapshot, the 2026-10-23 wanted-names and FirstRate tables.
+- Two coverage modes: `any` (every free store) and `clean` (the B-6 ruling R1 rule: T-265 bars at
+  any date, `data/processed` only on/after 2020-04-09). The declared ticker exclusions count as
+  NOT covered.
+- No network, no `.env`. Refuses to write under any data tree. A worktree without `data/` passes the
+  main checkout's tree with `--data-root` (read-only).
+- Fail-closed: a missing input or a failed positive control exits 2 with `[T415-census] HALT`.
+
+```bash
+python -m scripts.t415_e2_coverage_census --data-root /Users/jacksonmurphy/Dev/trading_machine-2/data --out <scratch>/t415_census.json   # ~25 s
+python -m scripts.t415_e2_coverage_census --data-root /Users/jacksonmurphy/Dev/trading_machine-2/data --controls-only   # the seven positive controls only
+python -m pytest tests/test_t415_e2_coverage_census.py -q   # synthetic: date rules, identity, modes, fail-closed paths
+
+## T-409 — where the owner's real money sits: the after-tax household decision study (added 2026-11-20)
+A standalone harness for the DRAFT prereg `docs/Sources/prereg_real_money_home_t409_DRAFT_2026-11-19.md`
+(revision 5, the freeze candidate). The full run is authorised only after the director freezes it; until
+then, run `--smoke` and the tests.
+- Arms are ordinary manual choices at Schwab: keep the robo; leave the program without selling; VOO; a 2×
+  ETF in the Roth. Nothing uses the trading machine, the paper fleet or a repo strategy.
+- `fetch` writes ONLY into `--inputs`: French daily factors; FRED CPIAUCNS through the API (FRED_API_KEY from
+  the environment or `--env-file`, never printed); a copy of the repo's Shiller CSV; JST R6 with `--jst`; a
+  `manifest.json` of md5s. Re-fetched files will NOT match `INPUT_MD5`: use the frozen archive,
+  `/Users/jacksonmurphy/Dev/_research_snapshots/t409_real_money_home_2026-11-20/inputs/`.
+- `run` checks the flags first (the full run needs `--jst` and `--decision-row`; the row is checked against the
+  rows this configuration computes), then the manifest and `INPUT_MD5`, then the FIVE positive controls, and
+  HALTS on a failure:
+  - T-399 bar and corrected static 2× on T-306 ($1 tolerance);
+  - T-287 buy-hold and `schwab_like` as published ($1);
+  - the study path: REF through `simulate` against an independent recurrence ($0.01).
+- `--decision-row pair` (the rule for an owner with no stated view) reads the choice in both
+  `param:h=+0.00` and `param:h=-0.02`; agreement is the choice, disagreement is K1 (flagged). A row name is the
+  owner's override.
+- `--progress` prints arm-path progress on stderr. The full run is 668,400 arm-paths: plan 55–100 minutes a run,
+  twice. The output is `results.json` plus `results.md5` (deterministic, seed 409).
+- `run` REFUSES an `--out` under any `data/` tree: the control root's, this checkout's, and the main tree's
+  behind a worktree (literal and symlink-resolved).
+
+```bash
+python -m scripts.t409_real_money_home fetch --inputs <scratch>/t409/inputs \
+    --shiller-csv <repo>/data/macro/shiller_ie_data.csv --env-file <repo>/.env --jst
+python -m scripts.t409_real_money_home run --inputs <frozen-inputs-dir> --out <scratch>/t409/smoke \
+    --control-root <repo> --smoke --jst --decision-row pair   # plumbing only: 10-year cohorts on 1985+, 16 paths
+python -m scripts.t409_real_money_home run --inputs <frozen-inputs-dir> --out <scratch>/t409/run_A \
+    --control-root <repo> --jst --decision-row pair --progress  # THE FULL RUN — only after the freeze; run twice, md5 must match
+python -m pytest tests/test_t409_real_money_home.py -q   # T409_CONTROL_ROOT=<repo> adds the data-backed control test
+```

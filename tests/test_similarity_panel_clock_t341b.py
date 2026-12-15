@@ -65,9 +65,19 @@ def test_budget_boundary_is_inclusive(tmp_path):
     assert _similarity_panel_refreshed(tmp_path, _receipt(tmp_path, 46)).status == MISS
 
 
-def test_clock_is_registered(tmp_path):
-    """The panel must be COVERED, not merely fixable — the T-338 one-registry rule."""
-    names = {c.name for c in REGISTRY}
-    assert "similarity_panel_refreshed" in names
-    covered = {p for c in REGISTRY for p in c.covers}
-    assert REL in covered, "the receipt must be a declared covered path"
+# T-428 (2026-12-03): this test used to assert the clock was REGISTERED. The clock is now
+# RETIRED — the refresh was never scheduled (no plist, cron or pulse step; the only receipt
+# is the 2026-08-15 ran=false bootstrap) and the panel has no consumer (the T-341 flag was
+# never built; B-6 Lazy Prices was refuted in both arms), so it alarmed every day about a
+# feed nothing feeds and nothing reads. The check's design, tested above, is kept intact
+# for whoever re-registers it. Re-pointed, not deleted: the one-registry rule now reads
+# "the receipt is either covered by a live clock or recorded as a retired one, with the
+# condition for bringing it back".
+def test_clock_is_RETIRED_with_its_reregister_condition_not_silently_dropped():
+    from paper_trader.clock_census import CLOCK_NOTES, RETIRED_CLOCKS
+    assert "similarity_panel_refreshed" not in {c.name for c in REGISTRY}
+    assert "similarity_panel_refreshed" not in CLOCK_NOTES
+    rec = RETIRED_CLOCKS["similarity_panel_refreshed"]
+    assert rec["artifact"] == REL and rec["retired"] == "2026-12-03"
+    assert "never been scheduled" in rec["reason"] and "REFUTED" in rec["reason"]
+    assert "FIRST schedule the refresh" in rec["reregister_when"]

@@ -189,13 +189,17 @@ def test_clock_notes_are_surfaced_in_the_census_detail(tmp_path):
     c = run_census(root=str(tmp_path), as_of="2026-08-26")
     for name in CLOCK_NOTES:
         assert c["detail"][name].get("note"), f"{name} lost its note in the output"
-    assert "T-341" in c["detail"]["similarity_panel_refreshed"]["note"]
+    # T-428: re-pointed from similarity_panel_refreshed, which was RETIRED (see
+    # clock_census.RETIRED_CLOCKS) — its note moved into the retirement record.
+    assert "asleep or off" in c["detail"]["janitor_ran_nightly"]["note"]
 
 
 def test_a_note_never_converts_a_miss_into_a_pass(tmp_path):
-    """An annotation explains a finding; it must never suppress one."""
+    """An annotation explains a finding; it must never suppress one.
+    (T-428: re-pointed to janitor_ran_nightly — the similarity clock was retired.)"""
     c = run_census(root=str(tmp_path), as_of="2026-08-26")
-    assert c["detail"]["similarity_panel_refreshed"]["status"] == MISS
+    assert c["detail"]["janitor_ran_nightly"]["note"]
+    assert c["detail"]["janitor_ran_nightly"]["status"] == MISS
     assert c["degraded"] is True
 
 

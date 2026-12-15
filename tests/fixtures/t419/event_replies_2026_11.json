@@ -1,0 +1,35 @@
+{
+ "_about": "T-419. Three replies of the live event interpreter (claude-haiku-4-5, prompt event_interpreter/v1), copied from the cloud raw-reply archive (paper_state/data/intel/llm_raw/raw_event_calls_2026-11.jsonl). `response` is byte-for-byte what the model returned, markdown fence included. `symbol`, `file_date` and `item_code` come from the forward 8-K panel row of the same document. The filing text itself is NOT stored: the tests use a synthetic body. Each is a reply event_call/v2 must refuse: a two-sided statement (\"within ±3%\") on a one-sided resolver, an invented resolver type, and a null price level.",
+ "replies": [
+  {
+   "case": "band_on_one_sided_resolver",
+   "document_ref": "0000006281-26-000087#2.02",
+   "as_of": "2026-11-25",
+   "symbol": "ADI",
+   "file_date": "2026-11-24",
+   "item_code": "2.02",
+   "model_id_served": "claude-haiku-4-5-20251001",
+   "response": "```json\n{\n  \"event_type\": \"earnings_result\",\n  \"materiality\": 0.65,\n  \"direction\": \"neutral\",\n  \"rationale\": \"Analog Devices announced Q4 FY2026 earnings results on November 24, 2026; the 8-K discloses results but does not provide detail sufficient to assess beat/miss or guidance implications without reviewing the press release exhibit.\",\n  \"predictions\": [\n    {\n      \"statement\": \"ADI stock will close within ±3% of its November 24 close within 5 trading days of the earnings announcement.\",\n      \"probability\": 0.52,\n      \"horizon\": \"5 trading days\",\n      \"resolver\": {\n        \"type\": \"relative_return\",\n        \"symbol_a\": \"ADI\",\n        \"symbol_b\": \"SPY\",\n        \"start_date\": \"2026-11-24\",\n        \"end_date\": \"2026-12-01\",\n        \"op\": \"lt\",\n        \"margin_bps\": 300\n      }\n    },\n    {\n      \"statement\": \"ADI will not fall below $180 per share within 10 trading days of this earnings announcement.\",\n      \"probability\": 0.58,\n      \"horizon\": \"10 trading days\",\n      \"resolver\": {\n        \"type\": \"price_above\",\n        \"symbol\": \"ADI\",\n        \"level\": 180,\n        \"direction\": \"above\",\n        \"by_date\": \"2026-12-08\",\n        \"mode\": \"terminal\"\n      }\n    }\n  ],\n  \"suspected_prompt_injection\": false\n}\n```"
+  },
+  {
+   "case": "invented_resolver_type",
+   "document_ref": "0001053507-26-000169#8.01",
+   "as_of": "2026-11-25",
+   "symbol": "AMT",
+   "file_date": "2026-11-23",
+   "item_code": "8.01",
+   "model_id_served": "claude-haiku-4-5-20251001",
+   "response": "```json\n{\n  \"event_type\": \"material_agreement\",\n  \"materiality\": 0.72,\n  \"direction\": \"bullish\",\n  \"rationale\": \"American Tower reached a proposed settlement to receive $525 million cash by December 31, 2026, from an FCC Trust regarding DISH Wireless and EchoStar litigation, subject to execution of definitive agreement, Bankruptcy Court approval, and FCC Trust procedure modifications.\",\n  \"predictions\": [\n    {\n      \"statement\": \"AMT stock will outperform SPY by more than 50 basis points over the 5 trading days following November 23, 2026.\",\n      \"probability\": 0.62,\n      \"horizon\": \"5 trading days\",\n      \"resolver\": {\n        \"type\": \"relative_return\",\n        \"symbol_a\": \"AMT\",\n        \"symbol_b\": \"SPY\",\n        \"start_date\": \"2026-11-23\",\n        \"end_date\": \"2026-12-02\",\n        \"op\": \"gt\",\n        \"margin_bps\": 50\n      }\n    },\n    {\n      \"statement\": \"American Tower will receive the full $525 million settlement payment on or before December 31, 2026.\",\n      \"probability\": 0.68,\n      \"horizon\": \"38 days\",\n      \"resolver\": {\n        \"type\": \"event_occurrence\",\n        \"event\": \"settlement_payment_received\",\n        \"symbol\": \"AMT\",\n        \"by_date\": \"2026-12-31\"\n      }\n    }\n  ]\n}\n```"
+  },
+  {
+   "case": "price_level_null",
+   "document_ref": "0001327811-26-000057#2.02",
+   "as_of": "2026-11-27",
+   "symbol": "WDAY",
+   "file_date": "2026-11-24",
+   "item_code": "2.02",
+   "model_id_served": "claude-haiku-4-5-20251001",
+   "response": "```json\n{\n  \"event_type\": \"earnings_result\",\n  \"materiality\": 0.65,\n  \"direction\": \"neutral\",\n  \"rationale\": \"Workday announced Q3 FY2027 earnings results (quarter ended October 31, 2026) via press release on November 24, 2026; the 8-K Item 2.02 filing discloses results of operations but does not provide summary details of financial performance, guidance, or material changes within the document itself.\",\n  \"predictions\": [\n    {\n      \"statement\": \"WDAY will close within 3% of its prior close on November 24, 2026 (the announcement date), or in the following 5 trading days relative to SPY performance.\",\n      \"probability\": 0.52,\n      \"horizon\": \"5 trading days post-announcement\",\n      \"resolver\": {\n        \"type\": \"relative_return\",\n        \"symbol_a\": \"WDAY\",\n        \"symbol_b\": \"SPY\",\n        \"start_date\": \"2026-11-24\",\n        \"end_date\": \"2026-12-01\",\n        \"op\": \"gt\",\n        \"margin_bps\": 100\n      }\n    },\n    {\n      \"statement\": \"WDAY stock will trade above its November 24, 2026 closing price at some point within 10 trading days.\",\n      \"probability\": 0.58,\n      \"horizon\": \"10 trading days\",\n      \"resolver\": {\n        \"type\": \"price_above\",\n        \"symbol\": \"WDAY\",\n        \"level\": null,\n        \"direction\": \"above\",\n        \"by_date\": \"2026-12-08\",\n        \"mode\": \"touch\"\n      }\n    }\n  ],\n  \"suspected_prompt_injection\": false\n}\n```"
+  }
+ ]
+}

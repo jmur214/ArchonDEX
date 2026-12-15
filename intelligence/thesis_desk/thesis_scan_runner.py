@@ -101,6 +101,30 @@ def _lenient(text: str) -> Any:
     return _loads_lenient(text)
 
 
+# T-429 review: the fallback label — the same value as
+# analyst_service.UNPARSEABLE_LABEL_ERROR (locked equal by test), spelled here so the
+# guard below holds even if that import is what failed.
+_LABEL_ERROR = "label_error"
+
+
+def _unparseable(resp: dict) -> str:
+    """T-429: ``"truncated"`` or ``"not_json"`` for a reply that did not parse — the ONE
+    shared rule (``analyst_service._unparseable_reason``; its known mislabels are named
+    there, and this module parses with the same lenient parser). Call it only after the
+    parse failed. The reply is voided either way; only the label names the cause.
+
+    GUARDED (T-429 review): both callers reach it after the spend is recorded. In the
+    blind scan a raise here would skip ``record_scan`` — the cadence would not advance
+    and the WEEKLY strong-tier call would repeat on every daily pulse against the budget
+    the analysts share. Any exception reads ``label_error`` and the caller carries on
+    exactly as on any other unparseable reply."""
+    try:
+        from intelligence.analyst.analyst_service import _unparseable_reason
+        return _unparseable_reason(resp.get("text", ""), resp.get("stop_reason"))
+    except Exception:   # noqa: BLE001 — a label must never skip the cadence write
+        return _LABEL_ERROR
+
+
 def _slug(s: str, n: int = 40) -> str:
     return "".join(c if (c.isalnum() or c in "-_") else "-" for c in str(s).lower())[:n].strip("-") or "x"
 
@@ -140,6 +164,9 @@ def _archive_raw(raw_dir: str, tag: str, as_of: str, resp: dict, bundle_sha: str
     p = d / f"raw_{tag}_{as_of}.json"
     p.write_text(json.dumps({"as_of": as_of, "response": resp.get("text", ""),
                              "model_id_served": resp.get("model_id_served"),
+                             # T-429: the API's own stop verdict ("max_tokens" = cut
+                             # off at the cap), additive; None when it is omitted
+                             "stop_reason": resp.get("stop_reason"),
                              "input_bundle_sha256": bundle_sha}, default=str))
     return str(p)
 
@@ -244,8 +271,14 @@ def run_blind_scan(as_of: str, *, model_call: ModelCall, governor: CostGovernor,
         parse_failed = True
         # keep a snippet so a parse failure is diagnosable even if the raw is unavailable
         _txt = str(resp.get("text", ""))
-        rejected.append({"index": -1, "reason": "not_json",
-                         "resp_len": len(_txt), "resp_tail": _txt[-120:]})
+        # T-429: "truncated" or "not_json" by the shared rule, and the API's stop_reason
+        # beside the snippet (additive). The scan's outcome is unchanged: nothing is
+        # filed and `reason` stays "unparseable_response". A KNOWN mislabel of this
+        # site: a reply that opens with a complete `{}` and is then cut off PARSES to
+        # an object with no "theses" and reads `model_declined`, never reaching here.
+        rejected.append({"index": -1, "reason": _unparseable(resp),
+                         "resp_len": len(_txt), "resp_tail": _txt[-120:],
+                         "stop_reason": resp.get("stop_reason")})
 
     # 6. stamp + re-validate + file each thesis (bad thesis ⇒ NOT filed, never crashes the scan)
     for i, raw in enumerate(raw_theses):
@@ -325,7 +358,9 @@ def run_seed_thesis(seed, as_of: str, *, model_call: ModelCall, governor: CostGo
     try:
         payload = _lenient(resp.get("text", ""))
     except Exception:
-        return SeedThesisResult(skip_reason="invalid:not_json", raw_path=raw_path)
+        # T-429: `invalid:truncated` or `invalid:not_json` by the shared rule; the seed
+        # is not filed either way (stop_reason is in the raw file).
+        return SeedThesisResult(skip_reason=f"invalid:{_unparseable(resp)}", raw_path=raw_path)
     if not isinstance(payload, dict):
         return SeedThesisResult(skip_reason="invalid:not_an_object", raw_path=raw_path)
 

@@ -263,7 +263,19 @@ def main() -> int:
                    help="observe (default): report + ledger + queue entries only. "
                         "dispatch: additionally auto-draft dispatches — held until one "
                         "real pass report has been reviewed (ruled 2026-09-18).")
+    # T-428: the laptop clock census, run from THIS job because the janitor cannot certify
+    # its own death. A separate wrapper step: exit 0 = every laptop clock in budget, non-zero
+    # = a MISS (or a census that could not run), which run_director_pass.sh publishes to SNS.
+    p.add_argument("--laptop-census", action="store_true",
+                   help="run only the laptop clock census (host=laptop) and exit non-zero "
+                        "on a MISS; writes nothing")
+    p.add_argument("--census-root", default=None,
+                   help="state root for --laptop-census (default: the canonical worktree)")
     a = p.parse_args()
+
+    if a.laptop_census:
+        from scripts.janitor_nightly import laptop_census
+        return laptop_census(Path(a.census_root) if a.census_root else None)
 
     as_of = datetime.now().strftime("%Y-%m-%d")
     if ROOT != CANON:

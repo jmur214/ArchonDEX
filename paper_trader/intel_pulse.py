@@ -33,16 +33,36 @@ NOTES_DIR = ANALYST_NOTE.directory
 # book + the A/B pair the two analysts separately). Same analyst_note/v1 shape.
 AGENTIC_NOTES_DIR = ANALYST_NOTE_AGENTIC.directory
 SPEND_LEDGER = "data/intel/llm_spend.jsonl"
+EVENT_LEDGER_REL = "data/intel/event_calls.jsonl"  # D's event-call ledger (cloud_state DURABLE_PATHS)
 STAGE2_LEDGER = "data/state/stage2_clock.jsonl"   # T-325 #5: the readiness record
 RAW_DIR = "data/intel/llm_raw"
 MONTHLY_BUDGET_USD = 30.0
+# The shared governor's per-call cap when config/llm_settings.json is absent. The
+# watchdog and the event interpreter hand it to their model calls; the two analyst
+# arms hand over their own matched caps (`tiers.daily_constrained` /
+# `tiers.daily_agentic`, T-360/T-430).
 DAILY_MAX_OUTPUT_TOKENS = 1500
+# T-430: the settings keys that carry each analyst arm's OWN output cap. Equal values
+# by design (a lock holds it): output budget is not a difference between the A/B arms.
+CONSTRAINED_CAP_TIER = "daily_constrained"
+AGENTIC_CAP_TIER = "daily_agentic"
 AGENTIC_MAX_TOOL_CALLS = 8       # hard investigation-depth cap (also budget-gated)
 
-# projected per-step costs (governor gates on the running monthly total; these
-# are conservative upper bounds so the budget is never overshot mid-pulse).
+# projected per-step costs. The governor refuses a call when the month's spend plus
+# its projection would pass the budget; the ACTUAL cost is recorded after the call.
+# So a call that costs more than its projection can overshoot the budget by the
+# difference, once. Whether each projection bounds its call (T-430 review, Haiku 4.5
+# at $1 in / $5 out per MTok, observed 2026-07-28 -> 12-03):
+#   * _PROJ_ANALYST bounds it at observed sizes: one call, input <= ~7.2k tokens
+#     (~$0.007) + at most 4,000 output tokens ($0.020) ~= $0.027;
+#   * _PROJ_AGENTIC does NOT bound it by construction: the loop can make up to 10
+#     requests (one per tool call up to the 8-call cap, the turn after the last tool
+#     batch, and the forced final answer), each capped at 4,000 output tokens — $0.20
+#     of output alone, plus input that re-sends the growing conversation each request.
+#     Observed maximum ~$0.066 a note, about 3x under;
+#   * the others were not re-checked by T-430.
 _PROJ_ANALYST = 0.05
-_PROJ_AGENTIC = 0.20             # ~3-5× a constrained note (the tool loop)
+_PROJ_AGENTIC = 0.20             # not a hard bound (above); ~3x the observed maximum
 _PROJ_WATCHDOG = 0.05
 _PROJ_EVENT = 0.10
 _PROJ_SCAN = 0.30                # T-325 #4: the WEEKLY strong-tier thematic scan
@@ -53,6 +73,12 @@ SCAN_NEWS_CAP = 40              # broad recent-headline digest fed to the blind 
 # needs ~2300 tokens). The governor still gates monthly cost. 4000 leaves headroom
 # for 2-3 theses; a scan reply this size is ~$0.26.
 SCAN_MAX_OUTPUT_TOKENS = 4000
+# T-412: bounds on the event interpreter now that it has a live feed (~25-30 allowlisted
+# 8-K items on a normal day; a peak earnings day can be 3x). Deferred documents are not
+# marked seen, so they retry on the next run inside the 3-day forward window.
+EVENT_MAX_DOCUMENTS_PER_RUN = 60
+EVENT_TIME_BUDGET_S = 240.0      # checked before each call; one call (<=2 min) can overrun it
+EVENT_BUDGET_RESERVE_USD = 10.0  # of the shared monthly budget, never spent by the event desk
 
 
 @dataclass
@@ -112,6 +138,44 @@ def _scan_model_call_or_none(settings: Optional[dict]) -> Optional[Callable]:
         return None
     from intelligence.analyst.anthropic_adapter import make_model_call
     return make_model_call("weekly", settings=settings)
+
+
+def _arm_cap(settings: Optional[dict], tier_key: str) -> Optional[int]:
+    """T-360 / T-430: an analyst arm's OWN output cap, ``tiers.<tier_key>.max_output_tokens``.
+
+    ABSENT -> None: ``settings`` is None, or it has no ``tiers``, or ``tiers`` has no
+    ``<tier_key>`` block, or the block has no ``max_output_tokens``. The arm then hands its
+    model call the shared governor's cap, and its raw reply file records that cap, so the
+    fallback is visible.
+
+    PRESENT -> it must be a positive Python ``int`` (not a ``bool``), or this raises
+    ValueError naming the key; the arm's step reports ``error:ValueError`` and makes no
+    call, and the other steps run. A ``tiers`` or ``<tier_key>`` that is present but not an
+    object raises the same way. Never a silent default: before the T-430 review, -1 and
+    ``true`` fell back to the governor's 1500 while the other arm sent 4000 (the arms
+    de-matched under a normal-looking status), and ``"4000"`` / ``4000.9`` read as 4000."""
+    if settings is None:
+        return None
+    where = f"tiers.{tier_key}.max_output_tokens"
+    if not isinstance(settings, dict):
+        raise ValueError(f"{where}: the settings are a {type(settings).__name__}, not an object")
+    if "tiers" not in settings:
+        return None
+    tiers = settings["tiers"]
+    if not isinstance(tiers, dict):
+        raise ValueError(f"{where}: `tiers` is a {type(tiers).__name__}, not an object")
+    if tier_key not in tiers:
+        return None
+    block = tiers[tier_key]
+    if not isinstance(block, dict):
+        raise ValueError(f"{where}: `tiers.{tier_key}` is a {type(block).__name__}, "
+                         f"not an object")
+    if "max_output_tokens" not in block:
+        return None
+    value = block["max_output_tokens"]
+    if type(value) is not int or value <= 0:     # type() also refuses bool, an int subclass
+        raise ValueError(f"{where} must be a positive integer; got {value!r}")
+    return value
 
 
 def _model_id(settings: Optional[dict], tier: str) -> str:
@@ -193,8 +257,17 @@ def _scan_inputs(base: Path, as_of: str) -> "tuple[list, list, dict]":
 
 def run_intel_pulse(as_of, *, portfolios: Dict[str, Dict[str, float]],
                     allowlist, root: str, now_iso: str,
-                    load_panel=None, tier: str = "daily") -> IntelPulseResult:
-    """Run the three report-only LLM steps for ``as_of``. Never raises."""
+                    load_panel=None, tier: str = "daily",
+                    prev_session: Optional[str] = None) -> IntelPulseResult:
+    """Run the report-only LLM steps for ``as_of``. ``prev_session`` (T-412) is the last
+    completed market session, for the event interpreter's window.
+
+    Every STEP is fail-open: an exception inside a step becomes that step's
+    ``error:<type>`` status and the next step runs. The pulse ITSELF can raise before any
+    step runs: with ANTHROPIC_API_KEY set and config/llm_settings.json missing or
+    unparseable at the working directory, building the model adapter
+    (``_model_call_or_none`` -> ``make_model_call`` -> ``load_settings``) raises. The daily
+    run's caller catches that (``INTEL warn``, ``register.raised``)."""
     base = Path(root)
     res = IntelPulseResult()
 
@@ -252,7 +325,12 @@ def run_intel_pulse(as_of, *, portfolios: Dict[str, Dict[str, float]],
                 model_call=model_call, governor=gov,
                 model_id_requested=model_id, prompt_version="daily/v4",
                 projected_cost_usd=_PROJ_ANALYST, raw_dir=raw_dir,
-                load_panel=load_panel, now_iso=now_iso)
+                load_panel=load_panel, now_iso=now_iso,
+                # T-430: the control arm's OWN output cap (`tiers.daily_constrained`),
+                # equal to the agentic arm's, so output budget is not a difference
+                # between the arms. The watchdog and the event interpreter keep the
+                # shared governor cap (`llm.max_output_tokens`).
+                max_output_tokens=_arm_cap(settings, CONSTRAINED_CAP_TIER))
             res.analyst = {"status": r.status,
                            "firewall_rejections": r.firewall_rejections}
             if r.note is not None:
@@ -299,11 +377,11 @@ def run_intel_pulse(as_of, *, portfolios: Dict[str, Dict[str, float]],
                 # tier's model with the constrained arm but narrates its tool
                 # trace before the note, and that preamble grew until the 1500-
                 # token cap cut the JSON mid-value on three consecutive sessions.
-                # Read from `tiers.daily_agentic` so raising it CANNOT touch the
-                # control arm mid-experiment.
-                max_output_tokens=int(
-                    ((settings.get("tiers", {}) or {}).get("daily_agentic", {})
-                     or {}).get("max_output_tokens", 0)) or None)
+                # T-360 put it in its own key so that fix could not touch the
+                # control arm mid-experiment. T-430 (the user's word): both arms
+                # now read their own keys, set EQUAL (4000), so the arms are
+                # deliberately matched on output budget.
+                max_output_tokens=_arm_cap(settings, AGENTIC_CAP_TIER))
             res.agentic = {"status": ar.status, "n_tool_calls": ar.n_tool_calls,
                            "firewall_rejections": ar.firewall_rejections}
             if ar.note is not None:
@@ -338,12 +416,46 @@ def run_intel_pulse(as_of, *, portfolios: Dict[str, Dict[str, float]],
 
     # --- 3. D's event pulse_step (forward-only 8-K interpreter, report-only) -- #
     try:
+        import dataclasses as _dc
+        import datetime as _dt
+        from intelligence.event_call.eightk_feed import FORWARD_PANEL_REL
         from intelligence.event_call.run_forward import pulse_step
+        # T-412: the interpreter's feed existed in no container, so it had never made a
+        # call. It now reads the FORWARD panel this run fetched (under its own root), and
+        # — because a live feed means ~25-30 calls a day where there were none — it runs
+        # on the SAME governor ledger with a RESERVE held back: the event desk can never
+        # spend the last EVENT_BUDGET_RESERVE_USD of the month, so the analyst note that
+        # account 3 trades on cannot be starved by it. The per-run document and time caps
+        # bound how long the step can hold the run before the durable push.
+        ev_gov = CostGovernor(_dc.replace(gov.cfg, monthly_budget_usd=max(
+            0.0, gov.cfg.monthly_budget_usd - EVENT_BUDGET_RESERVE_USD)), str(gov.ledger))
+        # 2026-11-19: the event-call ledger lives under THIS run's root, like the raw
+        # archive beside it. pulse_step's default is the module's own checkout, so a
+        # pulse rooted elsewhere appended to (and de-duplicated against) a ledger the
+        # cloud sync never moves. Identical where the root is the checkout.
+        # T-419: event_interpreter/v2 — the resolver is the claim (the prompt states the
+        # resolver vocabulary and the one sentence per resolver; event_schema refuses the
+        # rest). The ledger was empty at the bump, so no record crosses it. Stamped in
+        # docs/Core/prompt_evolution_log.md; v1.txt stays on disk as the revert target.
+        # T-422: event_interpreter/v3 — the same contract, and the filing's EX-99 press-
+        # release exhibits are read with the main document (input version 8k_main+ex99/v1,
+        # which follows from the prompt version: run_forward reads the exhibits because v3
+        # is named here, and only then). v2 rows (from 2026-12-02 to this deploy) read the
+        # main document only; every row carries prompt_version and input_version, so the two
+        # segments score apart. Stamped in docs/Core/prompt_evolution_log.md; v2.txt stays
+        # on disk, unmodified, as the revert target (revert = these two strings).
         ev = pulse_step(
-            as_of, model_call=model_call, governor=gov,
-            prompt_path="config/prompts/event_interpreter/v1.txt",
-            model_id_requested=model_id, prompt_version="event_interpreter/v1",
-            projected_cost_usd=_PROJ_EVENT, raw_dir=raw_dir)
+            as_of, model_call=model_call, governor=ev_gov,
+            prompt_path="config/prompts/event_interpreter/v3.txt",
+            model_id_requested=model_id, prompt_version="event_interpreter/v3",
+            projected_cost_usd=_PROJ_EVENT, raw_dir=raw_dir,
+            ledger_path=base / EVENT_LEDGER_REL,
+            panel_path=base / FORWARD_PANEL_REL,
+            # the forward-only guard compares as_of with the RUN's date (the pulse's
+            # now_iso), not the container clock's
+            today=_dt.date.fromisoformat(str(now_iso)[:10]),
+            max_documents=EVENT_MAX_DOCUMENTS_PER_RUN,
+            time_budget_s=EVENT_TIME_BUDGET_S, prev_session=prev_session)
         res.event = ev if isinstance(ev, dict) else {"status": "unknown"}
     except Exception as exc:   # noqa: BLE001
         res.event = {"status": f"error:{type(exc).__name__}"}

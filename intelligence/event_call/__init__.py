@@ -1,14 +1,16 @@
 """T-304 — the event-interpreter (info-layer program §P2.4, Lane: D).
 
 Forward-only structured interpretation of ONE discrete document (an 8-K item or a
-special-situations delta) into a TYPED, machine-scoreable `event_call/v1`. Mirrors
+special-situations delta) into a TYPED, machine-scoreable `event_call/v2`. Mirrors
 E's analyst service idiom (`intelligence/analyst/`): a single structured model call
 (no tools, no agent loop), independent local re-validation, the shared cost governor,
-and predictions that must pass A's `resolver/v1` gate so every call is Brier-scoreable.
+and predictions whose resolver the eval harness can score, so every call is Brier-scoreable.
 
 Ownership: D owns `event_schema.py` / `event_service.py` / `eightk_feed.py`. Reused
-verbatim from the analyst package: `Provenance`/`Usage`/`Prediction` (note_schema),
-`is_resolvable_spec` + the `run()` scorer (eval_harness), `CostGovernor` (cost_governor).
+verbatim from the analyst package: `Provenance`/`Usage` (note_schema), `is_resolvable_spec`
++ the `run()` scorer (eval_harness), `CostGovernor` (cost_governor). The PREDICTION is the
+event desk's own since v2 (T-419): its statement must EQUAL its resolver's sentence, and
+its subject must be the document's own issuer (event_schema).
 
 `[NN-AI-GATE]`: exploration on a SEPARATE track, FORWARD-ONLY (no historical LLM calls —
 memorization look-ahead), machine-scoreable. It becomes a live signal only after the

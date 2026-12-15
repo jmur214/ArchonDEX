@@ -3,7 +3,9 @@
 Stage-0 the analyst is report-only, but the API bill and the safety switch are
 real. The governor is checked BEFORE every model call and can veto it:
 
-  * per-call ``max_output_tokens`` cap (bounds the worst-case single call);
+  * per-call ``max_output_tokens`` cap (bounds the worst-case single call; the two
+    analyst arms send a higher cap of their own — T-360/T-430, via
+    ``analyst_service._arm_output_cap`` — never a lower one);
   * a monthly USD accumulator vs ``monthly_budget_usd`` ($30) — a call whose
     projected cost would breach the budget is REFUSED (fail-closed: no call, a
     heartbeat flag, and the pulse continues report-only);

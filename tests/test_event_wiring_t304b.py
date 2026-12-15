@@ -12,16 +12,22 @@ from intelligence.event_call.eightk_feed import EventDocument
 from intelligence.event_call.run_forward import (ForwardRunResult, _attach_body,
                                                 pulse_step, run_forward)
 
-PROMPT = str(pathlib.Path(__file__).resolve().parents[1] / "config" / "prompts" / "event_interpreter" / "v1.txt")
+PROMPT = str(pathlib.Path(__file__).resolve().parents[1] / "config" / "prompts" / "event_interpreter" / "v2.txt")
 
 
 def _model_json():
+    # T-419 (event_call/v2): the statement is the resolver's own sentence, and
+    # underperformance is a NEGATIVE margin. The v1 fixture said "underperforms SPY ~15d"
+    # on `lt, +100` with no start date — exactly the shape v2 refuses.
     return json.dumps({
         "event_type": "earnings_result", "materiality": 0.6, "direction": "bearish",
         "rationale": "Synthetic: results below the company's prior guidance.",
-        "predictions": [{"statement": "underperforms SPY ~15d", "probability": 0.57, "horizon": "15d",
+        "predictions": [{"statement": "ZZZZ underperforms SPY by more than 100 bps from "
+                                      "2026-07-10 to 2026-07-25.",
+                         "probability": 0.57, "horizon": "15d",
                          "resolver": {"type": "relative_return", "symbol_a": "ZZZZ", "symbol_b": "SPY",
-                                      "end_date": "2026-07-25", "op": "lt", "margin_bps": 100}}],
+                                      "start_date": "2026-07-10", "end_date": "2026-07-25",
+                                      "op": "lt", "margin_bps": -100}}],
         "suspected_prompt_injection": False})
 
 
@@ -47,7 +53,7 @@ def test_forward_only_guard_refuses_historical(tmp_path):
     """A model call on a 2015 document is memorization look-ahead — must be refused before any call."""
     calls = []
     res = run_forward("2015-03-01", model_call=_stub_adapter(calls), governor=_gov(tmp_path),
-                      prompt_path=PROMPT, model_id_requested="m", prompt_version="event_interpreter/v1",
+                      prompt_path=PROMPT, model_id_requested="m", prompt_version="event_interpreter/v2",
                       projected_cost_usd=0.01, raw_dir=str(tmp_path / "raw"),
                       ledger_path=tmp_path / "l.jsonl", today=_dt.date(2026, 7, 10))
     assert res.degraded and "not_forward" in res.reason
@@ -58,7 +64,7 @@ def test_forward_only_guard_refuses_historical(tmp_path):
 def test_future_as_of_also_refused(tmp_path):
     calls = []
     res = run_forward("2026-07-20", model_call=_stub_adapter(calls), governor=_gov(tmp_path),
-                      prompt_path=PROMPT, model_id_requested="m", prompt_version="event_interpreter/v1",
+                      prompt_path=PROMPT, model_id_requested="m", prompt_version="event_interpreter/v2",
                       projected_cost_usd=0.01, raw_dir=str(tmp_path / "raw"),
                       ledger_path=tmp_path / "l.jsonl", today=_dt.date(2026, 7, 10))
     assert res.degraded and calls == []
@@ -71,7 +77,7 @@ def test_forward_run_fires_and_accrues_the_ledger(tmp_path, monkeypatch):
                         lambda *a, **k: [_one_special_doc("2026-07-10")])
     res = run_forward("2026-07-10", model_call=_stub_adapter(calls), governor=_gov(tmp_path),
                       prompt_path=PROMPT, model_id_requested="claude-haiku-4-5-20251001",
-                      prompt_version="event_interpreter/v1", projected_cost_usd=0.01,
+                      prompt_version="event_interpreter/v2", projected_cost_usd=0.01,
                       raw_dir=str(tmp_path / "raw"), ledger_path=tmp_path / "l.jsonl",
                       today=_dt.date(2026, 7, 10))
     assert not res.degraded and res.n_ok == 1 and len(calls) == 1
@@ -86,7 +92,7 @@ def test_8k_body_fetch_is_stubbed_and_no_body_skips(tmp_path, monkeypatch):
                         item_code="2.02", meta={"cik": 123, "accession": "acc"})
     monkeypatch.setattr("intelligence.event_call.run_forward.new_documents", lambda *a, **k: [doc])
     res = run_forward("2026-07-10", model_call=_stub_adapter(calls), governor=_gov(tmp_path),
-                      prompt_path=PROMPT, model_id_requested="m", prompt_version="event_interpreter/v1",
+                      prompt_path=PROMPT, model_id_requested="m", prompt_version="event_interpreter/v2",
                       projected_cost_usd=0.01, raw_dir=str(tmp_path / "raw"),
                       ledger_path=tmp_path / "l.jsonl", today=_dt.date(2026, 7, 10),
                       body_fetch=lambda *a, **k: None)          # EDGAR body unavailable
@@ -99,7 +105,7 @@ def test_8k_body_present_fires_the_call(tmp_path, monkeypatch):
                         item_code="2.02", meta={"cik": 123, "accession": "acc"})
     monkeypatch.setattr("intelligence.event_call.run_forward.new_documents", lambda *a, **k: [doc])
     res = run_forward("2026-07-10", model_call=_stub_adapter(calls), governor=_gov(tmp_path),
-                      prompt_path=PROMPT, model_id_requested="m", prompt_version="event_interpreter/v1",
+                      prompt_path=PROMPT, model_id_requested="m", prompt_version="event_interpreter/v2",
                       projected_cost_usd=0.01, raw_dir=str(tmp_path / "raw"),
                       ledger_path=tmp_path / "l.jsonl", today=_dt.date(2026, 7, 10),
                       body_fetch=lambda *a, **k: "Paraphrased synthetic 8-K body about a guidance cut.")
@@ -109,6 +115,6 @@ def test_8k_body_present_fires_the_call(tmp_path, monkeypatch):
 def test_pulse_step_is_fail_open_without_adapter(tmp_path):
     """No adapter wired ⇒ degraded, NO call, never raises (interpreter failure never fails the pulse)."""
     out = pulse_step("2026-07-10", model_call=None, governor=_gov(tmp_path), prompt_path=PROMPT,
-                     model_id_requested="m", prompt_version="event_interpreter/v1",
+                     model_id_requested="m", prompt_version="event_interpreter/v2",
                      projected_cost_usd=0.01, raw_dir=str(tmp_path / "raw"))
     assert out["status"] == "degraded" and out["reason"] == "no_model_adapter" and out["n_ok"] == 0

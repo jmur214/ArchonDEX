@@ -215,7 +215,7 @@ def test_INTEGRATION_injected_freeze_flows_artifact_to_flag_to_notify(tmp_path):
         (tmp_path / "data/paper_state").mkdir(parents=True, exist_ok=True)
         for n in ("sleeve_tracking", "btc_shadow_tracking", "dbmf_shadow_tracking",
                   "event_shadow_book", "analyst_desk_book", "thesis_book_machine",
-                  "thesis_book_user_seeded", "book_spy_null", "book_damped_offense",
+                  "thesis_book_user_seeded", "book_spy_null",
                   "book_quality_satellite", "book_sleeve_tier50k", "llm_shadow_book"):
             (tmp_path / f"data/state/{n}.json").write_text(json.dumps({"days": [{"date": day}]}))
         for d in ("analyst_notes", "analyst_notes_agentic"):

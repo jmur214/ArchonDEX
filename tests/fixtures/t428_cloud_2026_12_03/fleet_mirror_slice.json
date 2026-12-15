@@ -1,0 +1,28 @@
+{
+  "as_of": "2026-12-03T14:50:36.065992+00:00",
+  "canonical": true,
+  "cash": 7976.16,
+  "day_change": null,
+  "display_name": "Trend Sleeve",
+  "id": "trend_sleeve",
+  "positions": [
+    {
+      "last": 95.21,
+      "qty": 11,
+      "ticker": "AGG",
+      "value": 1047.31
+    },
+    {
+      "last": 738.86,
+      "qty": 1,
+      "ticker": "SPY",
+      "value": 738.86
+    }
+  ],
+  "run_date": "2026-12-03",
+  "schema": "fleet_mirror/v1",
+  "tier_cap": 10000.0,
+  "tier_equity": 9762.33,
+  "total_change": -237.67,
+  "vs_spy_at_tier": null
+}

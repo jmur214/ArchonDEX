@@ -6,7 +6,7 @@
 - [Path C vol overlay failed 2026-05-06](project_path_c_vol_overlay_failed_2026_05_06.md) — annual-cadence overlay can't react to intra-year drawdowns; 0.0pp MDD improvement, -2.27pp CAGR cost; cadence mismatch falsifies the overlay-rescue hypothesis
 - [Path C defensive fixes F/G/H all failed 2026-05-07](project_path_c_defensive_fixes_falsified_2026_05_07.md) — vol-rank pre-screen + 70/30 IEF buffer + combined; Cell F closest miss (-1.09pp MDD, -0.47pp CAGR); Branch 3 defer with HMM/Engine-B unblock criteria
 - [VQA fundamentals edges shipped 2026-05-06](project_fundamentals_edges_shipped_2026_05_06.md) — 6 SimFin-driven edges added to Engine A; 2024 smoke Sharpe 1.91 NOT validated; universe-too-small risk still live at 16 names/quintile
-- [Alpha-frontier lane EVIDENCE-CLOSED 2026-06-15](project_alpha_frontier_lane_closed_2026_06_15.md) — T-132 categories tested+closed (T-135→T-150) in 48h; XS record ~0/16; only VRP + intraday-execution open; value lives in risk/regime lane not return-alpha
+- [Alpha-frontier lane EVIDENCE-CLOSED 2026-06-15](project_alpha_frontier_lane_closed_2026_06_15.md) — T-132 categories tested+closed (T-135→T-150) in 48h; XS record ~0/16; VRP since closed by class (T-410: timing = regimes); value lives in risk/regime lane not return-alpha
 - [Check supersession before quoting a frontier map](feedback_check_supersession_before_quoting_frontier.md) — idea/frontier docs are snapshots; grep sibling task-ids for closing audits before calling any category "open"
 - [T-265 panel NOT survivorship-complete 2026-11-11](project_t265_panel_not_survivorship_complete_2026_11_11.md) — 20% of dead CIKs priced vs 79% live; phantom zero-vol bars, ticker splices; PASS = upper bound
 - [Form 4 zips are the CIK source](reference_form4_zips_cik_source_2026_11_11.md) — insider_sec panel lacks issuer/owner CIK + 10b5-1; data/edgar/insider_zips has them (AFF10B5ONE 2023q1+)
@@ -16,3 +16,25 @@
 - [Annualization periods trap](feedback_annualization_periods_trap_2026_11_11.md) — monthly returns with periods=252 inflate Sharpe/Sortino 4.58x (T-249's 3.21 is really 0.70)
 - [Held-book timing trap](feedback_held_book_timing_trap.md) — timing Δ scales with TRADED fraction (~0.3%/mo for 85/15), not notional; same-index pre-listing proxy = zero info
 - [B-8 execution timing CLOSED unrun 2026-11-11](project_b8_execution_timing_2026_11_11.md) — N_trials 0, closed by power analysis; journal has no open/close fills; no MOC path
+- [T-403 prediction markets 2026-11-17](project_t403_prediction_markets_2026_11_17.md) — Kalshi near-close FLB taker probe DRAFT; takers lose in BDW; MDE 0.7–1.1 %/event; Roth wrapper blocks
+- [Paper probes: taker rules only](feedback_paper_probe_taker_only.md) — maker fills on paper are invented; check the source paper's own latest-year slice for decay
+- [Per-event effect/noise trap](feedback_per_event_effect_to_noise.md) — "per-event" passes only if effect/σ ≳ 0.3; persistent conditioners make event rules regime timing
+- [T-407 PM as information 2026-11-19](project_t407_pm_information_2026_11_19.md) — Kalshi serves free hourly bid/ask history since 2021; every tradeable use for the held book fails (effect/σ ≈ 0.1); close
+- [T-408 post-FOMC Treasury drift 2026-11-19](project_t408_post_fomc_drift_2026_11_19.md) — closed unrun: target surprises shrank 3x since 2015; OOS pass ≤1.2 %; Fed-direction rule = cycle timing
+- [Signal-variance collapse trap](feedback_signal_variance_collapse.md) — power ∝ sd(conditioning signal); census its post-publication sd and per-event weight shares first
+- [FOMC surprise + target-change sources](reference_fomc_surprise_sources.md) — SF Fed Bauer–Swanson workbook (FF1 only 2010+), Fed openmarket tables, FRED ids; keyless FRED CSV down 11-19
+- [T-409 real-money home VERDICT 2026-11-24](project_t409_real_money_home_2026_11_19.md) — pair rule: K1 + B1 (SSO in Roth); gate t 1.50 cannot certify; my E5/E7 expectations wrong; taxable aggressive robo <$50k
+- [Check the real money's wrapper first](feedback_check_real_money_wrapper_first.md) — repo assumed "Roth" for months; it was taxable; ask wrapper/profile/balance/embedded gain before designing
+- [Long-history data traps](feedback_long_history_data_traps.md) — Shiller averaging, French daily momentum, six-day weeks, fee-drag t, CPI 2025-10 gap, T-287 64-day hole, xlrd undeclared
+- [Free long-history sources](reference_free_long_history_sources.md) — Shiller ie_data.xls (CPI/GS10; repo copy insufficient), French daily, JST R6 (16 mkts to 2020), FRED API, SIP brochure
+- [T-410 ideas census 2026-11-20](project_t410_ideas_census_2026_11_20.md) — options-forward untested map; top 3 E-1 earnings straddles / O-1 stacked condor / E-2 announcement basket ~4–18 %; stay-dead list
+- [Options data sources verified 2026-11-20](reference_options_data_sources_2026_11_20.md) — Alpaca option bars+trades from ~2024-01 incl. expired, NO historical quotes; Cboe CDN 1986+ indices; P/C ends 2019
+- [Displacement threshold](feedback_displacement_threshold.md) — a diversifier displacing equity must beat μ_E − σ_E² + ρσσ (~7.4 %); else only stacked forms can add wealth
+- [T-413 E-1 CLOSED UNRUN 2026-11-24](project_t413_e1_phase1_2026_11_20.md) — 0 trials, refutes nothing; sd(log q) was the noise floor; my gate-lowering error
+- [T-414 O-1 stacked condor CLOSED UNRUN 2026-11-24](project_t414_o1_stacked_premium_2026_11_20.md) — a public endpoint fixes t; P(pass) ≈ 0.1 %, not 2 %; any CNDR/BFLY/PUT/WPUT variant carries +1
+- [T-415 E-2 BLOCKED on paid data 2026-11-20](project_t415_e2_blocked_survivorship_2026_11_20.md) — free S&P coverage 49%→99%, hole = departed names; no clean TR pre-2016; free windows ≈3.7%/1.6%
+- [Variance-proportional survivorship bias](feedback_variance_proportional_survivorship.md) — survivor selection inflates high-variance event windows ~2× the drift; L-S doesn't cancel it
+- [Chen–Zimmermann signal list](reference_cz_signal_list.md) — free CRSP-built anomaly portfolios (331); no announcement-premium signal; grep before calling a test data-blocked
+- [Shared omissions and mutant coverage](feedback_shared_omission_and_mutant_coverage.md) — my own reference shares my gaps; anchor to published examples; rehearse the full Config with spies; mutants before review
+
+- [Rule built around an expected flip](feedback_design_rule_around_expected_flip.md) — bracket the break-even with a row beyond it; store dollars and bands in frozen output
