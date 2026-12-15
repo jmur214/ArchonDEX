@@ -36,6 +36,16 @@ locked happy paths only — every sign, every copy-vs-alias, every refusal branc
 refusal test is fast). The scheduler's `sleep_fn` is injectable — wrap `drv.PaperScheduler` in tests
 or a resting-order world costs 16 s.
 
+**Refresh round (2026-12-15) — what three reviews and 28 mutants still missed:** run the new code over
+EVERY account's whole real journal, not the account the defect was found on. Account 3 (shorts, daily
+round trips) has a net basis at or below zero on 23 sessions; the driver's `basis if basis > 0 else None`
+turned a closed winner into exactly the cap (a plausible number) and a short into a false null. Gate on
+"does the journal hold a priced fill", never on the sign. Validate a reconstruction of the OLD arithmetic
+against the few real slices kept (fixtures 11-17, 12-03) before quoting it for other days: the slice is
+ONE overwritten S3 object, and the CLI user cannot read CloudWatch logs. The broker tier reference is
+equity minus each account's OWN starting offset (90,000 for account 1; 90,021.55 for account 3).
+Positions are marked at the PRIOR close, so a same-day buy carries that day's move as error for one day.
+
 **Why:** T-401 (2026-11-17). **How to apply:** before reusing a "close" from any paper artifact, check
 which bar it is; before restating a book, re-derive from a FRESH copy if its md5 changed (a run appended a day).
 Related: [[feedback_reversion_harness_and_worktree_bash_2026_11_12]].

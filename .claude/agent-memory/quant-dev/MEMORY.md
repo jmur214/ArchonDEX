@@ -29,3 +29,4 @@
 - [Alpaca options API quirks](reference_alpaca_options_api_quirks_2026_11_20.md) — 200/min data + contracts; OPRA 403; SPX/XSP quotes but NO IV; SPX root stale on expiry day; delayed_sip works; OI lags ~2 d.
 - [T-416 options snapshot archive](project_t416_options_snapshot_archive_2026_11_20.md) — rule v2, coverage vs EXPECTED, slots, calendar union, gap alarms, hard bounds; unmerged, first artifact owed.
 - [Judge against expected; adversarial probes](feedback_judge_against_expected_and_read_my_own_table_2026_11_24.md) — 36/36 reversions still missed 9 silent-loss paths; reconcile my own table.
+- [Prove no model input changed](feedback_prove_no_model_input_changed_2026_12_15.md) — audit hook + both-trees prompt diff + canary; exit-code-only locks can be vacuous; docs can pin a defect.
