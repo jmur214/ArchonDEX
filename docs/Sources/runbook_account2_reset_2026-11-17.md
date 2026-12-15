@@ -1,5 +1,15 @@
 # ACCOUNT 2 RESET RUNBOOK — PROPOSED, REVISION 4 (risk lens, 2026-11-17; propose-first)
 
+> **Addendum 2026-12-15 (T-401 refresh) — on an image that carries the T-401 mirror, IGNORE every
+> "EXPECTED-WRONG" mirror value below** (§0.1's mirror row, F9, F10, §8 artifacts 1–3, R8). The mirror now
+> reads the contributed cap and the post-trade positions. From the six simulations re-run on that code, at
+> flat prices with two contribution months: U2-default `tier_equity` 11,166.00 / `total_change` 0.00 on
+> D+1, D+2 and D+3, with the D+2 positions 13 VOO / 25 MTUM / 6 SGOV listed and tier cash 76.39; the
+> $10,000 re-base reads 10,000.00 / 0.00 with cash 89.52. On D+2 a `tier_equity` of 0.00 or 89.52 is now a
+> DEFECT, not the expected reading. `day_change` is null on D+1 with a reason, a number from D+2. Orders,
+> exit codes and ledger rows are unchanged. `check_sims.py` asserts the new values (38/38). The contribution
+> months and `$EXPECT_IMAGE` below are dated November: recompute both before any use.
+
 **Status:** PROPOSED. Nothing in this document has been run. Every command below is text for a later,
 explicitly approved session. This revision changed no state: no S3 or AWS writes, no broker calls, no
 `.env` read. The evidence comes from four kinds of source:

@@ -1,6 +1,12 @@
 # Apply procedure — T-401, the restated `momentum_satellite` and `quality_satellite` books
 
-**Status:** PROPOSED. Not applied. Applying it is the user's word (paper path, propose-first).
+> **APPLIED 2026-11-17 21:39 ET on the user's word. DO NOT RUN IT AGAIN.** Both live books carry
+> `restatement` + `splits_applied`, checked again 2026-12-15; the originals are archived under
+> `ops/t401_book_restatement/original/` with the step-1 md5s. Only step 6 (rollback) is still live, and it
+> now discards every day since 2026-11-17. The record is the T-401 row of `docs/State/TASK_LEDGER.md`.
+> The text below is as reviewed before the apply.
+
+**Status (as written 2026-11-17):** PROPOSED. Not applied. Applying it is the user's word (paper path, propose-first).
 Reviewed by execution (T-401 rounds 1–3, 2026-11-17). Written by the T-401 builder; the
 operator who runs it is a human with write credentials.
 
