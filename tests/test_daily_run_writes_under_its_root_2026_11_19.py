@@ -176,6 +176,20 @@ def _fake_regsho_get(url: str, timeout: int = 60) -> bytes:
             b"20260917|SPY|1000|0|2000|B,Q,N\n")
 
 
+_SI_COLUMNS = ("accountingYearMonthNumber|symbolCode|issueName|issuerServicesGroupExchangeCode|"
+               "marketClassCode|currentShortPositionQuantity|previousShortPositionQuantity|"
+               "stockSplitFlag|averageDailyVolumeQuantity|daysToCoverQuantity|revisionFlag|"
+               "changePercent|changePreviousNumber|settlementDate")
+
+
+def _fake_finra_answer(url: str, timeout_s: float = 60.0) -> Any:
+    """T-432: one valid short-interest row for whichever settlement date was asked."""
+    from scripts.archive_short_interest import Answer
+    d = url.rsplit("shrt", 1)[1][:8]
+    row = f"{d}|SPY|root lock|E|ARCA|10|9||5|2.0||11.1|1|{d[:4]}-{d[4:6]}-{d[6:]}"
+    return Answer("ok", body=f"{_SI_COLUMNS}\n{row}\n".encode())
+
+
 def _one_article(client, universe, start, end, run_id, ingest_ts) -> pd.DataFrame:
     from intelligence import news_panel
     return pd.DataFrame([{
@@ -187,7 +201,8 @@ def _one_article(client, universe, start, end, run_id, ingest_ts) -> pd.DataFram
 
 
 # The archiver jobs the daily run calls. One per module runs for real (pull_epu,
-# pull_regsho_short_volume) over a faked transport; the rest are stubbed. A job added
+# pull_regsho_short_volume, and T-432's pull_short_interest) over a faked transport; the
+# rest are stubbed. A job added
 # later and not listed here hits the refused socket and reports FAILED — fail-open,
 # never a real request.
 _ALT_STUBBED = ("pull_gpr", "snapshot_polymarket", "snapshot_kalshi", "snapshot_kxfed",
@@ -226,6 +241,9 @@ def _hermetic(mp: pytest.MonkeyPatch) -> None:
         mp.setattr(ap, name, lambda *_a, **_k: "stubbed (no network in this lock)")
     mp.setattr(ad, "_get", _fake_epu_get)
     mp.setattr(ap, "_get_bytes", _fake_regsho_get)
+    import scripts.archive_short_interest as si
+    mp.setattr(si, "ask_once", _fake_finra_answer)
+    mp.setattr(si, "MIN_ROWS", 1)
 
 
 def _seed(root: Path) -> None:
@@ -319,6 +337,8 @@ def test_the_altdata_archivers_wrote_under_the_root_and_were_restored(drive):
     root = drive["root"]
     assert len(pd.read_parquet(root / "data/macro_data/alt/epu_daily_us.parquet")) == 1
     assert len(pd.read_parquet(root / "data/positioning/finra_regsho_short_volume.parquet")) == 1
+    short = pd.read_parquet(root / "data/positioning/finra_short_interest.parquet")   # T-432
+    assert set(short["issueName"]) == {"root lock"} and short["archive_vintage"].notna().all()
     # the redirect is scoped to the run: the modules point back at their checkout after
     assert drive["out_dirs_after"] == {"alt": CHECKOUT / "data/macro_data/alt",
                                        "pos": CHECKOUT / "data/positioning"}

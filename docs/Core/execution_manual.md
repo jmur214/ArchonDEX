@@ -1300,6 +1300,27 @@ rm -f ~/Library/LaunchAgents/com.archondex.t295-population.plist
 # Do NOT retire one into the other (program-doc amendment 2026-07-08).
 ```
 
+### FINRA short interest by settlement date (T-432, 2026-12-15)
+
+```bash
+# The cloud's daily run calls this reader in place of the positioning archiver's
+# pull_finra_short_interest, which never asked for the mid-month file when the 15th fell on a
+# weekend (2026-08-14 and 2026-11-13 were missed). It lists the settlement dates from
+# core/finra_calendar.py and asks for every published date the archive does not hold, at most
+# 400 days back; a held date is never asked for again. Same parquet, same 14 columns, plus
+# archive_vintage (the UTC date a row entered the archive) and recovered (it came late);
+# both are null on rows written before 2026-12-15. Key a row's availability on
+# archive_vintage, never on settlementDate.
+.venv/bin/python scripts/archive_short_interest.py --out-dir DIR --plan   # what it would ask; no request
+.venv/bin/python scripts/archive_short_interest.py --out-dir DIR          # ask, check, append
+# --out-dir has no default, so a smoke cannot land in data/ by accident: copy the S3 parquet
+# into a scratch directory and point it there.
+# rc 0 = "ok" or "archived"; 1 = "PARTIAL" (current, but a date has a problem) or "FAILED".
+# NOT in scripts/run_altdata_archivers.sh: the laptop's old puller rewrites the newest file
+# every evening and would erase the two added columns on it (locked by
+# tests/test_t432_short_interest.py::test_the_laptops_old_writer_would_erase_the_marks).
+```
+
 ### Options snapshot archive (T-416, 2026-11-20; hardened 2026-11-24) — our own quotes + IV history, forward
 
 ```bash

@@ -307,6 +307,24 @@
 - **Function `pull_finra_short_interest()`**: No docstring
 - **Function `main()`**: No docstring
 
+### `archive_short_interest.py`
+**Module Docstring:** FINRA's twice-monthly short-interest files, asked for by SETTLEMENT DATE (T-432).
+- **Class `BadFile`**: The body is not the short-interest file of the date asked for.
+- **Class `Answer`**: No docstring
+- **Class `Outcome`**: What one run came to. ``line`` is the sentence the daily report prints.
+- **Function `wanted()`**: The unheld settlement dates to ask for on ``today``, NEWEST FIRST: the current file
+- **Function `beyond_reach()`**: Holes older than the reach: no longer asked for, so they are said out loud.
+- **Function `ask_once()`**: One GET, classified. Never raises.
+- **Function `ask()`**: ``ask_once`` with retries for a transient failure, inside the run's time budget.
+- **Function `parse()`**: The 14 columns, typed as the archive types them. Raises ``BadFile`` unless the body is
+- **Function `load()`**: The archive, or None when there is none yet. Raises when it exists and cannot be
+- **Function `held_dates()`**: Raises ValueError when a date in the archive does not parse.
+- **Function `append()`**: Old rows, then new ones, in one atomic replace. The rows are read back and counted
+- **Function `collect()`**: Ask for each date; fill ``out``; return the marked frames to append.
+- **Function `describe()`**: The report line; see the module docstring for what each opening word promises.
+- **Function `pull_short_interest()`**: One run against ``out_dir``'s archive. Returns the report line.
+- **Function `main()`**: No docstring
+
 ### `assess_vol_collapse_t153.py`
 **Module Docstring:** scripts/assess_vol_collapse_t153.py
 - **Function `portfolio_sweep()`**: No docstring
