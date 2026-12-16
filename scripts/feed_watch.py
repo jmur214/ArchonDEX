@@ -513,7 +513,7 @@ def decide(faults: Sequence[Fault], state: State, today: date, blind: set[str],
         if rec.gone_on is not None:
             if (today - rec.last_told).days < REMIND_DAYS:
                 nxt[rid] = rec                              # remembered, in case it flaps
-        elif _authority(rec.sources) & blind or ("s3" in blind and rec.topic != "watch"):
+        elif _authority(rec.sources) & blind:
             nxt[rid] = rec
             unseen.append(Fault(id=rid, topic=rec.topic, what=rec.what, affects="", where="",
                                 since=rec.since, days=rec.days, sources=rec.sources))
@@ -663,8 +663,7 @@ def run(reader: Reader, now: datetime, state_file: Path, known_file: Path = KNOW
     faults, notes = apply_known(seen.faults, known)
     if lost:
         faults.append(lost)
-    blind = seen.blind | ({"s3"} if remote.nothing_answered else set())
-    d = decide(faults, state, today, blind, seen.not_published, declared=known.active)
+    d = decide(faults, state, today, seen.blind, seen.not_published, declared=known.active)
     log = [f"FEED-WATCH {today}: {len(d.new)} new, {len(d.open)} still open, "
            f"{len(d.unseen)} not checkable today, {len(d.back)} cleared; "
            f"{remote.asked - remote.failed} of {remote.asked} objects read; "

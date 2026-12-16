@@ -268,6 +268,13 @@ def test_sec_and_the_fed_keep_federal_holidays_not_the_exchanges(feed):
     assert missing(feed, held - {first}, a_clock()) == {f"hole:{feed}:{first}": {first}}
 
 
+def test_the_newest_day_is_not_owed_until_two_runs_have_had_the_chance():
+    """SEC posted 2026-12-11's index days late. One morning without a day is not a fault."""
+    held = all_days("2026-07-01", "2026-12-11")
+    assert missing("form4", held, a_clock()) == {}, "12-14: only the run of the 15th so far"
+    assert missing("form4", held, a_clock(D("2026-12-16"))) == {"dark:form4": Ds("2026-12-14")}
+
+
 def test_good_friday_is_owed_by_sec_but_not_by_the_stock_exchange():
     clock = rules.Clock(runs=tuple(rules.sessions(D("2027-03-01"), D("2027-04-09"))),
                         last_due=D("2027-04-09"))
@@ -377,6 +384,16 @@ def test_an_archive_file_that_is_gone_is_a_fault(world):
 def test_an_archive_step_that_left_nothing_is_one_fault_not_one_per_feed(world):
     world.miss["archive_run"] = Ds("2026-11-03")
     assert ids(world) == {"hole:archive_run:2026-11-03"}
+    assert ids(world, {"archive_run": Ds("2026-11-03")}) == set(), "acknowledged"
+    assert ids(world, {"archive_run": Ds("2026-11-04")}) == {"hole:archive_run:2026-11-03"}
+
+
+def test_when_no_account_ran_the_missing_rows_are_not_a_fourth_fault(world):
+    world.miss["archive_run"] = Ds("2026-12-15")
+    assert ids(world) == {"dark:archive_run"}
+    for prefix in (ACCT1, ACCT2, ACCT3):
+        world.hb[prefix] = {"day": D("2026-12-14")}
+    assert ids(world) == {"norun:account-1", "norun:account-2", "norun:account-3"}
 
 
 # --------------------------------------------------------------------------------------
@@ -455,6 +472,30 @@ def test_clocks_channels_and_health_checks_are_reported(world):
     world.raw[key] = json.dumps(doc).encode()
     assert ids(world) == {"clock:fleet_mirror_slice_rolled", "econ:account-1:stale_data",
                           "channel:c:f"}
+
+
+@pytest.mark.parametrize("block, value, expected", [
+    ("last_run", {"halted": True}, "run:account-1:halted"),
+    ("last_run", {"reconcile_clean_cycles": 1}, "run:account-1:reconcile"),
+    ("last_run", {"account_explained": False}, "run:account-1:unexplained-position"),
+    ("last_run", {"census_failures": ["n_trades"]}, "run:account-1:census"),
+    ("last_run", {"canonical": False, "reason": "odd"}, "run:account-1:other"),
+    ("corporate_actions", {"frozen": {"SPY": "split 2:1"}}, "run:account-1:frozen:SPY"),
+    ("corporate_actions", {"noncanonical_reasons": ["seeding marks for AGG"]},
+     "run:account-1:corporate-action:seeding-marks-for-agg"),
+    ("corporate_actions", {"feed": {"available": False, "reason": "HTTP 500"}},
+     "dark:stock_splits"),
+    ("news", {"degraded": True, "reason": "401"}, "dark:news"),
+    ("source_register", {"failed": True, "n_sources": None}, "register:account-1"),
+    ("source_register", {"degraded": True}, "register:account-1"),
+    ("clock_census", {"degraded": True}, "clocks:unstated"),
+])
+def test_each_thing_a_heartbeat_can_say_is_one_fault(world, block, value, expected):
+    key = f"{ACCT1}/data/state/paper_heartbeat.json"
+    doc = json.loads(world.objects()[key])
+    doc[block] = {**doc.get(block, {}), **value}
+    world.raw[key] = json.dumps(doc).encode()
+    assert ids(world) == {expected}
 
 
 def test_an_account_that_did_not_run_is_one_fault_and_its_old_blocks_are_ignored(world):
@@ -563,6 +604,30 @@ def test_a_fault_that_comes_and_goes_within_a_week_is_one_fault(world, watch):
     assert "The news feed" in watch.told(later(world, 1))[0]
 
 
+def test_a_fault_that_returns_after_the_laptop_was_off_for_weeks_is_new(world, watch):
+    bad = {"problems": ["news_panel: its arrival step news_recent_pull FAILED (timeout)"]}
+    world.hb[ACCT1] = bad
+    watch.told(world)
+    world.hb.clear()
+    watch.told(later(world, 1))
+    world.hb[ACCT1] = bad
+    subject, message = watch.told(later(world, 20))
+    assert "still open" not in subject and "2027-01-05" in message.splitlines()[0]
+
+
+def test_a_second_outage_of_the_same_feed_within_a_week_is_new(world, watch):
+    world.now = datetime(2026, 12, 10, 13, tzinfo=timezone.utc)
+    world.miss["regsho"] = Ds("2026-12-07")
+    assert ids(world) == {"dark:regsho"}
+    watch.told(world)
+    world.miss.clear()
+    assert watch.told(later(world, 1)) is None
+    world.miss["regsho"] = Ds("2026-12-11")
+    later(world, 5)
+    assert ids(world) == {"dark:regsho"}
+    assert "dark since 2026-12-11" in watch.told(world)[0]
+
+
 def test_a_dark_feed_that_comes_back_with_a_gap_is_still_the_same_fault(world, watch):
     gone = Ds("2026-12-07", "2026-12-08", "2026-12-09", "2026-12-10")
     world.now = datetime(2026, 12, 11, 13, tzinfo=timezone.utc)
@@ -587,8 +652,14 @@ def test_a_gap_left_by_a_pull_the_cloud_called_partial_is_the_same_fault(world, 
     world.miss["edgar_8k"] = Ds("2026-12-07")
     later(world, 3)
     assert ids(world) == {"hole:edgar_8k:2026-12-07"} and watch.told(world) is None
-    world.miss["edgar_8k"] = Ds("2026-12-07", "2026-11-24")     # an older gap is not that one
-    assert "2026-11-24" in watch.told(world)[0]
+
+
+def test_an_old_gap_is_not_explained_by_a_pull_that_failed_today(world, watch):
+    world.hb[ACCT1] = {"problems": ["edgar_8k_items: its arrival step edgar_8k_fetch FAILED (x)"]}
+    watch.told(world)
+    world.hb.clear()
+    world.miss["edgar_8k"] = Ds("2026-11-24")
+    assert "a gap, 2026-11-24" in watch.told(later(world, 1))[0]
 
 
 def test_days_that_were_held_and_are_lost_again_are_new(world, watch):
@@ -637,9 +708,40 @@ def test_an_unreadable_state_is_told_kept_and_everything_listed_again(world, wat
 
 
 def test_one_flaky_read_is_retried_and_does_not_page(world, watch):
-    world.down[world.key("regsho")] = fw.ATTEMPTS - 1
+    world.down[world.key("regsho")] = 2
     assert watch.told(world) is None
-    assert watch.slept == [fw.WAIT_S] * (fw.ATTEMPTS - 1)
+    assert watch.slept == [fw.WAIT_S] * 2
+
+
+def test_a_gap_is_not_called_closed_because_its_file_became_unreadable(world, watch):
+    world.miss["regsho"] = Ds("2026-10-20")
+    watch.told(world)
+    world.raw[world.key("regsho")] = b"junk"
+    _, message = watch.told(later(world, 1))
+    assert "cannot be read" in message.splitlines()[0]
+    assert "2026-10-20" in message and "could not be checked today" in message
+
+
+def test_a_fault_two_accounts_reported_waits_for_both_to_say_it_is_over(world, watch):
+    bad = {"altdata": "3/3 fresh | STALE/UNMONITORABLE BEYOND BUDGET: ['cef(9d>4d)']"}
+    world.hb.update({ACCT1: bad, ACCT3: bad})
+    assert "dark:cef" in ids(world)
+    watch.told(world)
+    world.hb = {ACCT3: {"day": D("2026-12-15")}}
+    _, message = watch.told(later(world, 1))                     # account 3 did not run
+    assert "could not be checked today" in message and "No longer open" not in message
+
+
+def test_a_feed_the_archive_shows_whole_is_closed_whoever_did_not_run(world, watch):
+    world.miss["regsho"] = Ds("2026-12-10", "2026-12-11", "2026-12-14")
+    world.hb[ACCT3] = {"altdata": "3/3 fresh | STALE/UNMONITORABLE BEYOND BUDGET: "
+                                  "['regsho(9d>5d)']"}
+    assert ids(world) == {"dark:regsho"}
+    watch.told(world)
+    world.miss.clear()
+    world.hb = {ACCT3: {"day": D("2026-12-15")}}
+    _, message = watch.told(later(world, 1))
+    assert "No longer open:\n- 2026-12-17: cleared: Daily short-sale volume" in message
 
 
 def test_an_object_that_stays_unreadable_is_told_and_its_faults_stay_open(world, watch):
