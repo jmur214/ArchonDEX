@@ -11,7 +11,9 @@
   "min_real_share_per_underlying": 0.30,
   "min_returned_share_per_underlying": 0.90,
   "wall_budget_seconds": 1500,
-  "acknowledged_gaps": {},
+  "acknowledged_gaps": {
+    "2026-12-14": "The laptop froze at 03:07 that morning while the nightly test suite ran (T-435) and nobody signed in until 12:55 on 12-15, so no capture fired. Option quotes cannot be fetched afterwards."
+  },
   "_rules": {
     "expiries": "Listed expiries strictly after the session, within horizon_days. Weekly = the LAST listed expiry of each calendar week (Friday, or Thursday when Friday is a holiday), so Mon-Thu dailies are skipped. Take the first n_weekly weeks, then the next n_monthly weeks that contain a third Friday (the standard monthly).",
     "strikes": "Strikes within [0.8 x min, 1.2 x max] of the session close and the delayed-SIP last trade (for an index, its proxy's), so an after-hours move cannot shift the band off the close. Only the standard root (root == symbol) is kept.",

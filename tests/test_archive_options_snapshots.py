@@ -1386,7 +1386,9 @@ def test_the_committed_config_loads_and_stays_within_the_declared_bounds() -> No
     assert len(singles) <= 50 and len(cfg.declared) == len(set(cfg.declared))
     assert cfg.no_iv == frozenset({"XSP"}) and cfg.feed == "indicative"
     assert (cfg.coverage_floor, cfg.min_real_share, cfg.min_returned_share) == (0.90, 0.30, 0.90)
-    assert cfg.required == ["SPY", "QQQ", "IWM", "XSP"] and not cfg.acknowledged_gaps
+    assert cfg.required == ["SPY", "QQQ", "IWM", "XSP"]
+    # Each lost session is named here too, so a gap cannot be waved through by config alone.
+    assert cfg.acknowledged_gaps == frozenset({date(2026, 12, 14)})
 
 
 def test_a_missing_or_broken_config_is_exit_2(tmp_path: Path,

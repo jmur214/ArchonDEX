@@ -37,7 +37,7 @@ import numpy as np
 import pandas as pd
 
 from ..feature import feature
-from ..sources.local_ohlcv import close_series, list_tickers
+from ..sources.local_ohlcv import close_series, list_tickers, rows_at_or_before
 
 
 _DISPERSION_CACHE: Dict[date, Optional[float]] = {}
@@ -70,7 +70,7 @@ def _compute_dispersion(dt: date) -> Optional[float]:
     panel = _ensure_panel_loaded()
     if panel.empty:
         return None
-    window = panel.loc[panel.index <= dt]
+    window = rows_at_or_before(panel, dt)
     if window.shape[0] < 61:
         return None
     # For each ticker column, take the last value and the value 60

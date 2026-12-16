@@ -116,6 +116,19 @@ def close_series(ticker: str) -> Optional[pd.Series]:
     return s if not s.empty else None
 
 
+def rows_at_or_before(panel: pd.DataFrame, dt: date) -> pd.DataFrame:
+    """The rows of a date-indexed panel dated at or before `dt`, WITHOUT copying the panel.
+
+    `panel.loc[panel.index <= dt]` returns the same rows but copies all of them. Over the real
+    price cache that is a ~100 MB copy per date, and the copies pile up until the garbage
+    collector runs: one discovery test reached 6.2 GB and the nightly suite froze an 8 GB laptop
+    (T-435, 2026-12-15). A sorted index can be cut by position instead, which is a view. An
+    index that is not sorted has no such cut, so it keeps the mask."""
+    if panel.index.is_monotonic_increasing:
+        return panel.iloc[: panel.index.searchsorted(dt, side="right")]
+    return panel.loc[panel.index <= dt]
+
+
 def clear_close_cache() -> None:
     """Test helper — drop the in-process per-ticker cache."""
     _CLOSE_CACHE.clear()
