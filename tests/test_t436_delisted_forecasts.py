@@ -223,6 +223,20 @@ def test_without_the_evidence_a_missing_price_is_retried(tmp_path, why, rows, ex
         assert "void_evidence" not in rec and not eh.is_closed(rec)
 
 
+def test_a_claim_is_not_judged_before_its_own_last_bar_exists(tmp_path):
+    """Due today, filed yesterday, priced through yesterday: a reorganised company whose
+    ticker trades on looks exactly like a dead one until today's bar is in. It waits a run."""
+    _write_panel(tmp_path, [_filing("ACME", GONE, "2026-12-15")])
+    note = {"note_id": "n", "note_date": "2026-12-03", "predictions": [{
+        "probability": 0.6, "resolver": {"type": "dd_exceeds", "symbol": "ACME",
+                                         "threshold_pct": 5, "start_date": "2026-12-03",
+                                         "end_date": NEXT_RUN}}]}
+    [rec] = _score_one(tmp_path, note, NEXT_RUN, _prices(ACME="2026-12-15"))
+    assert rec["resolve_detail"] == "source_absent_or_stale"
+    [rec] = _score_one(tmp_path, note, "2026-12-17", _prices(ACME="2026-12-16"))
+    assert (rec["resolvable"], rec["outcome"]) == (True, 0)
+
+
 def test_many_failures_are_not_evidence(tmp_path):
     """Twelve days without a price (the FRED outage, 2026-11) close nothing."""
     _write_panel(tmp_path, [_filing("OTHR", GONE)])
@@ -294,6 +308,7 @@ def test_a_forecast_on_a_non_ticker_is_refused_when_it_is_logged(tmp_path):
     assert _score_one(tmp_path, note, "2026-10-01", lambda sym: None) == []
     rt = eh.resolved_today("2026-09-30", root=tmp_path)
     assert (rt["n_void"], rt["n_failed"], rt["n_chronic"], rt["n_awaiting"]) == (1, 0, 0, 0)
+    assert rt["unresolvable_price_symbols"] == {}             # nothing left to go and fetch
 
 
 def test_the_one_already_in_the_log_is_closed_on_the_next_run(cloud):
@@ -310,6 +325,7 @@ def test_the_one_already_in_the_log_is_closed_on_the_next_run(cloud):
     ("NVDA", lambda s: None, "source_absent_or_stale"),       # a real ticker, no price today
     ("BRK-B", lambda s: None, "source_absent_or_stale"),      # the broker spells it BRK.B
     ("NVIDIA", lambda s: _closes("2026-12-15"), "close_asof=100.0"),   # a source that has it
+    ("NVIDIA", lambda s: _closes("2026-12-01"), "source_absent_or_stale"),   # … but is late
 ])
 def test_only_a_name_the_price_source_can_never_be_asked_for(tmp_path, symbol, price_fn, detail):
     note = {"note_id": "n", "note_date": "2026-11-30", "predictions": [
