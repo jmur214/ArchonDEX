@@ -1659,6 +1659,13 @@ print(vet_branch(Path('.')).report())"
 .venv/bin/python -m pytest -m slow      # the slow tier alone (~95s, 4 tests)
 ```
 
+**The suite stops itself before it can freeze the machine (T-435, 2026-12-15).** Past half of
+physical memory (4 GB on the 8 GB laptop) the run ends with exit status 70 and one line,
+`FAILED <test> - memory ceiling: …`, naming the test that was running. Override with
+`ARCHONDEX_SUITE_MEM_MB=<MB>`; `0` turns it off. If it fires, fix that test: do not raise the
+limit. A test reads an EMPTY news archive unless it points `news_panel.PANEL_DIR` at its own
+directory (`tests/conftest.py`).
+
 `slow` is for expensive replays and explicit PERFORMANCE tests. **Determinism pins,
 census/contract gates, and anything in the measurement path stay in the default tier**
 — a determinism regression that waits for the next nightly is a measurement-integrity
@@ -2023,6 +2030,57 @@ held at the anchor, and the restated ex-date day must not itself be split-shaped
 REFUSED. Exit 2 = REFUSED (the reason is printed; nothing was written). It refuses any output
 under a `data/` of this checkout, the main repo, or any worktree, and any spelling of `s3:`.
 Publishing a restated file to the live S3 prefix is a separate, manual, propose-first step.
+
+#### Recovering the `--closes` a live book was marked at (added 2026-11-17, T-401)
+The live run never persisted the prices it marked the books at (`last_px` holds only the
+latest, since 2026-11-16), and they are not daily closes — the books are marked at the vendor's
+latest bar when the account-1 run reaches them (~09:47 ET). `scripts.derive_live_book_closes`
+rebuilds them from the book file's OWN record: it replays the book and its twin from inception
+with the real `LiveBook._step`, solves one 4-dp price per day so every recorded nav reproduces
+exactly, and accepts only the start that lands EXACTLY on the file's recorded end state (side
+shares and cash, and `last_px`). For a static-weight, whole-share book whose twin holds one
+symbol (momentum_satellite, quality_satellite). `--cross-check NAME=PATH` (repeatable) replays
+another book copy (e.g. spy_null, fractional SPY) at the derived prices and refuses on any
+mismatch or on a span it does not cover. Same path guards as the repair script (local copies
+only; never `s3:`, never under a repo `data/`, never in place, never over an existing file).
+Writes the closes and `<out>.provenance.json`. Exit 2 = REFUSED, nothing written. ~15-30 s per
+book (tens of thousands of day-1 starts are replayed).
+
+```bash
+python -m scripts.derive_live_book_closes \
+  --state /path/to/copy/book_quality_satellite.json --book quality_satellite \
+  --out /path/to/closes_quality.json \
+  --cross-check spy_null=/path/to/copy/book_spy_null.json
+python -m scripts.derive_live_book_closes \
+  --state /path/to/copy/book_momentum_satellite.json --book momentum_satellite \
+  --out /path/to/closes_momentum.json --agree-with /path/to/closes_quality.json
+python -m pytest tests/test_derive_live_book_closes_t401.py -q -m ""   # incl. the slow tier
+```
+
+`--agree-with PATH` (repeatable) requires another derivation's closes to EQUAL these on every
+(day, symbol) both price, and refuses on any difference or on no overlap. momentum_satellite
+starts after spy_null, so no replay cross-check covers it; its SPY is checked by agreement with
+quality's (the provenance says so). The repair script restates a PARKED (degraded) day after the
+ex-date too: its held navs are the previous side's, so they are restated to that side after the
+split, labelled `restated` with the recorded values kept, and the day stays degraded.
+
+#### The second-source check on recovered marks (added 2026-11-17, T-401)
+`scripts.check_marks_in_day_range` checks every recovered price against an INDEPENDENT daily
+bar: it must sit inside [Low, High] of its own date. The bars are split-adjusted, so a price
+dated before a `--split` ex-date is divided by the ratio first. A (day, symbol) with no bar
+FAILS (never skipped); nothing compared fails. Exit 0 = all inside; 1 = any outside or
+unverifiable (each named); 2 = unreadable input. `--fetch` downloads yfinance daily bars
+(`auto_adjust=False`) for the closes' symbols into `--ohlc-dir`, which must not exist (public
+market data over the network; no keys). `--since` limits the check to new days.
+
+```bash
+python -m scripts.check_marks_in_day_range --closes /path/to/closes_momentum.json \
+  --ohlc-dir /path/to/new_yf_dir --fetch --split MTUM:2026-11-05:4
+python -m pytest tests/test_check_marks_in_day_range_t401.py -q
+```
+
+It proves the prices are the ones the RECORD implies, not that the record is right: check them
+against a second source (each should sit inside that day's traded range) before restating.
 
 #### Acknowledging a corporate-action freeze (added 2026-11-10)
 The gate persists every freeze in `data/state/price_basis_marks.json` (per account) and never

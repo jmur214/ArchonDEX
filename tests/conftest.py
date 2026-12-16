@@ -45,6 +45,103 @@ def _no_real_secrets(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
+# The real news archive (2026-12-15, T-435). THE DEFECT: the daily-run locks give the driver a
+# throwaway root, but the analyst reads its news through `news_panel.load_panel`, whose directory
+# is this CHECKOUT's. In the main tree that is 11 years of articles (540 MB on disk, ~3 GB in
+# memory), read whole and walked row by row, twice per drive. Ten such tests took the suite from
+# 5 to 36+ minutes and to 6 GB, and the nightly run froze the 8 GB laptop on 12-02 and 12-14.
+# A worktree has no archive, so nothing there showed it. A read of the checkout's archive now
+# gives what a worktree gives: an empty panel. A test that points PANEL_DIR at its own directory
+# gets the real loader. Session-scoped, because module-scoped fixtures drive the daily run too.
+# ---------------------------------------------------------------------------
+_NEWS_PANEL_SOURCE = Path(__file__).resolve().parent.parent / "intelligence" / "news_panel.py"
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _no_real_news_archive():
+    if not _NEWS_PANEL_SOURCE.exists():        # a planted layout holding only this conftest
+        yield
+        return
+    import functools
+
+    import pandas as pd
+    from intelligence import news_panel
+    real, checkout_dir = news_panel.load_panel, news_panel.PANEL_DIR
+
+    @functools.wraps(real)
+    def load_panel(*args, **kwargs):
+        if news_panel.PANEL_DIR == checkout_dir:
+            return pd.DataFrame(columns=news_panel.SCHEMA)
+        return real(*args, **kwargs)
+
+    news_panel.load_panel = load_panel
+    yield
+    news_panel.load_panel = real
+
+
+# ---------------------------------------------------------------------------
+# Memory ceiling (2026-12-15, T-435). A test process that outgrows the machine does not fail: it
+# freezes the laptop, and every scheduled job is then missed until somebody signs in. A thread
+# samples this process's own footprint (what macOS counts against the machine, compressed and
+# swapped pages included) and past the ceiling ends the run with the running test's name, in
+# pytest's own FAILED shape so the nightly janitor's forensics list it. Half the machine's memory
+# by default; ARCHONDEX_SUITE_MEM_MB overrides, 0 turns it off. Subprocesses are not counted.
+# ---------------------------------------------------------------------------
+_MEM_EXIT_STATUS = 70
+_mem_current_test = "<collection/import time>"
+
+
+def _footprint_mb() -> "float | None":
+    """This process's physical footprint in MB, or None where it cannot be read."""
+    import ctypes
+    import sys
+    if sys.platform == "darwin":
+        buf = (ctypes.c_uint64 * 64)()         # rusage_info_v4: uuid[16], then uint64 fields
+        lib = ctypes.CDLL("/usr/lib/libproc.dylib")
+        if lib.proc_pid_rusage(_os.getpid(), 4, ctypes.byref(buf)) != 0:
+            return None
+        return buf[9] / 2**20                  # ri_phys_footprint
+    try:
+        pages = int(Path("/proc/self/statm").read_text().split()[1])
+    except (OSError, ValueError, IndexError):
+        return None
+    return pages * _os.sysconf("SC_PAGE_SIZE") / 2**20
+
+
+def _memory_ceiling_mb() -> float:
+    raw = _os.environ.get("ARCHONDEX_SUITE_MEM_MB")
+    if raw is not None:
+        return float(raw)
+    return _os.sysconf("SC_PHYS_PAGES") * _os.sysconf("SC_PAGE_SIZE") / 2**20 / 2
+
+
+def _watch_memory(ceiling_mb: float, fd: int) -> None:
+    while True:
+        used = _footprint_mb()
+        if used is not None and used > ceiling_mb:
+            _os.write(fd, (f"\nFAILED {_mem_current_test} - memory ceiling: the test process holds "
+                           f"{used:.0f} MB, the limit is {ceiling_mb:.0f} MB. The run was STOPPED "
+                           f"here to keep the machine alive; later tests did not run.\n").encode())
+            _os._exit(_MEM_EXIT_STATUS)
+        _time.sleep(0.5)
+
+
+def pytest_configure(config):
+    ceiling = _memory_ceiling_mb()
+    if ceiling <= 0 or _footprint_mb() is None:
+        return
+    import threading
+    # pytest captures fd 2 while a test runs; this copy is taken while capture is suspended.
+    threading.Thread(target=_watch_memory, args=(ceiling, _os.dup(2)), daemon=True,
+                     name="suite-memory-ceiling").start()
+
+
+def pytest_runtest_logstart(nodeid, location):
+    global _mem_current_test
+    _mem_current_test = nodeid
+
+
+# ---------------------------------------------------------------------------
 # data/ write guard (2026-10-22; MODIFIED and REMOVED paths added 2026-11-04). THE DEFECT: run
 # in a clean worktree, the suite CREATED data/{processed,macro,research,raw,governor,intel,
 # earnings,state}, and where data/processed and data/raw were symlinks into the pinned canonical

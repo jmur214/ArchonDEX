@@ -41,7 +41,7 @@ import numpy as np
 import pandas as pd
 
 from ..feature import feature
-from ..sources.local_ohlcv import close_series, list_tickers
+from ..sources.local_ohlcv import close_series, list_tickers, rows_at_or_before
 
 
 _CORR_CACHE: Dict[date, Optional[float]] = {}
@@ -86,7 +86,7 @@ def _compute_avg_correlation(dt: date) -> Optional[float]:
         return None
     # Slice rows at-or-before dt. The panel index is `datetime.date`
     # so direct comparison works.
-    window = panel.loc[panel.index <= dt]
+    window = rows_at_or_before(panel, dt)
     if window.shape[0] < 61:
         return None
     # Take the trailing 60 returns (60 days = 60 returns after the

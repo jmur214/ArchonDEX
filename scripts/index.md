@@ -690,6 +690,15 @@
 ### `census_fail_closed_reversion_proof.py`
 **Module Docstring:** Census fail-closed unit — proof by reversion: revert ONE fix, run ONLY its locks, require FAIL.
 
+### `check_marks_in_day_range.py`
+**Module Docstring:** Second-source check for recovered live-book marks: every price must sit inside that
+- **Class `FetchFailed`**: The second source could not be fetched; nothing usable was written.
+- **Function `read_bars()`**: No docstring
+- **Function `parse_splits()`**: No docstring
+- **Function `check()`**: One row per (day, symbol) on/after ``since``; ``ok`` False when the price is
+- **Function `fetch()`**: yfinance daily bars, split-adjusted (auto_adjust=False), into a NEW directory.
+- **Function `main()`**: No docstring
+
 ### `ci_coverage_audit_t257.py`
 **Module Docstring:** scripts/ci_coverage_audit_t257.py
 - **Function `simulate_garch_t()`**: GARCH(1,1) with standardized Student-t innovations.
@@ -845,6 +854,16 @@
 
 ### `demo_safef_car25_t151.py`
 **Module Docstring:** T-151 demonstration — safe-f / CAR25 on a real book, per account.
+- **Function `main()`**: No docstring
+
+### `derive_live_book_closes.py`
+**Module Docstring:** Recover the prices a live_book/v1 file was marked at, from the file's OWN record.
+- **Class `DeriveRefused`**: The prices cannot be PROVEN from the record, so nothing is written.
+- **Class `_Path`**: No docstring
+- **Function `solve_symbol()`**: Solve ``sym``'s price on every clean day (see the module doc, steps 1-3).
+- **Function `replay_check()`**: Replay a book copy from inception at ``prices``; every recorded nav and the
+- **Function `derive()`**: Pure: (book state, spec, [(other state, other spec)], [(label, other closes)])
+- **Function `agree()`**: Every (day, symbol) this derivation and ``other`` both price must be EQUAL —
 - **Function `main()`**: No docstring
 
 ### `diff_live_paper_infra.py`

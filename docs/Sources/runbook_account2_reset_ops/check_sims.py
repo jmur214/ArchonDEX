@@ -13,10 +13,14 @@ BUY_11166 = "[('MTUM', 'buy', 25), ('SGOV', 'buy', 6), ('VOO', 'buy', 13)]"
 BUY_10000 = "[('MTUM', 'buy', 22), ('SGOV', 'buy', 3), ('VOO', 'buy', 12)]"
 EXPECT = {
     # variant: (contributions text, D+2 orders, mirror tier_equity D+1/D+2/D+3, ledger init cash)
-    "base": ("+$1,166 = 2 whole month(s)", BUY_11166, ("10000.0", "0.0", "11089.61"), "103514.78"),
-    "rebase10k": ("+$0 = 0 whole month(s)", BUY_10000, ("10000.0", "89.52", "10000.0"), "103514.78"),
-    "acctA10k": ("+$1,166 = 2 whole month(s)", BUY_10000, ("10000.0", "89.52", "10000.0"), "10000.0"),
-    "acctA10k_rebase": ("+$0 = 0 whole month(s)", BUY_10000, ("10000.0", "89.52", "10000.0"), "10000.0"),
+    # 2026-12-15 (T-401 refresh): the mirror values were the DEFECTIVE ones (base cap, the
+    # pre-trade positions, clipped cash): 10000/0/11089.61 and 10000/89.52/10000. The T-401
+    # mirror values the post-trade book at the contributed cap; the fake prices are flat, so
+    # the tier is worth its cap on all three days.
+    "base": ("+$1,166 = 2 whole month(s)", BUY_11166, ("11166.0", "11166.0", "11166.0"), "103514.78"),
+    "rebase10k": ("+$0 = 0 whole month(s)", BUY_10000, ("10000.0", "10000.0", "10000.0"), "103514.78"),
+    "acctA10k": ("+$1,166 = 2 whole month(s)", BUY_10000, ("11166.0", "11166.0", "11166.0"), "10000.0"),
+    "acctA10k_rebase": ("+$0 = 0 whole month(s)", BUY_10000, ("10000.0", "10000.0", "10000.0"), "10000.0"),
 }
 fails = 0
 
