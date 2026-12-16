@@ -1607,6 +1607,13 @@ print(vet_branch(Path('.')).report())"
 .venv/bin/python -m pytest -m slow      # the slow tier alone (~95s, 4 tests)
 ```
 
+**The suite stops itself before it can freeze the machine (T-435, 2026-12-15).** Past half of
+physical memory (4 GB on the 8 GB laptop) the run ends with exit status 70 and one line,
+`FAILED <test> - memory ceiling: …`, naming the test that was running. Override with
+`ARCHONDEX_SUITE_MEM_MB=<MB>`; `0` turns it off. If it fires, fix that test: do not raise the
+limit. A test reads an EMPTY news archive unless it points `news_panel.PANEL_DIR` at its own
+directory (`tests/conftest.py`).
+
 `slow` is for expensive replays and explicit PERFORMANCE tests. **Determinism pins,
 census/contract gates, and anything in the measurement path stay in the default tier**
 — a determinism regression that waits for the next nightly is a measurement-integrity
