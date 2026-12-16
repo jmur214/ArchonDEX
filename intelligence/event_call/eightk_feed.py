@@ -87,6 +87,71 @@ def panel_status(panel_path: pathlib.Path, as_of, *,
                                   f"(budget {max_age_days}d)")}
     return {**out, "ok": True, "reason": "ok"}
 
+
+# ---- T-436: the filing that says an issuer's shares are gone --------------------------
+# ONE rule, read by the event desk (which then asks for no price forecast) and by the eval
+# harness (which then closes the forecasts already made). The evidence is ONE 8-K that
+# reports 3.01 (delisting) TOGETHER WITH 2.01 (acquisition completed) or 5.01 (change in
+# control). 3.01 alone is not evidence: a company files it for a late report, a listing
+# deficiency or a move to another exchange, and its shares trade on. Neither is "no price
+# came back N times": the FRED outage of November 2026 would have met that for twelve days.
+DELISTING_ITEM = "3.01"
+CHANGE_OF_HANDS_ITEMS = ("2.01", "5.01")
+
+
+@dataclass(frozen=True)
+class Delisting:
+    """One filing that says the filer's shares are gone (the rule above)."""
+    symbol: str
+    cik: str
+    accession: str
+    filing_date: str             # ISO YYYY-MM-DD
+    items: str                   # the items that make it evidence, e.g. "2.01, 3.01, 5.01"
+
+    def __str__(self) -> str:
+        return f"{self.symbol}: 8-K {self.accession} filed {self.filing_date} (items {self.items})"
+
+
+def _symbol_key(symbol: object) -> str:
+    """One spelling per share class: the panel writes BRK-B, the broker BRK.B."""
+    return str(symbol or "").strip().upper().replace(".", "-")
+
+
+def _cik_key(cik: object) -> str:
+    """A CIK without zero padding, whatever type the column came back as."""
+    return str(cik).strip().split(".")[0].lstrip("0")
+
+
+def load_delistings(panel_path: pathlib.Path) -> Dict[str, List[Delisting]]:
+    """Every delisting the 8-K panel holds evidence of, by symbol, oldest first. No panel,
+    or no such filing: empty. Raises on a panel that cannot be read — the caller says so."""
+    if not panel_path.exists():
+        return {}
+    df = pd.read_parquet(panel_path)
+    df = df.assign(fd=filing_dates(df["filing_date"])).dropna(subset=["fd"])
+    codes = df["items"].fillna("").astype(str).str.replace(" ", "").str.split(",")
+    wanted = {DELISTING_ITEM, *CHANGE_OF_HANDS_ITEMS}
+    df = df.assign(found=codes.map(lambda c: sorted(wanted.intersection(c))))
+    df = df[df["found"].map(lambda f: DELISTING_ITEM in f and len(f) > 1)].sort_values("fd")
+    out: Dict[str, List[Delisting]] = {}
+    for r in df.itertuples(index=False):
+        out.setdefault(_symbol_key(r.ticker), []).append(Delisting(
+            symbol=str(r.ticker).upper(), cik=_cik_key(r.cik), accession=str(r.accession),
+            filing_date=_iso(r.fd), items=", ".join(r.found)))
+    return out
+
+
+def delisted_by(delistings: Dict[str, List[Delisting]], symbol: object, day: str, *,
+                cik: object = None) -> Optional[Delisting]:
+    """The newest filing on or before ``day`` (ISO) that says ``symbol``'s shares are gone,
+    or None. ``cik``, when the caller has one, must be that filing's own filer: after a
+    holding-company reorganisation the OLD company files these items and a new one, under a
+    new CIK, keeps the ticker and goes on trading."""
+    held = [d for d in delistings.get(_symbol_key(symbol), [])
+            if d.filing_date <= day and (cik is None or _cik_key(cik) == d.cik)]
+    return held[-1] if held else None
+
+
 # ---- the pre-registered materiality pre-filter (8-K item allowlist) ------------------
 # Rationale: the interpreter earns its call budget only where an LLM plausibly beats a
 # dictionary — i.e. on items carrying an interpretable free-text BODY about a discrete,

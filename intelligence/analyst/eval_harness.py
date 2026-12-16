@@ -86,6 +86,7 @@ def _disk_price(symbol: str) -> Optional[pd.Series]:
 ALT_REL = Path("data/macro_data/alt")
 KALSHI_SNAP_NAME = "kalshi_kxfed_snapshots.parquet"
 FRED_PATH_NAME = "fred_rate_path.parquet"
+EIGHTK_PANEL_NAME = "edgar_8k_items.parquet"      # = eightk_feed.FORWARD_PANEL_REL's file
 KALSHI_SNAP = ROOT / ALT_REL / KALSHI_SNAP_NAME
 FRED_PATH = ROOT / ALT_REL / FRED_PATH_NAME
 # Explicit overrides (tests set these). When None the frames are read from disk.
@@ -679,6 +680,94 @@ def is_analyst_row(rec: dict) -> bool:
     return not str(rec.get("note_id", "")).startswith("eventcall:")
 
 
+# ── T-436: a forecast that can never settle is closed, once ──────────────────────
+# An unresolvable prediction is retried on every run, because "no data today" is not a
+# verdict (T-349). Two kinds can never settle, and each is told by EVIDENCE WE HOLD, never
+# by how often it has failed:
+#   void:delisted       a leg's shares are gone: the filer's own 8-K, filed on or before the
+#                       prediction's resolve date, reports 3.01 together with 2.01 or 5.01
+#                       (``eightk_feed.delisted_by``, the event desk's own rule);
+#   void:not_a_symbol   a leg is not a US equity symbol at all ("NVIDIA", a six-letter
+#                       company name where NVDA belongs), by the price source's own rule
+#                       (``report_prices.broker_symbol``: it can never be asked for).
+# The closing row is appended like any other: ``resolvable`` false, no outcome, the detail
+# above, and ``void_evidence`` naming the filing or the symbol. It is never retried and
+# never scored. The rows of its earlier tries stay where they are.
+#
+# PRICES COME FIRST: only a prediction the prices could NOT settle is looked at here. A
+# holding-company reorganisation files the same items while its ticker trades on, and a
+# forecast on it settles as it always did.
+VOID_PREFIX = "void:"
+VOID_DELISTED = VOID_PREFIX + "delisted"
+VOID_NOT_A_SYMBOL = VOID_PREFIX + "not_a_symbol"
+# The evidence is contradicted by a close this many calendar days after the filing: the
+# symbol still trades and the missing bar is the price source's, so the prediction waits.
+# (A few days, not zero: one stray print after the last session must not keep it open.)
+STILL_TRADING_DAYS = 5
+
+try:
+    from paper_trader.report_prices import broker_symbol as _broker_symbol
+except Exception:                      # off-tree: no symbol rule, so no such void
+    _broker_symbol = None
+
+
+def is_void(rec: dict) -> bool:
+    """True for the row that CLOSED a prediction as unsettleable (T-436)."""
+    return str(rec.get("resolve_detail") or "").startswith(VOID_PREFIX)
+
+
+def is_closed(rec: dict) -> bool:
+    """True for a row after which its prediction is never looked at again: settled, or void."""
+    return bool(rec.get("resolvable")) or is_void(rec)
+
+
+def _load_delistings(alt_dir: Optional[Path]) -> tuple[dict, str]:
+    """``(delistings by symbol, the panel's state)`` from the run's 8-K panel. Without a
+    readable panel nothing is closed as delisted and every forecast is retried as before;
+    the state goes into the summary, so a day with no evidence to look at says so."""
+    path = (alt_dir if alt_dir is not None else ROOT / ALT_REL) / EIGHTK_PANEL_NAME
+    if not path.is_file():
+        return {}, "absent"
+    try:
+        # imported here: the event_call package imports this module
+        from intelligence.event_call.eightk_feed import load_delistings
+        return load_delistings(path), "ok"
+    except Exception as exc:       # noqa: BLE001 — no evidence, and it says why
+        return {}, f"unreadable ({type(exc).__name__})"
+
+
+def _void(spec: dict, res: Resolution, as_of: str, price_fn: PriceFn,
+          delistings: dict) -> Optional[tuple[Resolution, str]]:
+    """``(closing resolution, evidence)`` when ``res`` — a price claim that did not settle —
+    can never settle (see the note above); None when it must be retried."""
+    if res.resolvable or res.source != "price":
+        return None
+    expiry, legs = _expiry(spec), _price_symbols(spec)
+    series = {sym: price_fn(sym) for sym in legs}
+    if _broker_symbol is not None:
+        bad = [sym for sym in legs if series[sym] is None and _broker_symbol(sym) is None]
+        if bad:
+            return (Resolution(False, None, res.resolve_date, "price", VOID_NOT_A_SYMBOL),
+                    f"{', '.join(bad)}: not a US equity symbol")
+    if not delistings or pd.Timestamp(expiry) > last_completed_session(as_of):
+        return None                # its own last bar does not exist yet: judged next run
+    from intelligence.event_call.eightk_feed import delisted_by
+    evidence = []
+    for sym, s in series.items():
+        last = s.index.max() if s is not None and len(s) else None
+        if last is not None and last >= pd.Timestamp(expiry):
+            continue               # this leg has its price
+        gone = delisted_by(delistings, sym, expiry)
+        if gone is None or (last is not None and last > pd.Timestamp(gone.filing_date)
+                            + pd.Timedelta(days=STILL_TRADING_DAYS)):
+            return None            # a missing price no filing explains: retried
+        evidence.append(str(gone))
+    if not evidence:
+        return None
+    return (Resolution(False, None, res.resolve_date, "edgar_8k", VOID_DELISTED),
+            "; ".join(evidence))
+
+
 def _load_log(path: Path) -> list[dict]:
     if not path.is_file():
         return []
@@ -732,6 +821,9 @@ SUMMARY_OK, SUMMARY_FAILED = "ok", "failed"
 #   t426/v2  the bound only where K >= 8 x L, L = max(longest horizon, K^(1/3)) (the
 #            director's pre-registered rule; see `_note_date_bound`); a G1 block with rows
 #            left out for their dates is `degraded` and clears nothing.
+# NOT bumped for T-436 (void rows): the version says which SCORING wrote a summary, and a
+# void row has no outcome, so it enters no scored pool. The same log gives the same scored
+# numbers on either side of it; only `n_void`, `void_reasons` and `delisting_evidence` are new.
 EVAL_METHOD_VERSION = "t426/v2"
 
 
@@ -876,9 +968,11 @@ def _run(as_of: str, notes: Optional[list[dict]] = None, *, price_fn: PriceFn = 
     # unresolvable, and was then NEVER RETRIED. 55/57 rows sat permanently dead this way
     # while every one of them resolves cleanly against live prices. Settled rows are
     # still never re-resolved, so the log stays idempotent where it matters.
+    # T-436: a VOID row is the other terminal one — the prediction can never settle.
     _prior = _load_log(pred_log)
-    logged = {r["prediction_id"] for r in _prior if r.get("resolvable")}
+    logged = {r["prediction_id"] for r in _prior if is_closed(r)}
     _retryable = {r["prediction_id"] for r in _prior if not r.get("resolvable")}
+    delistings, panel_state = _load_delistings(alt_dir)
     new_records = []
     for note in notes:
         nid = note.get("note_id") or note.get("note_date", "?")
@@ -887,7 +981,7 @@ def _run(as_of: str, notes: Optional[list[dict]] = None, *, price_fn: PriceFn = 
                 continue
             pid = _pred_id(nid, i, p)
             if pid in logged:
-                continue                    # idempotent: a SETTLED row is never re-resolved
+                continue                    # idempotent: a CLOSED row is never re-resolved
             spec = p.get("resolver") if isinstance(p.get("resolver"), dict) else {}
             # Every prediction is logged on its OWN date, never before. The price types
             # already waited; an event that settles early used to be logged early. Now
@@ -898,9 +992,14 @@ def _run(as_of: str, notes: Optional[list[dict]] = None, *, price_fn: PriceFn = 
                 continue
             # One bad prediction must not cost the rest: before this guard a single
             # raising resolver left the whole day's log and summary unwritten, every day.
+            evidence = None
             try:
                 res = resolve(spec, note.get("note_date", ""), as_of, price_fn, event_fn,
                               extended=note.get(_LEDGER_V2) is True)
+                void = (None if res is None
+                        else _void(spec, res, as_of, price_fn, delistings))
+                if void is not None:
+                    res, evidence = void
             except Exception as exc:              # noqa: BLE001 — recorded, never fabricated
                 res = Resolution(False, None, _expiry(spec), "resolver",
                                  f"error:{type(exc).__name__}")
@@ -931,6 +1030,8 @@ def _run(as_of: str, notes: Optional[list[dict]] = None, *, price_fn: PriceFn = 
                 "baseline_persistence": _baseline(
                     persistence_prob, spec, note.get("note_date", ""), price_fn),
             }
+            if evidence is not None:
+                rec["void_evidence"] = evidence       # T-436: on a void row only
             new_records.append(rec)
             logged.add(pid)
     if new_records:
@@ -942,6 +1043,9 @@ def _run(as_of: str, notes: Optional[list[dict]] = None, *, price_fn: PriceFn = 
     summ["as_of"] = as_of
     summ["status"] = SUMMARY_OK
     summ["eval_method_version"] = EVAL_METHOD_VERSION      # T-426: which scoring wrote this
+    # T-436: what a void could be based on today ("absent"/"unreadable": nothing was)
+    summ["delisting_evidence"] = {"edgar_8k_panel": panel_state,
+                                  "symbols": sorted(delistings)}
     # T-348: make a VOIDED/missing note VISIBLE. A note that was never written leaves
     # no trace in the prediction log — the harness just sees fewer rows. This reports
     # note-days present vs business days expected, per source, and names the gaps.
@@ -1501,6 +1605,10 @@ def summarize(recs: list[dict]) -> dict:
     return {
         "n_records": len(recs), "n_resolvable": len(resolvable),
         "n_unresolvable": len(recs) - len(resolvable),
+        # T-436: of those rows, the ones that CLOSED a prediction nothing can ever settle
+        # (one row each, so this counts predictions). The others are tries.
+        "n_void": sum(1 for r in recs if is_void(r)),
+        "void_reasons": _reason_counts([r for r in recs if is_void(r)]),
         "brier": _brier(resolvable),
         "base_rate": round(sum(r["outcome"] for r in resolvable) / len(resolvable), 4) if resolvable else None,
         "calibration_deciles": _calibration_deciles(resolvable),
@@ -1568,7 +1676,7 @@ def _expiry(resolver: dict) -> str:
 
 def pending_price_symbols(as_of: str, *, root: Optional[Path | str] = None) -> list[str]:
     """Every symbol a price resolver will read on this run: predictions past their expiry
-    that are not yet SETTLED — the same selection ``run()`` makes.
+    that are not yet CLOSED (settled or void) — the same selection ``run()`` makes.
 
     Why it exists: the daily run handed the harness live closes for the three sleeve ETFs
     only, and every other symbol fell back to ``data/processed/<SYM>_1d.csv`` — a baked
@@ -1580,14 +1688,14 @@ def pending_price_symbols(as_of: str, *, root: Optional[Path | str] = None) -> l
              + _load_notes(_under_root(None, root_p, AGENTIC_NOTES_REL, AGENTIC_NOTES_DIR),
                            "analyst_agentic")
              + _load_event_ledger(_under_root(None, root_p, EVENT_LEDGER_REL, EVENT_LEDGER)))
-    settled = {r.get("prediction_id") for r in
-               _load_log(_under_root(None, root_p, PRED_LOG_REL, PRED_LOG)) if r.get("resolvable")}
+    closed = {r.get("prediction_id") for r in
+              _load_log(_under_root(None, root_p, PRED_LOG_REL, PRED_LOG)) if is_closed(r)}
     out: set[str] = set()
     for note in notes:
         nid = note.get("note_id") or note.get("note_date", "?")
         for i, p in enumerate(note.get("predictions", []) or []):
             r = (p or {}).get("resolver") or {}
-            if _pred_id(nid, i, p) in settled or not _expiry(r) or _expiry(r) > str(as_of)[:10]:
+            if _pred_id(nid, i, p) in closed or not _expiry(r) or _expiry(r) > str(as_of)[:10]:
                 continue
             out.update(_price_symbols(r))
     return sorted(out)
@@ -1599,7 +1707,8 @@ def pending_price_symbols(as_of: str, *, root: Optional[Path | str] = None) -> l
 #     bar does not exist yet; it settles on the next run), or an event whose settlement
 #     source publishes after the event (FRED needs the week after an FOMC meeting);
 #   chronic — already unresolvable on CHRONIC_ATTEMPTS earlier runs. One dead symbol must
-#     not turn the daily share into a permanent alarm, so it is reported on its own line.
+#     not turn the daily share into a permanent alarm, so it is reported on its own line;
+#   void — closed today as never settleable (T-436): reported on its own line, once.
 EVENT_SETTLE_GRACE_DAYS = 14
 CHRONIC_ATTEMPTS = 3
 MIN_RESOLVED_SHARE = 0.5        # fewer than half of the judged predictions resolved → problem
@@ -1631,6 +1740,8 @@ def resolved_today(as_of: str, *, root: Optional[Path | str] = None) -> dict:
     def kind(r: dict) -> str:
         if r.get("resolvable"):
             return "resolved"
+        if is_void(r):
+            return "void"
         try:
             due = pd.Timestamp(str(r.get("resolve_date"))[:10])
         except (TypeError, ValueError):
@@ -1648,11 +1759,15 @@ def resolved_today(as_of: str, *, root: Optional[Path | str] = None) -> dict:
     bad = [r for r in rows if not r.get("resolvable")]
     syms: Counter = Counter()
     for r in bad:
-        if r.get("resolve_source") == "price" and kind(r) != "awaiting":
+        if r.get("resolve_source") == "price" and kind(r) not in ("awaiting", "void"):
             syms.update(_price_symbols(r.get("resolver") or {}))
     judged = kinds["resolved"] + kinds["failed"]
     return {"n_due": len(rows), "n_resolved": kinds["resolved"], "n_failed": kinds["failed"],
             "n_awaiting": kinds["awaiting"], "n_chronic": kinds["chronic"],
+            # T-436: closed today, and on what evidence (the filing, with its predictions)
+            "n_void": kinds["void"],
+            "void_evidence": dict(Counter(str(r.get("void_evidence", "?"))
+                                          for r in rows if kind(r) == "void")),
             "n_judged": judged,
             "resolved_share": (round(kinds["resolved"] / judged, 3) if judged else None),
             "unresolvable_reasons": dict(Counter(str(r.get("resolve_detail", "?"))
