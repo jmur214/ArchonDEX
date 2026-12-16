@@ -30,3 +30,4 @@
 - [T-416 options snapshot archive](project_t416_options_snapshot_archive_2026_11_20.md) — rule v2, coverage vs EXPECTED, slots, calendar union, gap alarms, hard bounds; unmerged, first artifact owed.
 - [Judge against expected; adversarial probes](feedback_judge_against_expected_and_read_my_own_table_2026_11_24.md) — 36/36 reversions still missed 9 silent-loss paths; reconcile my own table.
 - [Prove no model input changed](feedback_prove_no_model_input_changed_2026_12_15.md) — audit hook + both-trees prompt diff + canary; exit-code-only locks can be vacuous; docs can pin a defect.
+- [T-436 void forecasts](project_t436_void_forecasts_2026_12_15.md) — `is_closed` not `resolvable`; prices before evidence; desk matches CIK; a rightful skip is not `n_skipped`; rehearse the next run.
