@@ -30,6 +30,15 @@ whose source does not exist yet ships DORMANT-but-armed and wakes when the feed 
 FAIL-CLOSED on measurement: an unparseable horizon, a missing price, or a firewall
 violation PARKS the call with a logged reason — it never guesses a holding window and
 never fabricates a fill. Report-only: zero effect on orders, ever.
+
+SHARES THAT STOPPED TRADING (T-436). ``closes`` must hold only prices that stand for today
+(``report_prices.fresh_prices``), so a company whose last price is weeks old has none and its
+call parks. A position opened while the shares still traded, whose company was then taken
+over (its own 8-K says so: ``eightk_feed.delisted_by``), closes at its last real trade, which
+is what the holder got. Each row records the bar it was priced on (``entry_bar`` /
+``exit_bar``). Before this, seven of the desk's first eight closed positions were opened at
+the last prices of two companies already delisted; ``_set_aside_dead_entries`` moves such rows
+to ``void`` with the filing that proves it: kept, and in no count.
 """
 from __future__ import annotations
 
@@ -193,16 +202,48 @@ class EventShadowBook:
         return sorted(s for s in syms if s)
 
     # ---------- the desk ----------
+    def _set_aside_dead_entries(self, st: Dict[str, Any], delistings: Dict[str, Any]) -> int:
+        """Move to ``void`` every row opened after its company's own 8-K said the shares were
+        gone. Only rows with no ``entry_bar`` are looked at: they were written before prices
+        had to be fresh. A later row was filled on a price of its own day, so a filing under
+        its ticker is another company's (a reorganised holding company keeps the ticker)."""
+        from intelligence.event_call.eightk_feed import delisted_by
+        moved = 0
+        for pile in ("open", "closed"):
+            kept = []
+            for row in st[pile]:
+                gone = (None if row.get("entry_bar") else
+                        delisted_by(delistings, row["symbol"], row["entry_date"]))
+                if gone is None or gone.filing_date >= row["entry_date"]:
+                    kept.append(row)
+                    continue
+                st.setdefault("void", []).append({**row, "void": "delisted",
+                                                  "void_evidence": str(gone), "was": pile})
+                moved += 1
+            st[pile] = kept
+        return moved
+
     def record(self, trade_date: str, *, closes: Optional[Dict[str, float]] = None,
-               calls: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
+               calls: Optional[List[Dict[str, Any]]] = None,
+               bars: Optional[Dict[str, str]] = None,
+               final: Optional[Dict[str, float]] = None,
+               delistings: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """One session: mark open positions, close those at horizon, open new qualifying
         calls (filled at TODAY's close = t+1 vs the call's as_of). Idempotent per date.
-        REPORT-ONLY."""
+        REPORT-ONLY.
+
+        ``closes`` are today's prices. ``bars`` gives the date each symbol's newest price is
+        from, ``final`` that newest price however old (read only for a company whose shares
+        are gone), ``delistings`` the evidence (``eightk_feed.load_delistings``)."""
         st = self._state()
         if any(d.get("date") == trade_date for d in st["days"]):
             return self._summary(st)                     # idempotent
-        closes = closes or {}
+        closes, bars, final = closes or {}, bars or {}, final or {}
+        delistings = delistings or {}
         reasons: List[str] = []
+        voided = self._set_aside_dead_entries(st, delistings) if delistings else 0
+        if voided:
+            reasons.append(f"{voided} position(s) set aside: opened after the shares were gone")
 
         # 1) CLOSE positions whose horizon elapsed today
         still_open, closed_today = [], 0
@@ -210,6 +251,8 @@ class EventShadowBook:
             pos["held"] = int(pos.get("held", 0)) + 1
             px = closes.get(pos["symbol"])
             if pos["held"] >= int(pos["horizon_days"]):
+                if px is None:
+                    px = self._final_trade(pos, trade_date, final, delistings)
                 if px is None:
                     reasons.append(f"{pos['symbol']}: no close at horizon → held (degraded)")
                     still_open.append(pos)
@@ -223,7 +266,9 @@ class EventShadowBook:
                     **{k: pos[k] for k in ("symbol", "event_type", "direction", "materiality",
                                            "weight", "sign", "as_of", "entry_date",
                                            "horizon_days")},
-                    "exit_date": trade_date, "exit_px": round(float(px), 4),
+                    "entry_bar": pos.get("entry_bar"),
+                    "exit_date": trade_date, "exit_bar": bars.get(pos["symbol"]),
+                    "exit_px": round(float(px), 4),
                     "gross_ret": round(gross, 6), "net_ret": round(net, 6),
                     "twin_ret": (round(twin_ret, 6) if twin_ret is not None else None),
                     "excess_vs_twin": (round(net - twin_ret, 6) if twin_ret is not None else None),
@@ -274,6 +319,7 @@ class EventShadowBook:
                 "direction": direction, "materiality": round(mat, 3), "weight": w,
                 "sign": 1 if direction == "bullish" else -1,
                 "as_of": str(c.get("as_of", ""))[:10], "entry_date": trade_date,
+                "entry_bar": bars.get(sym),
                 "entry_px": round(float(px), 4),
                 "twin_entry_px": (round(float(closes[TWIN_TICKER]), 4)
                                   if closes.get(TWIN_TICKER) else None),
@@ -287,11 +333,24 @@ class EventShadowBook:
         self._write(st)
         return self._summary(st)
 
+    @staticmethod
+    def _final_trade(pos: Dict[str, Any], trade_date: str, final: Dict[str, float],
+                     delistings: Dict[str, Any]) -> Optional[float]:
+        """The last real trade of a company taken over while the position was open, or None
+        when no filing explains the missing price (it is then held, degraded)."""
+        if not delistings or pos["symbol"] not in final:
+            return None
+        from intelligence.event_call.eightk_feed import delisted_by
+        gone = delisted_by(delistings, pos["symbol"], trade_date)
+        return final[pos["symbol"]] if gone and gone.filing_date >= pos["entry_date"] else None
+
     # ---------- reporting ----------
     def _summary(self, st: Dict[str, Any]) -> Dict[str, Any]:
         cl = st["closed"]
         s: Dict[str, Any] = {"desk": self.cfg.name, "n_days": len(st["days"]),
                              "n_open": len(st["open"]), "n_closed": len(cl), "armed": True}
+        if st.get("void"):
+            s["n_void"] = len(st["void"])
         if cl:
             nets = [c["net_ret"] for c in cl]
             ex = [c["excess_vs_twin"] for c in cl if c.get("excess_vs_twin") is not None]

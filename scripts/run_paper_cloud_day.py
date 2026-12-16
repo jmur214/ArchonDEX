@@ -1389,12 +1389,21 @@ def main(argv=None, *, now=None, client=None, cloud=None, root=None,
             # The gate is D's OWN T-304 bar #5, so the desk record and the Brier record
             # share one standard. Report-only; fail-closed parking, never a fake fill. --- #
             try:
+                from intelligence.analyst.eval_harness import last_completed_session
+                from intelligence.event_call.eightk_feed import (FORWARD_PANEL_REL,
+                                                                 delisted_by, load_delistings)
                 from paper_trader.event_shadow_book import EVENT_DESK, EventShadowBook
-                from paper_trader.report_prices import fetch_closes, last_prices
+                from paper_trader.report_prices import (fetch_closes, fresh_prices, last_bars,
+                                                        last_prices)
                 # ANALYST_DESK retired T-355: its feed never existed and the agentic
                 # arm's output is weights, not calls — it is booked by LlmShadowBook
                 # below instead. One desk on this machinery now.
                 register.read(_sr.EVENT_DESK)
+                try:
+                    _gone = load_delistings(root / FORWARD_PANEL_REL)
+                except Exception as exc:       # no evidence today: nothing closes or voids on it
+                    _gone = {}
+                    print(f"   EVENT-DESK no delisting evidence: {type(exc).__name__}")
                 for _cfg in (EVENT_DESK,):
                     _bk = EventShadowBook(cfg=_cfg, root=str(root))
                     _calls, _why = _bk._load_calls(str(today))
@@ -1406,15 +1415,23 @@ def main(argv=None, *, now=None, client=None, cloud=None, root=None,
                                    | {str(c.get("symbol", "")).upper() for c in _calls})
                     # one bad symbol must not park every other call (report_prices)
                     _got = fetch_closes(client, _syms, lookback_days=10)
-                    _px = last_prices(_got)
+                    # T-436: only a price from the last completed session or later stands
+                    # for today; an older one is a company that stopped trading.
+                    _px = fresh_prices(_got, since=last_completed_session(str(today)).date())
                     if _got.dropped:
                         print(f"   EVENT-DESK no price for {_got.dropped}")
+                        # a takeover's missing price is explained by its own filing
+                        _odd = {k: v for k, v in _got.dropped.items()
+                                if not delisted_by(_gone, k, str(today))}
                         register.outcome(_sr.EVENT_DESK, {"unpriced": _got.dropped}, problem=(
-                            f"no price for {len(_got.dropped)} of {len(_syms)} symbol(s): "
-                            f"{_got.dropped}"))
-                    _es = _bk.record(str(today), closes=_px, calls=_calls or None)
+                            f"no price for {len(_odd)} of {len(_syms)} symbol(s): "
+                            f"{_odd}") if _odd else None)
+                    _es = _bk.record(str(today), closes=_px, calls=_calls or None,
+                                     bars=last_bars(_got), final=last_prices(_got),
+                                     delistings=_gone)
                     print(f"   EVENT-DESK[{_cfg.name}] days={_es.get('n_days')} "
                           f"open={_es.get('n_open')} closed={_es.get('n_closed')}"
+                          + (f" void={_es['n_void']}" if _es.get("n_void") else "")
                           + (f" mean_excess_vs_twin={_es.get('mean_excess_vs_twin')}"
                              if _es.get('mean_excess_vs_twin') is not None else "")
                           + " (report-only T-322; gate = D/T-304 bar)")

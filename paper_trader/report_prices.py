@@ -96,5 +96,25 @@ def fetch_closes(client: Any, symbols: Iterable[str], *, lookback_days: int,
 
 
 def last_prices(result: ClosesResult) -> Dict[str, float]:
-    """Caller's symbol → its newest close in the result."""
+    """Caller's symbol → its newest close in the result, HOWEVER OLD. ``fetch_daily_closes``
+    pads its lookback (10 days asks for 47), so for a company that stopped trading this is a
+    price from weeks ago. Use ``fresh_prices`` where the price stands for today."""
     return {k: float(v.iloc[-1]) for k, v in result.closes.items()}
+
+
+def last_bars(result: ClosesResult) -> Dict[str, str]:
+    """Caller's symbol → the date (ISO) of its newest close."""
+    return {k: str(pd.Timestamp(v.index[-1]).date()) for k, v in result.closes.items()}
+
+
+def fresh_prices(result: ClosesResult, *, since: Any) -> Dict[str, float]:
+    """``last_prices`` less every symbol whose newest close is older than ``since``: its
+    reason goes into ``dropped`` like any other missing price (T-436: the event desk opened
+    seven positions on 2026-12-04 at the last prices of two companies delisted on 12-02)."""
+    floor, bars, out = str(since)[:10], last_bars(result), {}
+    for sym, px in last_prices(result).items():
+        if bars[sym] >= floor:
+            out[sym] = px
+        else:
+            result.dropped[sym] = f"last price is from {bars[sym]}"
+    return out
