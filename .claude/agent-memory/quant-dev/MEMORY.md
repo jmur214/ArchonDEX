@@ -15,6 +15,8 @@
 - [T-391 honest-N: what the 231/267 contain + standalone gap](project_t391_honest_n_standalone_trials_2026_11_12.md) — 267 is an N_eff; three disjoint populations; ruling 9.2 gates R3; branch unmerged.
 - [Stooq transient blocks + yfinance quirks](reference_stooq_transient_blocks_and_yf_quirks.md) — 4,517 one-dividend reverting blocks fool ex-date probes; widening the window backfired; yf empty dividends for delisted; processed-read lock marker.
 - [T-394 Tier-1 wiring](project_t394_tier1_wiring_2026_11_14.md) — 11 pinned rows in the cutover writer; 575/575 byte-identical to T-390; two-step multiplication keeps bit identity.
+- [T-401 live-book marks + mirror traps](project_t401_live_book_marks_and_mirror_2026_11_17.md) — books marked at the ~09:47 ET bar, never persisted; exact recovery needs the END-STATE pin; pre-trade positions; symtable lock.
+- [Paper S3 facts + worktree setup](reference_paper_s3_and_worktree_setup_2026_11_17.md) — prefixes, UNVERSIONED (archive = only rollback), ETag=md5, account-1 cron; branch from main; wt_data_layout.sh.
 - [Kalshi public API quirks](reference_kalshi_public_api_quirks_2026_11_19.md) — one series per /markets call (comma list silently 0); 4 workers → 429; pre-cutoff markets live only in /historical.
 - [T-405 Kalshi series archive](project_t405_kalshi_series_archive_2026_11_19.md) — merged 49331c7; selection rule, real-quote rule, per-event + historical resolver, rc contract.
 - [pandas 3 dtypes + monkeypatch defaults](feedback_pandas3_dtypes_and_monkeypatch_defaults_2026_11_19.md) — to_datetime needs format="ISO8601" (mixed shapes → silent NaT); astype("string") NA flavour; default args defeat monkeypatch.
@@ -27,3 +29,4 @@
 - [Alpaca options API quirks](reference_alpaca_options_api_quirks_2026_11_20.md) — 200/min data + contracts; OPRA 403; SPX/XSP quotes but NO IV; SPX root stale on expiry day; delayed_sip works; OI lags ~2 d.
 - [T-416 options snapshot archive](project_t416_options_snapshot_archive_2026_11_20.md) — rule v2, coverage vs EXPECTED, slots, calendar union, gap alarms, hard bounds; unmerged, first artifact owed.
 - [Judge against expected; adversarial probes](feedback_judge_against_expected_and_read_my_own_table_2026_11_24.md) — 36/36 reversions still missed 9 silent-loss paths; reconcile my own table.
+- [Prove no model input changed](feedback_prove_no_model_input_changed_2026_12_15.md) — audit hook + both-trees prompt diff + canary; exit-code-only locks can be vacuous; docs can pin a defect.

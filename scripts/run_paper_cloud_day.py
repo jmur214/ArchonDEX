@@ -337,6 +337,39 @@ def _last_closes(closes):
     return out
 
 
+def _mirror_book(orders, pre_trade_positions, filled_at_capture):
+    """(basis, post-trade positions) for the fleet mirror, from ONE pass over the
+    journal with ONE fill predicate and ONE sign rule, so the two cannot drift.
+
+    basis     — net dollars this account has paid: Σ ±filled_qty x avg price over
+                every journal fill (unchanged from T-357). It is ZERO OR NEGATIVE on
+                real days: a short's proceeds, or a closed book that made money
+                (account 3, 23 sessions of 2026-08-31..11-04). None ONLY when the
+                journal holds no priced fill at all, where nothing is known.
+    positions — broker truth at the PRE-TRADE capture plus every fill the journal
+                recorded SINCE that capture (T-401 item 4). The mirror used the
+                pre-trade capture alone, so on a rebalance day it paired
+                yesterday's shares with today's basis: an arrival day read
+                tier_equity 0.0 (no positions, all the cap spent). A fill the
+                journal has not seen yet is in NEITHER number, so the slice is a
+                consistent pre-fill view instead of a half-updated one. With no
+                fill since the capture the positions are the capture, unchanged."""
+    basis = None
+    positions = {t: int(q) for t, q in (pre_trade_positions or {}).items()}
+    for o in orders:
+        fq = int(getattr(o, "filled_qty", 0) or 0)
+        fp = getattr(o, "filled_avg_price", None)
+        if fq > 0 and fp:
+            basis = basis or 0.0
+            sign = 1 if str(o.side).lower() in ("buy", "long", "cover") else -1
+            basis += sign * fq * float(fp)
+            new = fq - int(filled_at_capture.get(o.client_order_id, 0) or 0)
+            if new:
+                t = str(o.ticker).upper()
+                positions[t] = positions.get(t, 0) + sign * new
+    return basis, positions
+
+
 def _cash_rate(client) -> "float | None":
     """BIL's realized daily return, fetched ON ITS OWN and FAIL-OPEN.
 
@@ -758,6 +791,10 @@ def main(argv=None, *, now=None, client=None, cloud=None, root=None,
     broker_positions = {p["symbol"]: int(p["qty"]) for p in client.list_positions()}
     broker_cash = client.get_account()["cash"]
     journal_orders = list(om.orders.values())
+    # T-401 (4): what the journal had filled when `broker_positions` was read. The
+    # records are mutated in place by later polls, so the numbers are copied now;
+    # the fleet mirror adds only the fills recorded after this point.
+    filled_at_capture = {o.client_order_id: int(o.filled_qty or 0) for o in journal_orders}
 
     # --- 2026-11-10 CORPORATE-ACTION GATE, before the ledger converges and
     # before preflight. Ask the split feed about every ticker this account
@@ -1823,41 +1860,80 @@ def main(argv=None, *, now=None, client=None, cloud=None, root=None,
     # the push so the slice persists this run (it is in DURABLE_PATHS). Fully
     # fail-open — a display surface must never touch the trading exit code. ---- #
     try:
-        from paper_trader.fleet_mirror import build_slice, MirrorSlice
+        import datetime as _dt    # bound HERE, not borrowed from an earlier block
+        from paper_trader.fleet_mirror import build_slice, MirrorSlice, read_prev_slice
         # Basis = what this account ACTUALLY paid, from its own filled orders —
         # the same thing A's digest means by `lots`, so the two surfaces cannot
-        # report different money.
-        _basis = 0.0
-        for _o in om.orders.values():
-            _fq = int(getattr(_o, "filled_qty", 0) or 0)
-            _fp = getattr(_o, "filled_avg_price", None)
-            if _fq > 0 and _fp:
-                _sign = 1 if str(_o.side).lower() in ("buy", "long", "cover") else -1
-                _basis += _sign * _fq * float(_fp)
-        _prev = None
-        try:      # yesterday's slice, for day_change — absent on day 1, which is fine
-            _prev = json.loads(
-                (root / "data/state/fleet_mirror_slice.json").read_text()
-            ).get("tier_equity")
-        except Exception:
-            _prev = None
+        # report different money. T-401 (4): the positions come from the SAME
+        # pass — the pre-trade broker capture plus the fills journaled since —
+        # so a rebalance day no longer pairs yesterday's shares with today's basis.
+        _basis, _positions = _mirror_book(om.orders.values(), broker_positions,
+                                          filled_at_capture)
+        # T-401 review: the capture can ALREADY hold a fill the journal records only
+        # later — a resting order that fills between the capture-time poll and
+        # list_positions(), or whose capture poll raised (swallowed above). The
+        # fill is then counted twice (the review's attack_race: MTUM 50 vs the
+        # broker's 25, tier_equity 22,255 vs 11,166). So the broker is read again
+        # AFTER trading; if it disagrees with capture + journal, the rows show the
+        # broker's holdings and tier_equity AND tier cash are withheld with the
+        # reason (build_slice) — no figure this run cannot vouch for is published.
+        _withhold = None
+        try:
+            _after = {p["symbol"]: int(p["qty"]) for p in client.list_positions()}
+        except Exception as exc:    # a failed READ: nothing to vouch for the book with
+            _withhold = (f"broker positions could not be re-read after trading "
+                         f"({type(exc).__name__}); tier_equity withheld, not unverified")
+        else:
+            _seen = {t: q for t, q in _after.items() if q}
+            _ours = {t: q for t, q in _positions.items() if q}
+            if _seen != _ours:
+                _withhold = (f"positions disagree after trading: the broker holds {_seen}, "
+                             f"the pre-trade capture plus the journal's fills since give "
+                             f"{_ours}; tier_equity and tier cash withheld, the rows show "
+                             "the broker")
+                _positions = _after
+        # Yesterday's slice, for day_change. T-401: this read used `json` without
+        # importing it inside `except Exception`, so the NameError was swallowed
+        # and day_change was null on every slice ever written. The reader now
+        # catches only a missing/damaged FILE and says why; a code error reaches
+        # the WARN below instead of becoming a plausible null.
+        _prev = read_prev_slice(str(root), str(today))
+        # T-401 (runbook F9 / R8): measure against the cap SIZING used. The
+        # deploy candidate sizes off the contribution-grown cap (`deploy_cap`,
+        # passed as `cap=` to _run_family_strategy above); reading the base cap
+        # here made total_change read every contribution as performance. Every
+        # other account has deploy_cap None, so its tier_cap is unchanged.
+        _mirror_cap = (deploy_cap if deploy_cap is not None
+                       else args.sleeve_notional_cap)
         _slice = build_slice(
             account_id=args.strategy, strategy=args.strategy,
             run_date=str(today), as_of=_dt.datetime.now(_dt.timezone.utc).isoformat(),
-            canonical=bool(canonical), positions=broker_positions,
+            canonical=bool(canonical), positions=_positions,
             # `sleeve_closes` is a dict of FLOATS on the trend_sleeve path and a
             # dict of Series elsewhere. Accept both rather than assume one — the
             # first driver run raised "object of type 'float' has no len()" here,
             # inside a fail-open block that would have swallowed it in production
             # and written no mirror at all, silently, forever.
             closes=_last_closes(sleeve_closes),
-            tier_cap=float(args.sleeve_notional_cap or 0) or None,
-            basis_dollars=(_basis if _basis > 0 else None),
-            prev_tier_equity=_prev)
+            tier_cap=float(_mirror_cap or 0) or None,
+            # None only when the journal has no fill (T-401 refresh). The old
+            # `_basis > 0` test dropped a zero/negative basis: a flat book that had
+            # made money read exactly its cap, a short read "no basis supplied".
+            basis_dollars=_basis,
+            prev_tier_equity=_prev.tier_equity,
+            prev_tier_cap=_prev.tier_cap,
+            prev_unavailable_reason=_prev.reason,
+            prev_run_date=_prev.run_date,
+            withhold_reason=_withhold)
         MirrorSlice(_slice).write(str(root))
-        print(f"11. MIRROR   tier_equity={_slice['tier_equity']} "
-              f"cap={_slice['tier_cap']} cash={_slice['cash']} "
-              f"canonical={_slice['canonical']}")
+        print(f"11. MIRROR   tier_equity={_slice['tier_equity']}"
+              + (f" ({_slice['tier_equity_unknown_reason']})"
+                 if _slice.get('tier_equity_unknown_reason') else "")
+              + f" cap={_slice['tier_cap']} cash={_slice['cash']} "
+              f"day_change={_slice['day_change']}"
+              + (f" ({_slice['day_change_unknown_reason']})"
+                 if _slice.get('day_change_unknown_reason') else "")
+              + f" canonical={_slice['canonical']}")
     except Exception as exc:
         print(f"11. MIRROR   WARN {type(exc).__name__}: {exc} "
               f"(non-fatal, display-only)", file=sys.stderr)

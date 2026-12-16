@@ -244,11 +244,29 @@ def restate(state: Dict[str, Any], spec: BookSpec, splits: Sequence[SplitEvent],
     # ---- 3. RESTATE ----
     rows: List[Dict[str, Any]] = []
     new_days = [dict(d) for d in pre_days]
+    held_restated: List[str] = []
     book = twin = None
     for d, b, t in _replay(spec, pre, post_days, closes, splits):
         book, twin = b, t
         if d.get("degraded"):
-            new_days.append(dict(d))
+            # T-401: a parked day records the HELD side's navs, so after the split
+            # they carry the same error as the clean days around them (11-16 held
+            # momentum at 23,028.1278). Restated to the replayed held side; the day
+            # stays degraded and keeps what was recorded.
+            nd = dict(d)
+            if (b and t and None not in (d.get("book_nav"), d.get("twin_nav"))
+                    and (abs(b["nav"] - d["book_nav"]) > 1e-9
+                         or abs(t["nav"] - d["twin_nav"]) > 1e-9)):
+                nd["recorded"] = {k: d.get(k) for k in ("book_nav", "twin_nav")}
+                nd.update({"book_nav": b["nav"], "twin_nav": t["nav"], "restated": True,
+                           "restated_reason": "a parked day holds the previous side; its "
+                                              "held navs are restated to that side after "
+                                              "the split (the day stays degraded)"})
+                held_restated.append(d["date"])
+                rows.append({"date": d["date"], "parked": True,
+                             "book_nav_recorded": d.get("book_nav"),
+                             "book_nav_restated": b["nav"]})
+            new_days.append(nd)
             continue
         nd = dict(d)
         nd["recorded"] = {k: d.get(k) for k in ("book_nav", "twin_nav", "book_growth",
@@ -289,9 +307,11 @@ def restate(state: Dict[str, Any], spec: BookSpec, splits: Sequence[SplitEvent],
     out["restatement"] = {
         "script": "scripts/repair_live_book_split_2026_11_05.py",
         "splits": [e.to_dict() for e in splits], "anchor_day": anchor["date"],
-        "pre_split_state": pre, "n_days_restated": len(rows),
+        "pre_split_state": pre,
+        "n_days_restated": len([r for r in rows if not r.get("parked")]),
         "verified": f"no-split replay reproduced every recorded nav within {tol}",
-        "not_restated": ["cash_adj_book", "cash_adj_twin"]}
+        "not_restated": ["cash_adj_book", "cash_adj_twin"],
+        **({"parked_days_held_nav_restated": held_restated} if held_restated else {})}
     return out, rows
 
 
@@ -339,6 +359,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     print(f"book={args.book} splits={args.split} anchor={new['restatement']['anchor_day']}")
     print(f"{'date':<12}{'book_growth':>14}{'-> restated':>14}{'twin_growth':>14}{'-> restated':>14}")
     for r in rows:
+        if r.get("parked"):
+            print(f"{r['date']:<12}  parked: held book_nav {r['book_nav_recorded']} -> "
+                  f"{r['book_nav_restated']} (stays degraded)")
+            continue
         print(f"{r['date']:<12}{r['book_growth_recorded']:>14.6f}"
               f"{r['book_growth_restated']:>14.6f}{r['twin_growth_recorded']:>14.6f}"
               f"{r['twin_growth_restated']:>14.6f}")
