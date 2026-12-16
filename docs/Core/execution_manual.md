@@ -1510,6 +1510,37 @@ aws s3 cp --profile archondex --only-show-errors \
 Account prefixes: `paper_state` (account 1), `paper_state_offense_sso` (account 2),
 `paper_state_ai_trader` (account 3). These are reads; never `cp` the other way.
 
+### FEED WATCH — an email when an information feed goes dark or has a gap (T-433, 2026-12-15)
+
+```bash
+# Runs by itself: the last step of scripts/run_director_pass.sh (07:00 daily, laptop). It reads
+# each account's heartbeat and every cloud-written archive from S3 (16 objects, about 90 s),
+# compares the dates held with the dates each feed's own calendar owes, and the wrapper sends at
+# most one email: when a fault is new, then at most every 7 days while anything is open.
+.venv/bin/python scripts/feed_watch.py --dry-run                 # print it all; write nothing
+.venv/bin/python scripts/feed_watch.py --out-dir DIR             # rc 10 = subject.txt + message.txt
+.venv/bin/python scripts/feed_watch.py --out-dir DIR --commit    # ONLY after that email went out
+# rc 0 = nothing to send; anything but 0 or 10 = the watch broke (the wrapper emails that too).
+# --state-root DIR reads and writes the state elsewhere: use it in any trial without --dry-run.
+
+# DRILL: the wrapper's real publish, under launchd's environment, with a message labelled DRILL.
+# Only this step runs (no sync, no director pass, no census) and the state is not touched.
+env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME="$HOME" ARCHONDEX_FEED_WATCH_DRILL=1 \
+  /bin/bash scripts/run_director_pass.sh; echo rc=$?             # rc 0 = published
+tail -40 data/logs/director_pass/director_$(date +%Y-%m-%d).log  # expect an SNS MessageId
+```
+
+- **State:** `data/state/feed_watch_state.json` in the canonical worktree. It moves only after a
+  successful publish, so a failed one is retried the next morning. An unreadable state is renamed,
+  reported, and everything open is listed again.
+- **Declared exceptions:** `config/feed_watch_known.json` (tracked). `known_states` = exact fault
+  ids with a reason and an expiry at most 120 days out. `acknowledged_holes` = a feed, exact days
+  and why they can never be recovered. Fault ids are in the 07:00 log and in `--dry-run`. Never
+  acknowledge a hole without knowing why it exists.
+- **A new feed** in `paper_trader/altdata_archive.py::_FEED_HEALTH` needs a calendar in
+  `scripts/feed_watch_rules.py::CHECKS`, or a reason in `NOT_CHECKABLE`; a test fails until then.
+- **It cannot see** rows that arrived but are junk, nor anything while the laptop is off.
+
 ### T-412 — does the information reach the desks? (2026-11-20)
 
 ```bash

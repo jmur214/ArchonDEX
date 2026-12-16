@@ -1062,6 +1062,74 @@
 - **Function `resolve_changed_paths()`**: Decide which feature files to gate.
 - **Function `main()`**: No docstring
 
+### `feed_watch.py`
+**Module Docstring:** Tell the owner when an information feed goes dark or has a hole in it (T-433).
+- **Class `Remote`**: Reads objects with retries. ``absent`` is an answer and is not retried. Once one
+  - `def __init__()`
+  - `def get()`
+  - `def nothing_answered()`
+- **Class `Seen`**: Everything one look found.
+- **Class `Known`**: No docstring
+- **Class `Record`**: What the watch remembers about one fault.
+  - `def to_json()`
+  - `def from_json()`
+- **Class `State`**: No docstring
+  - `def to_json()`
+  - `def from_json()`
+- **Class `Decision`**: No docstring
+  - `def send()`
+- **Function `accounts()`**: The fleet, from scripts/fleet_health.ACCOUNTS ("account-1 trend sleeve" -> prefix).
+- **Function `dates_in()`**: (the days a parquet holds, "") or (None, why). Reads the date column only. With ``by``
+- **Function `look()`**: Read everything once and judge it.
+- **Function `load_known()`**: The declared exceptions. A bad entry is ignored and becomes a fault of its own.
+- **Function `apply_known()`**: (faults still to report, log notes). An expired entry hides nothing and says so.
+- **Function `load_state()`**: (state, fault). No file is a first run. A file that cannot be used is a fault, and the
+- **Function `decide()`**: Compare what is wrong now with what was already told.
+- **Function `subject_of()`**: One ASCII line under SNS's 100 characters.
+- **Function `compose()`**: Plain text. The first line says what is wrong and since when.
+- **Function `write_json()`**: No docstring
+- **Function `save_state()`**: Replace the state. One that cannot be read is renamed first, never overwritten.
+- **Function `state_path()`**: No docstring
+- **Function `commit()`**: No docstring
+- **Function `run()`**: Look, compare, decide. Writes nothing. Returns (decision, log lines).
+- **Function `main()`**: No docstring
+
+### `feed_watch_rules.py`
+**Module Docstring:** What the feed watch (scripts/feed_watch.py, T-433) counts as a fault. Pure: no I/O, no clock.
+- **Class `Fault`**: One thing that is wrong. ``what`` is the sentence a person reads first.
+- **Class `Clock`**: What the calendars are judged against. ``runs``: the days the cloud's archive step
+  - `def had_chances()`: Have at least ``n`` archive runs happened since day ``d``?
+- **Class `Check`**: How one feed's days are judged. ``first`` is the first day its archive holds, stated
+- **Class `Account`**: No docstring
+- **Class `_Account`**: Collects one account's faults; every fault it makes names its source.
+  - `def __init__()`
+  - `def add()`
+  - `def dark()`: The cloud says this feed has a problem.
+  - `def run()`
+  - `def blocks()`
+- **Function `last_due_session()`**: The newest NYSE session whose cloud runs should be finished at ``now`` (aware).
+- **Function `sessions()`**: No docstring
+- **Function `federal_business_days()`**: Weekdays less US federal holidays: the days SEC's EDGAR and the Fed's markets keep.
+- **Function `on_run_days()`**: A snapshot per cloud run: stamped with the run's own day.
+- **Function `on_nyse_sessions()`**: Published that evening, collected the next morning; one more run of grace.
+- **Function `on_federal_days()`**: As above, on the federal calendar.
+- **Function `on_finra_settlements()`**: FINRA short interest: a run has happened after the file was overdue.
+- **Function `ftd_due()`**: When SEC's fails-to-deliver file holding settlement day ``d`` should have been
+- **Function `on_ftd_settlements()`**: NYSE sessions that are also bank business days: the archive holds neither 2026-10-12
+- **Function `topic_of_source()`**: The feed a register source is, or its own topic.
+- **Function `unclassified()`**: Feeds the cloud's health table lists that nobody has given a calendar, an exemption or
+- **Function `not_checked()`**: Every feed whose days are NOT judged here, with the reason.
+- **Function `plain_name()`**: No docstring
+- **Function `affects_of()`**: No docstring
+- **Function `parse_dates()`**: (dates, how many values are not dates). Two shapes occur: 2026-12-14 and 20261214.
+- **Function `judge_feed()`**: The missing days of one feed: at most one ``dark`` fault, and one per hole.
+- **Function `judge_archive_runs()`**: Sessions on which NO feed got a row from the cloud's archive step.
+- **Function `unreadable()`**: A feed whose file is there but whose dates cannot be read, or whose file is gone.
+- **Function `clean()`**: One line of provider or program text, safe to email: no addresses, no user paths, no
+- **Function `judge_heartbeat()`**: (faults, current). ``current`` is False when the account did not run on the last due
+- **Function `merge()`**: One fault per id. The first reading's words stand; a later one adds its own only when
+- **Function `fold_consequences()`**: A reader that failed while a source it reads is dark is part of that source's fault.
+
 ### `fetch_8k_edgar_t137.py`
 **Module Docstring:** scripts/fetch_8k_edgar_t137.py
 - **Function `panel_tickers()`**: No docstring

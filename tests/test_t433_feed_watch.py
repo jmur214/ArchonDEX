@@ -214,18 +214,10 @@ def test_every_live_source_the_daily_run_reads_has_a_plain_name():
 
 
 def test_the_receipts_it_reads_are_the_ones_the_collectors_write():
-    assert rules.CHECKS["edgar_8k"].receipt == ad.EDGAR_8K_RECEIPT_REL
-    from paper_trader import altdata_archive
-    source = Path(altdata_archive.__file__).read_text()
-    assert Path(rules.CHECKS["form4"].receipt).parent == Path(ad.ALT_REL)
-    assert rules.CHECKS["form4"].receipt.rsplit("/", 1)[1] in _collector_constants(), source[:0]
-
-
-def _collector_constants() -> set[str]:
-    """The receipt names the alt-data collector module holds (imported, never printed)."""
     import importlib
-    mod = importlib.import_module("scripts.archive_altdata_t136")
-    return {v for v in vars(mod).values() if isinstance(v, str) and v.endswith("receipt.json")}
+    collector = importlib.import_module("scripts.archive_altdata_t136")
+    assert rules.CHECKS["edgar_8k"].receipt == ad.EDGAR_8K_RECEIPT_REL
+    assert rules.CHECKS["form4"].receipt == f"{ad.ALT_REL}/{collector.EDGAR_FORM4_RECEIPT}"
 
 
 # --------------------------------------------------------------------------------------
@@ -908,7 +900,7 @@ class Wrapper:
         (self.tmp / "other").write_text("")
         self.rc = subprocess.run(
             ["/bin/bash", str(self.repo / "scripts/run_director_pass.sh")], timeout=300,
-            env={"PATH": self.path, "HOME": str(self.tmp), **env}).returncode
+            env={**os.environ, "PATH": self.path, "HOME": str(self.tmp), **env}).returncode
         said = sorted((self.tmp / "said").iterdir(), key=lambda p: int(p.name))[before:]
         return [p.read_text().splitlines() for p in said]
 

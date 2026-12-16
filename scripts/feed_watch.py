@@ -35,6 +35,8 @@ WHAT IT CANNOT SEE
   - A correction published after we fetched a file.
   - An unscheduled market closure (a day of mourning): it reads as a missing run, once, and
     then needs an acknowledgement.
+  - The laptop's own archives (its evening price snapshots, the options quotes). Their own
+    wrapper checks and alarms on those.
   - The feeds ``feed_watch_rules.not_checked()`` lists, each with its reason.
 
 DECLARED EXCEPTIONS live in config/feed_watch_known.json, tracked and reviewed:
