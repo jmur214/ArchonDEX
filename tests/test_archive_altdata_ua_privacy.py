@@ -125,6 +125,19 @@ def test_positioning_lock_catches_a_contact_ua(monkeypatch, tmp_path):
     assert any("@" in ua for url, ua in seen if not p._is_sec_host(url))
 
 
+def test_the_short_interest_reader_names_nobody(monkeypatch, tmp_path):
+    """T-432: its one host is FINRA's. The User-Agent is the nameless browser string: no
+    address, no user, no project."""
+    import scripts.archive_short_interest as si
+    seen: list[tuple[str, str]] = []
+    _stub_wire(monkeypatch, seen, b"")
+    monkeypatch.setattr(si.time, "sleep", lambda s: None)
+    si.pull_short_interest(tmp_path)
+    assert seen and {ua for _, ua in seen} == {"Mozilla/5.0"}
+    assert all(url.startswith("https://cdn.finra.org/") for url, _ in seen)
+    assert not list(tmp_path.iterdir()), "an empty body was archived"
+
+
 def test_the_8k_feed_and_the_body_fetch_ask_sec_hosts_only(monkeypatch, tmp_path):
     """T-412: the forward 8-K feed and the filing-body fetch, through the real transport."""
     import intelligence.event_call.eightk_body as eb

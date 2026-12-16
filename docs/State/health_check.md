@@ -1224,6 +1224,16 @@ then LOW. Within each severity, list newest at the top.
 
 ## Resolved (last 90 days)
 
+### [HIGH → RESOLVED 2026-12-15] The nightly test suite froze the laptop it runs on (12-02 and 12-14, 03:07), and every scheduled job was then missed until somebody signed in (director, 2026-12-15, T-435)
+- Engine: test apparatus — `tests/conftest.py`; foundry features `core/feature_foundry/features/{dispersion_60d,correlation_average_60d}.py`
+- First flagged: 2026-12-15 (the panic report: `watchdogd` silent for 92 s, one Python process at 5,896 MB on an 8 GB machine).
+- Resolved: 2026-12-15 (T-435)
+- Anchor: `tests/conftest.py` contains `def _no_real_news_archive():`
+- Description: two causes, each reaching about 6 GB. (1) The daily-run locks added from T-412 on (2026-11-24) give the driver a throwaway root, but the analyst reads its news through `news_panel.load_panel`, whose directory is the checkout's: 11 years of articles, 540 MB on disk, loaded whole and walked row by row twice per drive, about ten drives. The nightly went from 5 to 36 minutes. (2) Two market-wide foundry features copied their whole price panel (16,206 × 730) for every date.
+- Blast radius: two crashes; the options close of 2026-12-14 lost for good (recorded under `acknowledged_gaps`); the 12-14 nightly checks and 07:00 pass did not run. The cloud fleet was not affected: its container holds only the month the run pulls.
+- Status: **RESOLVED.** The suite reads an empty archive unless a test supplies its own; the features cut the panel by position (identical bits on 197 dates of the real cache, plus 197 on a 25-name subset); past half of physical memory the suite stops itself and names the test. Nine reversions, nine caught. The affected files went from most of an hour to 38 s, peak 1.7 GB. NOT fixed: a laptop that restarts and is not signed in still runs no scheduled job.
+- Observed, not changed: on the real 730-name panel `correlation_average_60d` returned None on 197 of 197 dates sampled. One missing name drops the whole day (documented in its docstring as out of scope in May). The feature is inert in production.
+
 ### [HIGH → RESOLVED 2026-11-14] T-315's static-leverage arms paid a PHANTOM cost of ~1.29 %/yr — the "annual rebalance" slippage was charged EVERY DAY; "1.25× significantly LOSES" does not survive (director, 2026-11-14; found by the T-396 design note, verified by execution)
 - Engine: research harness — `scripts/offense_campaign_t312_t315.py` (`static_arm`), the T-315 verdict `docs/Audit/static_leverage_t315_2026_07_27.md`
 - First flagged: 2026-11-14.
