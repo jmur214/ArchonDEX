@@ -24,3 +24,5 @@ Also: replacing `urlopen` with a purpose-built opener (core/sec_http.py) silentl
 `urlopen` stub, so that test made REAL requests to sec.gov (109 s). Stub at `urllib.request.OpenerDirector.open`
 (both paths go through it) and refuse sockets in the same fixture. Run reversion harnesses that revert a
 transport inside `sandbox-exec` with network denied.
+
+**Added 2026-12-15.** A recursive `grep -rn <word> .` reads the private files too, and the shell guard does not stop it because the command never names them: mine printed six lines of the positioning archiver. Exclude those files explicitly (`--exclude`) or list the files to search. Run mutation tests in a `git archive` copy in the scratch directory (plus `git init`), never in the worktree while anything else runs there.
