@@ -23,6 +23,9 @@ The user was shown a ranked list of six and said to keep going. All six were wor
 - **Vendor fiscal labels can be wrong in one statement only.** A join on them would have read future numbers. A uniqueness check that halts found it.
 - **A harness lagged a signal that was already lagged (T-312).** Reproduce the published number first, then remove one thing at a time.
 - **One filing counted as five trades.** Count independent events before counting results.
+- **A fix needs the same attack as the fault.** The second review's seven fixes passed every test, and one of them locked the desk for good after a killed run. Random histories against an independent replay found it in two of 32.
+- **An independent check that shares the judged code is not independent.** The replay called the same limits module; the month-end stop had to be worked out a second way.
+- **Look at the free disk before a run that writes copies.** The random histories wrote 2.1 GB and filled the laptop; the 03:00 nightly suite failed for it.
 - **A test of "nothing was lost" has to lose something.** The first build of the desk passed its own 37 tests; the review found twelve ways its record could be wrong, most of them a file that fails to load and reads as "never happened".
 
 ## Pick up next time
@@ -35,7 +38,7 @@ The user was shown a ranked list of six and said to keep going. All six were wor
 
 ## Subagents invoked
 
-- Builders for T-447, T-449; one independent reviewer for T-448 and T-450, which changed the design of T-450.
+- Builders for T-447, T-449; one independent reviewer for T-448 and two rounds on T-450, which changed the design of T-450.
 
 ## Files touched
 
