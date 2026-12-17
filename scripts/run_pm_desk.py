@@ -288,6 +288,7 @@ def run(root: Path = ROOT, *, as_of: Optional[str] = None, mode: str = "auto",
         prompt_path=str(root / cfg["prompt_path"]),
         pm_call=make_pm_call(cfg["tier"], settings=settings, session=session,
                              max_cost_usd=float(cfg["budget"]["max_cost_usd"][mode]),
+                             max_seconds=float(cfg["limits"]["max_seconds"][mode]),
                              review=pm_service.make_research_review(
                                  tools, prev_call=prev_call, funds=data.funds)),
         governor=governor, model_id_requested=tier["model_id"],

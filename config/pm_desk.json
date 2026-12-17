@@ -20,12 +20,30 @@
  },
  "limits": {
   "max_tool_calls": {"weekly_review": 36, "daily_check": 10},
+  "_doc_max_seconds": "T-450: the longest one call may run before every further tool request is answered 'answer now'; three more minutes are left for the answer. The daily job it runs in is killed at 30 minutes and takes about 8 without the desk. The 2026-12-16 test call took about 2 minutes.",
+  "max_seconds": {"weekly_review": 600, "daily_check": 300},
   "daily_max_turnover": 0.3,
   "_doc": "weekly_review_weekday is the weekday of the call's as_of (0 = Monday): 4 means the review reads Friday's close and its orders go in on Monday. Any other session gets the daily check, unless the last review is older than weekly_review_max_gap_days.",
   "weekly_review_weekday": 4,
   "weekly_review_max_gap_days": 6,
   "_doc_attempts": "How many PAID attempts one call date may have. A reply that files nothing (not JSON, voided by the firewall, a loop that failed part-way) was still paid for; after this many, the date is skipped rather than paid for again.",
   "max_attempts_per_as_of": 2
+ },
+ "forward_run": {
+  "_doc": "T-450: the desk's slot in account 1's daily run (paper_trader/pm_desk_step.py), used only when `enabled` is true. The stops and reads are the ones in docs/Sources/prereg_pm_desk_scorecard_2026-12-07.md, evaluated by paper_trader/forward_limits.py from the record itself.",
+  "_doc_latest_start_s": "No paid call starts once the run is this old (seconds): the job is killed at 1800, and a weekly review may need 600 plus 180 for its answer.",
+  "latest_start_s": 780,
+  "max_days": 365,
+  "stops": {"trail_points_month_end": 15, "trail_after_days": 91, "peak_drawdown": 0.25, "drawdown_reviewed": null},
+  "voided_window": 30,
+  "voided_share": 0.2,
+  "_doc_reads": "A read whose day has come is reported on every run until `done` names its write-up.",
+  "reads": [
+   {"id": "4-week", "after_days": 28, "done": null},
+   {"id": "3-month", "after_days": 91, "done": null},
+   {"id": "6-month", "after_days": 182, "done": null},
+   {"id": "12-month", "after_days": 365, "done": null}
+  ]
  },
  "paths": {
   "calls_dir": "data/intel/pm_desk/calls",

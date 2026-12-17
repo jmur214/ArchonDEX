@@ -678,6 +678,32 @@ def _similarity_panel_refreshed(root: Path, as_of: str) -> ClockResult:
                        f"(newest filing {newest}) — the panel is going stale unnoticed")
 
 
+def _pm_desk_rolled(root: Path, as_of: str) -> ClockResult:
+    """T-450: the PM desk's record gained today's row.
+
+    The step writes a row only when the desk's book could be built, so a missing row is a
+    real miss. NOT_DUE in two stated cases: the desk is switched off (a declared state, read
+    from the same switch the step reads; an unreadable one is a MISS), or the record's own
+    rows say its rules have stopped it."""
+    from paper_trader import forward_limits as fl
+    from paper_trader.pm_desk_step import CONFIG_REL, RECORD_REL, load_record
+    name = "pm_desk_rolled"
+    try:
+        cfg = json.loads((root / CONFIG_REL).read_text())
+        if cfg.get("enabled") is not True:
+            return ClockResult(name, NOT_DUE, "the desk is switched off")
+        run_cfg, rows = cfg["forward_run"], load_record(root)["days"]
+        if rows and rows[-1]["date"] == as_of:
+            return ClockResult(name, ADVANCED, f"last={as_of}")
+        v = fl.judge(rows, run_cfg["stops"], today=as_of, max_days=run_cfg["max_days"])
+    except Exception as exc:
+        return ClockResult(name, MISS, f"unreadable: {type(exc).__name__}: {str(exc)[:80]}")
+    if v.state in (fl.STOPPED, fl.ENDED):
+        return ClockResult(name, NOT_DUE, f"the desk has {v.state}: {v.why}")
+    last = rows[-1]["date"] if rows else None
+    return ClockResult(name, MISS, f"{RECORD_REL} last={last} != as_of={as_of} (did not roll)")
+
+
 # T-428 hosts. CLOUD: the artifact lives in the account-1 container's state root — every
 # DURABLE_PATH/DURABLE_DIR, plus the news and alt-data prefixes it pulls (a laptop copy of
 # any of these is not the clock's artifact). LAPTOP: written only on the owner's machine
@@ -698,6 +724,9 @@ REGISTRY: List[Clock] = (
      # snapshot job has its own exit-code gate, and the laptop never holds the 8-K files
      # account 1 alone writes, so censusing this there would be a structural miss.
      Clock("archive_feeds_in_budget", _archive_feeds_in_budget, (), _CLOUD),
+     Clock("pm_desk_rolled", _pm_desk_rolled,
+           ("data/state/pm_desk_record.json", "data/intel/pm_desk/calls",
+            "data/intel/rule_book/calls"), _CLOUD),
      # `similarity_panel_refreshed` is RETIRED, not scoped (T-428): see RETIRED_CLOCKS.
      Clock("exec_ledger_on_fill_days", _exec_ledger_on_fill_days,
            ("data/state/exec_cost_ledger.jsonl", "data/paper_state/orders.jsonl"), _CLOUD),
@@ -793,6 +822,8 @@ EXEMPT: Dict[str, str] = {
     "data/coordination/thesis_inbox.md": "human-facing relay, not a machine clock",
     "data/intel/event_calls.jsonl": "feed consumed by event_desk_rolled, which fails if it stalls",
     "data/intel/llm_spend.jsonl": "budget ledger — advances only when spend occurs; a no-spend day is healthy",
+    "data/intel/pm_desk/spend.jsonl": "the PM desk's budget ledger, as llm_spend.jsonl: a no-spend day is healthy (T-450)",
+    "data/intel/pm_desk/raw": "archive of the PM desk's raw replies, as llm_raw: written only when a call is made; the calls are clocked by pm_desk_rolled (T-450)",
     "data/state/tax_lots.jsonl": "advances only on taxable lots; a no-lot day is healthy",
     "data/state/offense_tracking.json": "fleet acct-2 file, populated only in that account's container",
     "data/state/deploy_candidate_tracking.json": "fleet acct-2 file (T-351), populated only in that account's container; gated there by its own canonical/heartbeat verdict, exactly as offense_tracking above",
@@ -844,6 +875,10 @@ CADENCE_CLAIMS: Dict[str, str] = {
     "intelligence/event_call/run_forward.py": "clock:event_desk_rolled",
     "intelligence/analyst/agentic_readers.py": "clock:analyst_note_written",
     "intelligence/news_panel.py": "clock:news_month_pushed",
+    "intelligence/pm_desk/pm_book.py": "clock:pm_desk_rolled",
+    "intelligence/pm_desk/pm_service.py": "clock:pm_desk_rolled",
+    "intelligence/pm_desk/pm_tools.py": "clock:pm_desk_rolled",
+    "paper_trader/pm_desk_step.py": "clock:pm_desk_rolled",
     "intelligence/thesis_desk/thesis_desk.py": "clock:scan_filed_when_due",
     "intelligence/watchdog.py": "clock:analyst_note_written",
     "paper_trader/altdata_archive.py": "clock:archive_feeds_in_budget",
@@ -880,11 +915,6 @@ CADENCE_CLAIMS: Dict[str, str] = {
                                       "the trading census (canonical verdict), not this one",
     "paper_trader/sleeve_constructor.py": "exempt: pure constructor — emits weights on demand, "
                                           "holds no forward record; the BOOKS it feeds are clocked",
-    # T-443: "daily" and "weekly" name the desk's two kinds of call, not a schedule.
-    "intelligence/pm_desk/pm_book.py": "exempt: the PM desk is NOT scheduled — it runs by hand "
-        "(scripts/run_pm_desk.py); scheduling it must add a clock here (T-443)",
-    "intelligence/pm_desk/pm_service.py": "exempt: as pm_book — run by hand, no schedule (T-443)",
-    "intelligence/pm_desk/pm_tools.py": "exempt: as pm_book — run by hand, no schedule (T-443)",
     "paper_trader/offense_sso_constructor.py": "exempt: pure constructor, as sleeve_constructor; "
                                                "acct-2 fleet record is clocked in its own container",
     "paper_trader/econ_health.py": "exempt: read-only diagnostic over other artifacts; it "

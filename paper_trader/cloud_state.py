@@ -186,6 +186,10 @@ DURABLE_PATHS: List[str] = [
     "data/state/book_momentum_satellite.json",
     "docs/State/performance_digest.md",
     "docs/State/advisor_surface.md",
+    # T-450: the PM desk's record and its own spend ledger. Without the ledger the desk's
+    # monthly budget would start again every run. Neither file exists while it is off.
+    "data/state/pm_desk_record.json",
+    "data/intel/pm_desk/spend.jsonl",
 ]
 
 # T-310: whole-directory durable state (per-day files with dynamic names, so they
@@ -205,6 +209,12 @@ DURABLE_DIRS: List[str] = [
     # raw was ephemeral, leaving us blind to why (it was a token-truncated reply).
     # Small (a few KB per call/day); rides the whole-dir sync.
     "data/intel/llm_raw",
+    # T-450: the PM desk's filed calls and the rule book's. The record is REPLAYED from them
+    # every day, so losing one file changes every later value. The raw replies are beside
+    # them: their count is what stops the desk paying twice for one date.
+    "data/intel/pm_desk/calls",
+    "data/intel/pm_desk/raw",
+    "data/intel/rule_book/calls",
 ]
 
 CW_NAMESPACE = "ArchonDEX/PaperLoop"
