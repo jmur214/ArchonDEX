@@ -1013,6 +1013,12 @@ def test_a_review_that_arrives_late_does_not_trade_the_past(root):
     assert not any("only now" in p for p in got["problems"])
     told = desk.report(root, closes=_upto(closes, _later(8)), out=lambda *_: None)
     assert told["book_return"] == pytest.approx(got["book"] - 1, abs=1e-4)
+    # what counts is what the record has seen: a date taken out of the config, or one not yet
+    # read by the desk, changes nothing
+    for dates in ([], ["2026-12-01", "2026-12-03"]):
+        _rules(root, peak_drawdown=0.2, drawdown_reviews=dates)
+        told = desk.report(root, closes=_upto(closes, _later(8)), out=lambda *_: None)
+        assert told["book_return"] == pytest.approx(got["book"] - 1, abs=1e-4)
 
 
 def test_a_review_from_before_the_fall_does_not_lift_it_however_late_it_is_read():
