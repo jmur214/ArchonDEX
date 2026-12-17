@@ -1,5 +1,5 @@
 {
- "_doc": "The PM desk (intelligence/pm_desk) — a frontier model running a concentrated long-only stock book on PAPER. Built 2026-12-07 on the owner's word after the 2026-12-03 audit (F3). `[NN-AI-GATE]` exploration: forward-only, paper-only, no engine or real-money wiring. Scorecard, written before the first call: docs/Sources/prereg_pm_desk_scorecard_2026-12-07.md. NOT DEPLOYED: nothing in the daily paper job reads this file until the owner says so.",
+ "_doc": "The PM desk (intelligence/pm_desk) — a frontier model running a concentrated long-only stock book on PAPER. Built 2026-12-07 on the owner's word after the 2026-12-03 audit (F3). `[NN-AI-GATE]` exploration: forward-only, paper-only, no engine or real-money wiring. Scorecard, written before the first call: docs/Sources/prereg_pm_desk_scorecard_2026-12-07.md. SWITCHED OFF: account 1's daily run reads `enabled` here (T-450) and does nothing with the desk while it is false; turning it on is the owner's word, and it also runs the rule book.",
  "enabled": false,
  "tier": "pm",
  "prompt_path": "config/prompts/pm/pm_v1.md",
@@ -11,21 +11,41 @@
   "extra": ["SPY", "QQQ", "IWM", "EFA", "EEM", "AGG", "TLT", "IEF", "SHY", "GLD", "XLK", "XLF", "XLE", "XLV", "XLI", "XLY", "XLP", "XLU", "XLB", "XLRE", "XLC"]
  },
  "budget": {
-  "_doc": "The desk's OWN monthly budget and spend ledger, separate from the $30 the analyst, watchdog and event desk share (config/llm_settings.json `llm.monthly_budget_usd`), so this desk cannot starve them and they cannot starve it. The shared `llm.kill_switch` stops this desk too. Fail-closed: a call whose projected cost would breach the budget is refused. Projected costs are deliberately high; the real cost of each call is what gets recorded.",
+  "_doc": "The desk's OWN monthly budget and spend ledger, separate from the $30 the analyst, watchdog and event desk share (config/llm_settings.json `llm.monthly_budget_usd`), so this desk cannot starve them and they cannot starve it. The shared `llm.kill_switch` stops this desk too. Fail-closed: a call whose booked ceiling (see `_doc_max_cost`) would breach the budget is refused. The projected cost is what is booked for a request that was sent and never answered, which may have been billed.",
   "monthly_budget_usd": 30.0,
   "ledger_rel": "data/intel/pm_desk/spend.jsonl",
   "projected_cost_usd": {"weekly_review": 2.5, "daily_check": 0.75},
-  "_doc_max_cost": "The ceiling on ONE call's own spend. The projection above is only what the governor checks before the call; this is what bounds the call while it runs: past it, every further tool request is answered 'answer now', and at most three more turns are allowed.",
+  "_doc_max_cost": "The ceiling on ONE call's own spend. This bounds the call while it runs: past it, every further tool request is answered 'answer now', and past 1.5 times it no further request is sent. So the most one call can cost is 1.5 times the ceiling plus its last turn. That 1.5 times is what is booked on the ledger BEFORE the call and what the monthly budget is checked against; the difference is given back after it.",
   "max_cost_usd": {"weekly_review": 6.0, "daily_check": 2.0}
  },
  "limits": {
   "max_tool_calls": {"weekly_review": 36, "daily_check": 10},
+  "_doc_max_seconds": "T-450: the longest one call may run before every further tool request is answered 'answer now'; three more minutes are left for the answer. The daily job it runs in is killed at 30 minutes and takes about 8 without the desk. The 2026-12-16 test call took about 2 minutes.",
+  "max_seconds": {"weekly_review": 600, "daily_check": 300},
   "daily_max_turnover": 0.3,
   "_doc": "weekly_review_weekday is the weekday of the call's as_of (0 = Monday): 4 means the review reads Friday's close and its orders go in on Monday. Any other session gets the daily check, unless the last review is older than weekly_review_max_gap_days.",
   "weekly_review_weekday": 4,
   "weekly_review_max_gap_days": 6,
   "_doc_attempts": "How many PAID attempts one call date may have. A reply that files nothing (not JSON, voided by the firewall, a loop that failed part-way) was still paid for; after this many, the date is skipped rather than paid for again.",
   "max_attempts_per_as_of": 2
+ },
+ "forward_run": {
+  "_doc": "T-450: the desk's slot in account 1's daily run (paper_trader/pm_desk_step.py), used only when `enabled` is true. The stops and reads are the ones in docs/Sources/prereg_pm_desk_scorecard_2026-12-07.md, evaluated by paper_trader/forward_limits.py from the record itself. `drawdown_reviews` takes the date of each written review of a pause; the desk starts again the session after it, or, when it was written in late, the session after the desk first saw it.",
+  "_doc_latest_start_s": "No paid call starts once the run is this old (seconds): the job is killed at 1800, and a weekly review may need 600 plus 180 for its answer.",
+  "latest_start_s": 700,
+  "max_days": 365,
+  "_doc_settled": "A held name whose prices have ended halts the desk until a person writes here what one share became: {\"XYZ\": {\"date\": \"2027-03-01\", \"price\": 41.5}}. From that date the record carries it at that price, and the next call must sell it.",
+  "settled": {},
+  "stops": {"trail_points_month_end": 15, "trail_after_months": 3, "peak_drawdown": 0.25, "drawdown_reviews": []},
+  "voided_window": 30,
+  "voided_share": 0.2,
+  "_doc_reads": "A read whose day has come is reported on every run until `done` names its write-up.",
+  "reads": [
+   {"id": "4-week", "after_days": 28, "done": null},
+   {"id": "3-month", "after_days": 91, "done": null},
+   {"id": "6-month", "after_days": 182, "done": null},
+   {"id": "12-month", "after_days": 365, "done": null}
+  ]
  },
  "paths": {
   "calls_dir": "data/intel/pm_desk/calls",

@@ -27,7 +27,8 @@ What differs, and why:
     billed, and a second one would pay for the hop twice;
   * the loop has a COST ceiling as well as a tool-call cap (``max_cost_usd``). The
     governor only checks a projection before the call; this is what bounds the call
-    itself. Past the ceiling every further tool request is answered "answer now".
+    itself. Past the ceiling every further tool request is answered "answer now", and past
+    ``HARD_COST`` times the ceiling no further request is sent at all.
 
 Fail-LOUD: a missing key raises ``RuntimeError``; a failed request raises
 ``PMCallError``, which CARRIES what the earlier hops already cost so the service can
@@ -46,21 +47,26 @@ from intelligence.analyst.anthropic_adapter import (
 
 CAP_MESSAGE = ("Tool-call budget reached; this call was not run. Write your final "
                "portfolio JSON now with what you have.")
+TIME_GRACE_S = 180.0   # after the time limit: what is left for the model to write its answer
+HARD_COST = 1.5    # x max_cost_usd: no request is sent past this, answer or not
 EXTRA_HOPS = 3     # hops allowed after a cap (and for pause_turn) before giving up
 RETRY_STATUS = (429, 500, 502, 503, 504, 529)
 RETRY_WAITS = (5.0, 20.0)      # seconds before the first and second retry of one hop
 
 
 class PMCallError(RuntimeError):
-    """A request failed. ``usage`` is what the hops before it had already been billed."""
+    """A request failed. ``usage`` is what the hops before it had already been billed;
+    ``maybe_billed`` says the failed request itself may have been billed too (it was sent and
+    no readable answer came back), which nothing here can price."""
 
     def __init__(self, message: str, *, usage: Dict[str, Any], n_tool_calls: int,
-                 n_hops: int, model_id_served: str):
+                 n_hops: int, model_id_served: str, maybe_billed: bool = False):
         super().__init__(message)
         self.usage = dict(usage)
         self.n_tool_calls = n_tool_calls
         self.n_hops = n_hops
         self.model_id_served = model_id_served
+        self.maybe_billed = maybe_billed
 
 
 def make_pm_call(tier_name: str = "pm", *, settings: Dict[str, Any] | None = None,
@@ -68,15 +74,21 @@ def make_pm_call(tier_name: str = "pm", *, settings: Dict[str, Any] | None = Non
                  session: "requests.Session | None" = None,
                  max_cost_usd: Optional[float] = None,
                  sleep: Optional[Callable[[float], None]] = None,
-                 review: Optional[Callable[[str], Optional[str]]] = None) -> Callable:
+                 review: Optional[Callable[[str], Optional[str]]] = None,
+                 max_seconds: Optional[float] = None,
+                 clock: Optional[Callable[[], float]] = None) -> Callable:
     """Build the PM desk's tool-loop call, bound to ``tiers.<tier_name>``.
 
         call(prompt_text, bundle_json, max_output_tokens, tools, execute, max_calls)
           -> {"text", "model_id_served", "usage", "n_tool_calls", "stopped",
               "stop_reason", "n_hops"}
 
-    ``stopped`` is "end_turn", "max_calls" or "cost_cap" (a cap was reached and the model
-    was told to answer), or "refusal" / "loop_exhausted" (no answer text).
+    ``stopped`` is "end_turn", "max_calls", "cost_cap" or "time_cap" (a cap was reached and
+    the model was told to answer), or "refusal" / "loop_exhausted" (no answer text).
+
+    ``max_seconds`` (T-450) bounds the call in time, because the scheduled job it runs in is
+    killed at a fixed limit: past it every further tool request is answered "answer now", and
+    no single request may wait beyond ``max_seconds`` + ``TIME_GRACE_S``.
 
     ``review(answer text)`` may send the first answer back ONCE with a message (the desk's
     own reading rule); an answer that came in under a cap is not sent back. The first
@@ -104,20 +116,36 @@ def make_pm_call(tier_name: str = "pm", *, settings: Dict[str, Any] | None = Non
         served, n_tool_calls, stopped, stop_reason = tier["model_id"], 0, "end_turn", None
         hop, capped_hops = 0, 0
         first: Optional[str] = None                # the answer that was sent back, if one was
+        unpriced = False                           # ...and the second request may be billed
+        now = clock or time.monotonic
+        began = now()
 
-        def fail(message: str) -> PMCallError:
-            return PMCallError(message, usage=agg, n_tool_calls=n_tool_calls,
-                               n_hops=hop, model_id_served=served)
+        def over_time() -> bool:
+            return max_seconds is not None and now() - began >= float(max_seconds)
+
+        def wait_at_most() -> float:
+            """One request's timeout: the tier's own, or what is left of the hard end."""
+            if max_seconds is None:
+                return timeout
+            return min(float(timeout),
+                       float(max_seconds) + TIME_GRACE_S - (now() - began))
+
+        def fail(message: str, maybe_billed: bool = False) -> PMCallError:
+            return PMCallError(message, usage=agg, n_tool_calls=n_tool_calls, n_hops=hop,
+                               model_id_served=served, maybe_billed=maybe_billed)
 
         def send(body: Dict[str, Any]):
             for wait in (*RETRY_WAITS, None):
+                patience = wait_at_most()
+                if patience <= 0:
+                    raise fail("out of time before the model answered")
                 try:
-                    resp = post(url, headers=headers, json=body, timeout=timeout)
+                    resp = post(url, headers=headers, json=body, timeout=patience)
                 except requests.exceptions.ConnectionError as e:
                     if wait is None:
                         raise fail(f"anthropic connection failed: {type(e).__name__}") from e
                 except requests.exceptions.RequestException as e:   # read timeout: no retry
-                    raise fail(f"anthropic request failed: {type(e).__name__}") from e
+                    raise fail(f"anthropic request failed: {type(e).__name__}", True) from e
                 else:
                     if resp.status_code == 200:
                         return resp
@@ -126,6 +154,9 @@ def make_pm_call(tier_name: str = "pm", *, settings: Dict[str, Any] | None = Non
                 (sleep or time.sleep)(wait)
 
         for hop in range(1, int(max_calls) + EXTRA_HOPS + 2):
+            if max_cost_usd is not None and agg["cost_usd"] >= HARD_COST * float(max_cost_usd):
+                stopped = "loop_exhausted"
+                break
             body: Dict[str, Any] = {
                 "model": tier["model_id"],
                 "max_tokens": int(max_output_tokens or tier.get("max_output_tokens", 8000)),
@@ -141,10 +172,12 @@ def make_pm_call(tier_name: str = "pm", *, settings: Dict[str, Any] | None = Non
                 data = send(body).json()
             except ValueError as e:                # a 200 whose body is not JSON
                 if first is not None:
+                    unpriced = True
                     break
-                raise fail("anthropic 200 with an unreadable body") from e
-            except PMCallError:
+                raise fail("anthropic 200 with an unreadable body", True) from e
+            except PMCallError as e:
                 if first is not None:              # a paid answer is in hand: keep it
+                    unpriced = e.maybe_billed
                     break
                 raise
             u = data.get("usage", {}) or {}
@@ -169,7 +202,7 @@ def make_pm_call(tier_name: str = "pm", *, settings: Dict[str, Any] | None = Non
                 text = "".join(b.get("text", "") for b in content if b.get("type") == "text")
                 over_cost = max_cost_usd is not None and agg["cost_usd"] >= float(max_cost_usd)
                 if (review is not None and first is None and stop_reason == "end_turn"
-                        and not over_cost and n_tool_calls < max_calls):
+                        and not over_cost and not over_time() and n_tool_calls < max_calls):
                     message = review(text)
                     if message:
                         first = text
@@ -184,8 +217,10 @@ def make_pm_call(tier_name: str = "pm", *, settings: Dict[str, Any] | None = Non
             over_cost = max_cost_usd is not None and agg["cost_usd"] >= float(max_cost_usd)
             results, capped = [], False
             for tu in tool_uses:
-                if over_cost or n_tool_calls >= max_calls:
-                    stopped = "cost_cap" if over_cost else "max_calls"
+                late = over_time()
+                if over_cost or late or n_tool_calls >= max_calls:
+                    stopped = ("cost_cap" if over_cost else "time_cap" if late
+                               else "max_calls")
                     capped = True
                     results.append({"type": "tool_result", "tool_use_id": tu.get("id"),
                                     "content": CAP_MESSAGE, "is_error": True})
@@ -204,7 +239,8 @@ def make_pm_call(tier_name: str = "pm", *, settings: Dict[str, Any] | None = Non
         if first is not None:                      # the second round gave no answer
             return {"text": first, "first_text": first, "model_id_served": served,
                     "usage": agg, "n_tool_calls": n_tool_calls,
-                    "stopped": "review_unanswered", "stop_reason": "end_turn", "n_hops": hop}
+                    "stopped": "review_unanswered", "stop_reason": "end_turn", "n_hops": hop,
+                    "maybe_billed": unpriced}
         # refusal or an exhausted loop: no answer text; the service files nothing
         return {"text": "", "model_id_served": served, "usage": agg,
                 "n_tool_calls": n_tool_calls, "stopped": stopped,

@@ -118,3 +118,33 @@ The same tools were then asked again and the figures in the theses were compared
 
 The send-back is proven offline only (a scripted model); its first real use is an artifact to check on cohort 1's first call.
 
+
+## PROPOSED amendment: cohort 1 starts on the replay alone (2026-12-17, waiting for the owner)
+
+Not in force until the owner says yes. Written before any call of cohort 1 exists.
+
+**The change.** "Cohort 1 starts with the first call filed once a paper account and a daily clock are in place" becomes "once a daily clock is in place". The primary record was always the replay of the filed calls; a paper account only adds a second record beside it. No paper account is free today.
+
+**What is built for it (T-450, switched off).** `paper_trader/pm_desk_step.py` runs at the end of account 1's daily run, after the trading day is saved. It values the book, checks the stops, makes the desk's call, files the rule book's monthly call, and keeps one row a session. It places no order. One switch, `enabled` in `config/pm_desk.json`, turns both books on.
+
+**The stop conditions above are now evaluated by code** (`paper_trader/forward_limits.py`), from the record's own rows. The limits are unchanged. Where the card left room, this is how it is read:
+
+| Rule on this card | What the code does |
+|---|---|
+| More than 25 % below its own peak: no new buys until the owner reviews | No new calls, and the call in force buys nothing either; stops still sell. It ends the session after the review date the owner writes into the config. A review that reaches the desk late counts from the day it arrives, never from its own date: the desk cannot buy on days already past. The peak is then counted afresh, so one review does not license a second fall of 25 %. The control book goes on filing its monthly call during a pause. |
+| After month 3, more than 15 points behind SPY at any month-end: stop | "After month 3" is three calendar months from the first row. A month is judged once it is over. Equal to 15 is not more than 15. |
+| A stop, once reached | Nothing more is spent from that day. It becomes final when a later day's prices show the same stop, and not when they show the price was wrong. A second run on the same morning cannot confirm it. After that: no calls, no rows. |
+| Monthly budget used up | Before a call, the most it can cost is booked and checked against the month ($9 for a review, $3 for a daily check, plus at most one turn). What was not spent is given back. A run that dies half-way leaves the full amount booked, and its row says that it died; the next run works out from the saved files what it cost and whether its call was filed. |
+| A filed call outside the universe or above the weight cap | Stopped, the same day. |
+| More than 20 % of 30 sessions voided | Reported every day. A failed or refused paid attempt counts; a day the desk was not asked does not. |
+| The 4-week, 3-, 6- and 12-month reads | Reported every day from the due date until the config names the write-up. |
+| Day 365 | Ended: no more paid calls; what follows is the owner's decision. |
+
+**Four rules the card did not have**, each added because one of two independent reviews showed how the record could be wrong without it:
+
+1. **No call after 12:30 New York time.** The book buys at that day's close, so a later call could use news the price already holds.
+2. **No row and no call on incomplete inputs:** the desk's own files missing or not fitting together, under 95 % of the stock list priced for the last session, or a name without a price on a day it was carried into, also when it was sold that day.
+3. **The record is corrected, not frozen.** Price sources revise splits and dividends. A past value that computes differently is replaced, the first value is kept beside it, and it is reported. A one-day jump in a held name that looks like an unadjusted split holds the row for one day. If the source still has not adjusted it by then, the jump is believed, and corrected once the source does.
+4. **A holding that stops trading is settled by a person** writing its last worth into the config; the next call must sell it. This replaces "until a person resolves it" in known limit 6. A name the price source stops answering for, or whose ticker goes to another company, keeps the closes the desk last saw, so past sessions keep their result.
+
+A session on which the desk did not run still gets its row, filled from the same replay and marked as filled.

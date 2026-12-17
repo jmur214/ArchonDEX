@@ -30,7 +30,7 @@ from __future__ import annotations
 
 import datetime as _dt
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import pandas as pd
 
@@ -158,6 +158,7 @@ class BookState:
     cash_weight: float = 1.0
     stale_call: bool = False
     n_calls: int = 0
+    carried: Dict[str, List[str]] = field(default_factory=dict)     # {session: held INTO it}
 
     def summary(self) -> Dict[str, Any]:
         """Headline numbers for the model's bundle. Plain returns only — no risk-adjusted
@@ -194,8 +195,12 @@ class BookState:
 def replay(calls: List[Dict[str, Any]], closes: Dict[str, pd.Series], *, upto: Any,
            benchmark: str = BENCHMARK, band: float = REBALANCE_BAND,
            cost_bps: float = COST_BPS,
-           max_age_days: int = MAX_CALL_AGE_DAYS) -> BookState:
+           max_age_days: int = MAX_CALL_AGE_DAYS,
+           halted: Sequence[Tuple[str, Optional[str]]] = ()) -> BookState:
     """Replay every filed call through the close panel and return the book at ``upto``.
+
+    ``halted`` is the record's own pauses (``forward_limits.pauses``): on sessions after the
+    first date, up to and including the second (or with no end), nothing trades but stops.
 
     RAISES ValueError ([NN-FAIL-CLOSED]) when the panel cannot carry the record:
       * the benchmark has no prices — the record is "against SPY";
@@ -240,6 +245,7 @@ def replay(calls: List[Dict[str, Any]], closes: Dict[str, pd.Series], *, upto: A
         return last_close(closes.get(sym), day)
 
     for day in run:
+        state.carried[str(day.date())] = sorted(val)
         # 1. earn the session on what was held at the previous close
         for sym in list(val):
             p0, p1 = px(sym, prev), px(sym, day)
@@ -259,7 +265,7 @@ def replay(calls: List[Dict[str, Any]], closes: Dict[str, pd.Series], *, upto: A
             targets, stopped = live_targets(call, closes, prev)
             stopped = {**held_stops, **stopped}
             age = call_age_days(call, day)
-            stale = age is None or age > max_age_days
+            stale = age is None or age > max_age_days or _halted(day, halted)
             if stale:      # act on nothing but the stops
                 targets = {s: w for s, w in cur_w.items() if s not in stopped}
                 new_w = dict(targets)
@@ -303,6 +309,10 @@ def replay(calls: List[Dict[str, Any]], closes: Dict[str, pd.Series], *, upto: A
     b = bench.reindex(idx).ffill()
     state.bench = b / float(b.iloc[0])
     return state
+
+
+def _halted(day: pd.Timestamp, halted: Sequence[Tuple[str, Optional[str]]]) -> bool:
+    return any(_ts(a) < day and (b is None or day <= _ts(b)) for a, b in halted)
 
 
 def _held_stops(val: Dict[str, float], spec: Dict[str, Dict[str, Any]],

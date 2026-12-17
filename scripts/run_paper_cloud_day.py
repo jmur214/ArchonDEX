@@ -39,6 +39,7 @@ import json
 import math
 import os
 import sys
+import time
 from pathlib import Path
 
 from paper_trader import (
@@ -590,6 +591,7 @@ def main(argv=None, *, now=None, client=None, cloud=None, root=None,
                     help="cap the $ the sleeve sizes to (cautious FIRST armed run); "
                          "unset = full account equity (the real validation)")
     args = ap.parse_args(argv)
+    began = time.monotonic()
 
     if client is None and not (os.getenv("ALPACA_API_KEY") and os.getenv("ALPACA_SECRET_KEY")):
         print("FATAL: no Alpaca creds in env (expected from Secrets Manager).",
@@ -2150,6 +2152,25 @@ def main(argv=None, *, now=None, client=None, cloud=None, root=None,
                             "reason": f"news append raised: {type(exc).__name__}"})
         except Exception:
             pass
+
+    # --- T-450 PM DESK (switched off in config/pm_desk.json). Here because it can take ten
+    # minutes and spends money: the trading day is saved and its verdict sealed above, and
+    # today's news is on disk. Replay record only, no orders; report-only, fail-open. It
+    # loads and saves its own files (cloud_state.PM_DESK_STATE), only when switched on. The
+    # census below reads the row it writes. Never in a dry run: the call is real money. -- #
+    if args.strategy == "trend_sleeve" and not args.dry_run:
+        try:
+            from paper_trader.pm_desk_step import run_step, step_line
+            _pd = run_step(root, now=now, client=client, cloud=cloud,
+                           elapsed=lambda: time.monotonic() - began)
+            print(f"13. PM-DESK  {step_line(_pd)}")
+            if _pd["status"] != "off":
+                hb.record_stream("pm_desk", _pd)
+                register.outcome("pm_desk", {"status": _pd["status"]}, problem=_pd["problems"])
+        except Exception as exc:   # noqa: BLE001 — report-only, never the trading verdict
+            print(f"13. PM-DESK  WARN raised {type(exc).__name__}: {str(exc)[:160]} (non-fatal)",
+                  file=sys.stderr)
+            register.raised("pm_desk", exc)
 
     # --- T-338 CLOCK CENSUS + T-342 CHANNEL LIVENESS — at the TRUE tail (T-329d3).
     # The census asserts every forward-accruing record ACTUALLY ADVANCED today,

@@ -2127,8 +2127,9 @@
 - **Function `called_symbols()`**: No docstring
 - **Function `pick_mode()`**: Weekly review on the first call, on the configured weekday, or when the last review
 - **Function `news_cutoff()`**: News is read up to the run's own clock — but a look back at an earlier date must not
+- **Function `too_late_today()`**: Is it past the hour a call may still be made for today's close? Never on a weekend:
 - **Function `build_governor()`**: No docstring
-- **Function `run()`**: One desk run. Returns a small status dict; never places an order.
+- **Function `run()`**: One desk run. Returns a small status dict; never places an order. ``save`` puts the
 - **Function `report()`**: The record so far: the replayed book against SPY, and what is held.
 - **Function `plan()`**: The orders the latest call implies for an account of ``equity`` holding
 - **Function `main()`**: No docstring

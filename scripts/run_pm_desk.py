@@ -26,6 +26,7 @@ import json
 import sys
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 
@@ -35,6 +36,8 @@ if str(ROOT) not in sys.path:
 
 from intelligence.analyst.cost_governor import CostGovernor, GovernorConfig  # noqa: E402
 from intelligence.pm_desk import pm_book, pm_service  # noqa: E402
+from intelligence.pm_desk.pm_adapter import HARD_COST  # noqa: E402
+from paper_trader.pm_desk_step import as_recorded  # noqa: E402
 from intelligence.pm_desk.pm_tools import (  # noqa: E402
     PMData, build_pm_tools, make_cik_of, make_news_fn, unavailable_tools)
 
@@ -44,6 +47,10 @@ TICKER_MAP_REL = "data/macro_data/alt/edgar_company_tickers.json"
 NEWS_PANEL_REL = "data/intel/news_panel"
 PRICE_CHUNK = 120
 PANEL_LOOKBACK_DAYS = 400
+# New York time. The record buys at the NEXT session's close after the call's date, which is
+# today's: a call made after that close would be credited with news the price already had.
+# 12:30 leaves a call its time before the earliest close (13:00 on a half day).
+LATEST_CALL_ET = dt.time(12, 30)
 
 
 def load_config(root: Path) -> Dict[str, Any]:
@@ -148,6 +155,14 @@ def _sec_readers(root: Path, sec_get_json: Optional[Callable]):
     return sec_get_json, cik_of
 
 
+def too_late_today(now: dt.datetime) -> bool:
+    """Is it past the hour a call may still be made for today's close? Never on a weekend:
+    the next close is Monday's."""
+    ny = (now if now.tzinfo else now.replace(tzinfo=dt.timezone.utc)).astimezone(
+        ZoneInfo("America/New_York"))
+    return ny.weekday() < 5 and ny.time() >= LATEST_CALL_ET
+
+
 def build_governor(cfg: Dict[str, Any], root: Path, tier: Dict[str, Any]) -> CostGovernor:
     try:
         kill = bool(json.loads((root / LLM_SETTINGS_REL).read_text())
@@ -165,8 +180,10 @@ def run(root: Path = ROOT, *, as_of: Optional[str] = None, mode: str = "auto",
         make_call: bool = False, client: Any = None, closes: Optional[Dict] = None,
         session: Any = None, sec_get_json: Optional[Callable] = None,
         universe: Optional[List[str]] = None, now: Optional[dt.datetime] = None,
+        save: Optional[Callable[[], bool]] = None,
         out=print) -> Dict[str, Any]:
-    """One desk run. Returns a small status dict; never places an order."""
+    """One desk run. Returns a small status dict; never places an order. ``save`` puts the
+    attempt and its ceiling outside this machine before the model is called."""
     root = Path(root)
     cfg = load_config(root)
     settings = json.loads((root / LLM_SETTINGS_REL).read_text())
@@ -211,8 +228,10 @@ def run(root: Path = ROOT, *, as_of: Optional[str] = None, mode: str = "auto",
 
     prior = [c for c in calls if c["as_of"] < as_of]
     prev_call = prior[-1] if prior else None
+    closes, halted = as_recorded(root, cfg, closes)
     try:
-        book = pm_book.replay(prior, closes, upto=as_of, benchmark=cfg["benchmark"])
+        book = pm_book.replay(prior, closes, upto=as_of, benchmark=cfg["benchmark"],
+                              halted=halted)
     except ValueError as e:        # the model must not be shown a record that is wrong
         return stop("error:record_unbuildable", str(e))
     if mode == "auto":
@@ -234,7 +253,8 @@ def run(root: Path = ROOT, *, as_of: Optional[str] = None, mode: str = "auto",
     tools = build_pm_tools(data)
     projected = float(cfg["budget"]["projected_cost_usd"][mode])
     governor = build_governor(cfg, root, tier)
-    paid_attempts = len(pm_service.attempts(raw_dir, as_of))
+    reserve = HARD_COST * float(cfg["budget"]["max_cost_usd"][mode])
+    paid_attempts = pm_service.paid_attempts(raw_dir, as_of)
     max_attempts = int(cfg["limits"].get("max_attempts_per_as_of", 2))
     status: Dict[str, Any] = {
         "as_of": as_of, "mode": mode, "universe": len(universe),
@@ -265,6 +285,11 @@ def run(root: Path = ROOT, *, as_of: Optional[str] = None, mode: str = "auto",
         out(f"PM-DESK  {status['status']} — a paid call is always for the last completed "
             f"session ({last_session}), not {as_of}; no call")
         return status
+    if make_call and too_late_today(now):
+        status["status"] = "skipped:too_late_for_todays_close"
+        out(f"PM-DESK  {status['status']} — the book would buy at today's close, so a call "
+            f"must be made before {LATEST_CALL_ET:%H:%M} New York time; no call")
+        return status
     if make_call and paid_attempts >= max_attempts:
         # a reply that filed nothing was still paid for; a job that keeps re-running must
         # not keep paying for the same date
@@ -288,6 +313,7 @@ def run(root: Path = ROOT, *, as_of: Optional[str] = None, mode: str = "auto",
         prompt_path=str(root / cfg["prompt_path"]),
         pm_call=make_pm_call(cfg["tier"], settings=settings, session=session,
                              max_cost_usd=float(cfg["budget"]["max_cost_usd"][mode]),
+                             max_seconds=float(cfg["limits"]["max_seconds"][mode]),
                              review=pm_service.make_research_review(
                                  tools, prev_call=prev_call, funds=data.funds)),
         governor=governor, model_id_requested=tier["model_id"],
@@ -296,7 +322,7 @@ def run(root: Path = ROOT, *, as_of: Optional[str] = None, mode: str = "auto",
         max_tool_calls=int(cfg["limits"]["max_tool_calls"][mode]),
         max_output_tokens=int(tier["max_output_tokens"]),
         daily_max_turnover=float(cfg["limits"]["daily_max_turnover"]),
-        now_iso=now.isoformat())
+        now_iso=now.isoformat(), reserve_usd=reserve, save=save)
     status.update(status=res.status, cost_usd=res.cost_usd, n_tool_calls=res.n_tool_calls,
                   rejections=res.rejections, raw_path=res.raw_path)
     if res.call is not None:
@@ -330,7 +356,9 @@ def report(root: Path = ROOT, *, client: Any = None, closes: Optional[Dict] = No
         closes = fetch_panel(client, sorted(called_symbols(calls) | {cfg["benchmark"]}),
                              before=today, lookback_days=panel_lookback_days(calls, today))
     upto = str(closes[cfg["benchmark"]].index[-1].date())
-    book = pm_book.replay(calls, closes, upto=upto, benchmark=cfg["benchmark"])
+    closes, halted = as_recorded(root, cfg, closes)
+    book = pm_book.replay(calls, closes, upto=upto, benchmark=cfg["benchmark"],
+                          halted=halted)
     s = book.summary()
     out(f"PM-DESK RECORD through {upto}: {s}")
     out("  Plain returns, replayed from the filed calls with 5 bps turnover cost. Too short "

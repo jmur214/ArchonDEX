@@ -587,14 +587,20 @@ def test_adapter_past_its_cost_ceiling_runs_no_more_tools(monkeypatch):
     """The governor checks a projection before the call; this bounds the call itself."""
     dear = _tool_turn("news", usage={"input_tokens": 0, "output_tokens": 100_000})   # $2.00
     out, sess, ran = _call_adapter([dear, _final("{}")], monkeypatch=monkeypatch,
-                                   max_cost_usd=1.5)
+                                   max_cost_usd=1.9)
     assert ran == [] and out["n_tool_calls"] == 0 and out["stopped"] == "cost_cap"
     told = sess.bodies[1]["messages"][2]["content"][0]
     assert told["is_error"] and told["content"] == CAP_MESSAGE and out["text"] == "{}"
     # ...and a model that keeps asking anyway is cut off after three more turns
-    out, sess, ran = _call_adapter([dear] * 20, max_calls=50, monkeypatch=monkeypatch,
-                                   max_cost_usd=1.5)
+    cheap = _tool_turn("news", usage={"input_tokens": 0, "output_tokens": 1_000})    # $0.02
+    out, sess, ran = _call_adapter([dear] + [cheap] * 20, max_calls=50, monkeypatch=monkeypatch,
+                                   max_cost_usd=1.9)
     assert out["stopped"] == "loop_exhausted" and ran == [] and len(sess.bodies) == 4
+    # past one and a half times the ceiling nothing more is sent at all: what is booked
+    # before the call (HARD_COST x the ceiling) can be passed by one turn and no more
+    out, sess, ran = _call_adapter([dear] * 20, max_calls=50, monkeypatch=monkeypatch,
+                                   max_cost_usd=2.0)
+    assert out["stopped"] == "loop_exhausted" and len(sess.bodies) == 2      # $2, then $4 > $3
     # under the ceiling nothing changes
     out, _, ran = _call_adapter([dear, _final("{}")], monkeypatch=monkeypatch, max_cost_usd=5.0)
     assert ran == ["news"] and out["stopped"] == "end_turn"
@@ -1005,8 +1011,10 @@ def test_runner_call_files_one_call_then_refuses_to_pay_for_the_date_twice(root,
     call = json.loads(Path(st["call_path"]).read_text())
     assert call["as_of"] == AS_OF and len(call["positions"]) == 2
     assert call["provenance"]["prompt_version"] == "pm/v1"
-    spend = (root / "data" / "intel" / "pm_desk" / "spend.jsonl").read_text()
-    assert json.loads(spend)["cost_usd"] == pytest.approx(st["cost_usd"])
+    spend = [json.loads(x)["cost_usd"] for x in (
+        root / "data" / "intel" / "pm_desk" / "spend.jsonl").read_text().splitlines()]
+    assert spend[0] == 9.0 and len(spend) == 2          # the most it could cost, booked first
+    assert sum(spend) == pytest.approx(st["cost_usd"])  # and what it did cost, after
     # the same date again: no model call, no second charge
     st2, sess2, _ = _run(root, closes, [], make_call=True)
     assert st2["status"] == "skipped:already_filed" and sess2.bodies == []

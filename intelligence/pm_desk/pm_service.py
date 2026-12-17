@@ -6,9 +6,11 @@ reply is archived whatever happens next; the spend is recorded; the reply is par
 leniently and validated strictly; a reply that fails validation files NOTHING and the
 previous call stands. It never raises into the caller.
 
-Money first: the spend is written to the ledger BEFORE anything else is done with the
-reply, and a loop that fails part-way still records what its earlier hops cost. Every
-attempt keeps its own raw archive (``pm_raw_<as_of>.json``, then ``.2.json`` …) — a
+Money first: the MOST the call can cost is written to the ledger before the first request
+(``reserve_usd``), with a file for the attempt, and both are saved outside the machine when
+the caller gives a ``save``. The difference is given back once the real cost is known. So a
+run killed half-way leaves its attempt and its ceiling on the books, never a free retry.
+Every attempt keeps its own raw archive (``pm_raw_<as_of>.json``, then ``.2.json`` …) — a
 re-run never overwrites the reply an earlier attempt paid for, and the count of those
 files is what lets the runner refuse to pay for the same date again and again.
 
@@ -172,23 +174,31 @@ def run_portfolio_call(as_of: str, *, mode: str, data, tools, prev_call: Optiona
                        projected_cost_usd: float, raw_dir: str, max_tool_calls: int,
                        max_output_tokens: Optional[int] = None,
                        daily_max_turnover: float = DAILY_MAX_TURNOVER,
-                       now_iso: str = "1970-01-01T00:00:00") -> PMResult:
+                       now_iso: str = "1970-01-01T00:00:00",
+                       reserve_usd: Optional[float] = None,
+                       save: Optional[Callable[[], bool]] = None) -> PMResult:
     """Run one governed portfolio call. ``pm_call`` is ``pm_adapter.make_pm_call(...)``;
-    ``data`` a ``pm_tools.PMData``; ``tools`` its ``AgenticTools``. Never raises."""
+    ``data`` a ``pm_tools.PMData``; ``tools`` its ``AgenticTools``. Never raises.
+
+    ``reserve_usd`` is the most the call can cost (default: the projection): what the governor
+    is asked about and what the ledger carries while the call runs. ``save()`` is called once
+    that is on disk; unless it returns True the call is not made."""
     try:
         return _run(as_of, mode=mode, data=data, tools=tools, prev_call=prev_call,
                     prompt_path=prompt_path, pm_call=pm_call, governor=governor,
                     model_id_requested=model_id_requested, prompt_version=prompt_version,
                     projected_cost_usd=projected_cost_usd, raw_dir=raw_dir,
                     max_tool_calls=max_tool_calls, max_output_tokens=max_output_tokens,
-                    daily_max_turnover=daily_max_turnover, now_iso=now_iso)
+                    daily_max_turnover=daily_max_turnover, now_iso=now_iso,
+                    reserve=float(projected_cost_usd if reserve_usd is None else reserve_usd),
+                    save=save)
     except Exception as e:   # noqa: BLE001 — a desk error files nothing; it never propagates
         return PMResult(None, f"error:{type(e).__name__}", tool_trace=tools.trace_dicts())
 
 
 def _run(as_of, *, mode, data, tools, prev_call, prompt_path, pm_call, governor,
          model_id_requested, prompt_version, projected_cost_usd, raw_dir, max_tool_calls,
-         max_output_tokens, daily_max_turnover, now_iso) -> PMResult:
+         max_output_tokens, daily_max_turnover, now_iso, reserve, save) -> PMResult:
     as_of = str(as_of)[:10]
     # 0. everything the firewall will need, checked BEFORE any money is spent
     if str(data.as_of)[:10] != as_of:
@@ -200,7 +210,7 @@ def _run(as_of, *, mode, data, tools, prev_call, prompt_path, pm_call, governor,
     allowed = {s.upper() for s in data.universe}
 
     # 1. governor / kill switch — fail-closed, no call on refusal
-    decision = governor.check(str(now_iso)[:7], projected_cost_usd)
+    decision = governor.check(str(now_iso)[:7], reserve)
     if not decision.allowed:
         return PMResult(None, f"skipped:{decision.reason}")
 
@@ -221,39 +231,53 @@ def _run(as_of, *, mode, data, tools, prev_call, prompt_path, pm_call, governor,
         results.append({"tool": name, "input": tool_input, "is_error": is_error, "result": text})
         return text, is_error
 
+    # the attempt and its ceiling go on the books first
+    raw_path = _archive(raw_dir, as_of, {"as_of": as_of, "mode": mode, "response": "",
+                                         "stopped": "started", "reserved_usd": reserve,
+                                         "started": now_iso, "input_bundle_sha256": sha})
+    governor.record_spend(now_iso, reserve)
+    attempt = len(attempts(raw_dir, as_of))
+
+    def settle(cost: float, record: Dict[str, Any]) -> None:
+        """The money first, whatever happens next: give back what was not spent, then replace
+        the attempt's own file with what came of it."""
+        governor.record_spend(now_iso, cost - reserve)
+        _write_archive(raw_path, {"as_of": as_of, "mode": mode, "attempt": attempt,
+                                  "max_output_tokens": cap,
+                                  "tool_trace": tools.trace_dicts(), "tool_results": results,
+                                  "input_bundle_sha256": sha, **record})
+
+    if save is not None and save() is not True:
+        settle(0.0, {"response": "", "stopped": "not_saved", "unbilled": True})
+        return PMResult(None, "skipped:cannot_save_before_paying", raw_path=raw_path)
     try:
         resp = pm_call(prompt, canonical_json(bundle), cap, tools.specs(),
                        execute, max_tool_calls)
     except Exception as e:   # noqa: BLE001
-        # a loop that failed part-way has still been billed for the hops before the failure
+        # a loop that failed part-way has still been billed for the hops before the failure,
+        # and perhaps for the request that got no answer: that one is booked at the projection
         usage = getattr(e, "usage", None) or {}
-        cost = float(usage.get("cost_usd", 0.0) or 0.0)
-        raw_path = None
-        if cost > 0:
-            governor.record_spend(now_iso, cost)
-            raw_path = _archive(raw_dir, as_of, {
-                "as_of": as_of, "mode": mode, "response": "", "error": str(e)[:300],
-                "model_id_served": getattr(e, "model_id_served", None),
-                "n_tool_calls": getattr(e, "n_tool_calls", None),
-                "n_hops": getattr(e, "n_hops", None), "stopped": "model_call_error",
-                "max_output_tokens": cap, "usage": usage,
-                "tool_trace": tools.trace_dicts(), "tool_results": results,
-                "input_bundle_sha256": sha})
+        assumed = float(projected_cost_usd) if getattr(e, "maybe_billed", False) else 0.0
+        cost = float(usage.get("cost_usd", 0.0) or 0.0) + assumed
+        settle(cost, {"response": "", "error": str(e)[:300],
+                      "model_id_served": getattr(e, "model_id_served", None),
+                      "n_tool_calls": getattr(e, "n_tool_calls", None),
+                      "n_hops": getattr(e, "n_hops", None), "stopped": "model_call_error",
+                      "usage": usage, "assumed_usd": assumed, "unbilled": cost <= 0})
         return PMResult(None, f"skipped:model_call_error:{type(e).__name__}",
                         raw_path=raw_path, tool_trace=tools.trace_dicts(),
                         n_tool_calls=int(getattr(e, "n_tool_calls", 0) or 0), cost_usd=cost)
     usage = resp.get("usage", {}) or {}
-    cost = float(usage.get("cost_usd", 0.0) or 0.0)
+    assumed = float(projected_cost_usd) if resp.get("maybe_billed") else 0.0
+    cost = float(usage.get("cost_usd", 0.0) or 0.0) + assumed
     n_calls = int(resp.get("n_tool_calls", 0) or 0)
 
-    governor.record_spend(now_iso, cost)          # the money first, whatever happens next
-    raw_path = _archive(raw_dir, as_of, {
-        "as_of": as_of, "mode": mode, "response": resp.get("text", ""),
-        "first_response": resp.get("first_text"), "model_id_served": resp.get("model_id_served"), "n_tool_calls": n_calls,
+    settle(cost, {
+        "response": resp.get("text", ""), "first_response": resp.get("first_text"),
+        "model_id_served": resp.get("model_id_served"), "n_tool_calls": n_calls,
         "n_hops": resp.get("n_hops"), "stopped": resp.get("stopped"),
-        "stop_reason": resp.get("stop_reason"), "max_output_tokens": cap,
-        "usage": usage, "tool_trace": tools.trace_dicts(), "tool_results": results,
-        "input_bundle_sha256": sha, "input_bundle": bundle})
+        "stop_reason": resp.get("stop_reason"), "usage": usage, "assumed_usd": assumed,
+        "input_bundle": bundle})
 
     def done(call, status, rejections=None) -> PMResult:
         return PMResult(call, status, raw_path=raw_path, rejections=rejections or None,
@@ -332,7 +356,7 @@ def _run(as_of, *, mode, data, tools, prev_call, prompt_path, pm_call, governor,
 
 # ── the raw archive: one file per ATTEMPT, never overwritten ───────────────────
 def attempts(raw_dir: str, as_of: str) -> List[Path]:
-    """The raw archives already written for ``as_of`` — one per paid attempt, oldest first
+    """The raw archives already written for ``as_of`` — one per attempt, oldest first
     (``pm_raw_<as_of>.json``, then ``.2.json``, ``.3.json`` …)."""
     d = Path(raw_dir)
     if not d.is_dir():
@@ -348,8 +372,24 @@ def _archive(raw_dir: str, as_of: str, record: Dict[str, Any]) -> str:
         if not path.exists():
             break
         n += 1
-    path.write_text(json.dumps({**record, "attempt": n}, default=str))
+    _write_archive(str(path), {**record, "attempt": n})
     return str(path)
+
+
+def _write_archive(path: str, record: Dict[str, Any]) -> None:
+    Path(path).write_text(json.dumps(record, default=str))
+
+
+def paid_attempts(raw_dir: str, as_of: str) -> int:
+    """How many attempts for ``as_of`` were, or may have been, paid for. One whose run was
+    killed counts, and so does a file that cannot be read; one known to be unbilled does not."""
+    n = 0
+    for f in attempts(raw_dir, as_of):
+        try:
+            n += json.loads(f.read_text()).get("unbilled") is not True
+        except Exception:   # noqa: BLE001
+            n += 1
+    return n
 
 
 # ── the calls ledger: one file per as_of, never overwritten ────────────────────
