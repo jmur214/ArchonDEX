@@ -1300,6 +1300,31 @@ rm -f ~/Library/LaunchAgents/com.archondex.t295-population.plist
 # Do NOT retire one into the other (program-doc amendment 2026-07-08).
 ```
 
+### Where four fundamentals rows are not one year (T-439, 2026-12-16)
+
+```bash
+# Read-only census of the cached SimFin panel: how often "four rows back" (asset growth) and
+# "the last four published rows" (ttm_sum) are not a year, which edges read them, and how many
+# of the asset-growth edge's picks a fiscal-quarter match would replace. Never builds, downloads
+# or writes the panel; reads no price and no return. From a worktree pass --root <main checkout>.
+python -m scripts.fundamentals_lag_census_t439 [--root TREE_WITH_DATA] [--json PATH]
+# rc 0 = counted; 2 = HALT (an input or column is missing, the lag does not reproduce the stored
+# asset_growth, or the raw files are not the ones the panel was built from).
+```
+
+### Event desk against the options market's expected move: the count (T-440, 2026-12-16)
+
+```bash
+# How many event-desk calls have an option price captured BEFORE the filing, the yearly rate, and
+# the years a rank-correlation test would need. Counts only: reads no realised move. Both inputs
+# are the cloud's files; the laptop keeps no current copy, so download them to a scratch directory:
+aws s3 cp --profile archondex s3://archondex-results-407539788432/paper_state/data/intel/event_calls.jsonl DIR/
+aws s3 cp --profile archondex s3://archondex-results-407539788432/altdata/data/macro_data/alt/edgar_8k_items.parquet DIR/
+python -m scripts.event_desk_options_overlap_t440 --calls DIR/event_calls.jsonl --filings DIR/edgar_8k_items.parquet [--root TREE_WITH_DATA] [--json PATH]
+# THE TEST ITSELF IS NOT THIS SCRIPT. One look, at 676 usable company-days (about mid-2028); the
+# design is fixed in docs/Measurements/2026-12/event_desk_vs_implied_move_t440_2026_12_16.md.
+```
+
 ### FINRA short interest by settlement date (T-432, 2026-12-15)
 
 ```bash

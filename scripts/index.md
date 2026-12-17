@@ -998,6 +998,21 @@
 - **Function `cmd_manifest()`**: No docstring
 - **Function `main()`**: No docstring
 
+### `event_desk_options_overlap_t440.py`
+**Module Docstring:** T-440: how many event-desk calls have an option-implied move to compare with, and how long
+- **Class `CountHalt`**: An input is missing, empty or not what this count describes.
+- **Function `load_calls()`**: No docstring
+- **Function `option_captures()`**: One row per (session, symbol): does the end-of-day capture hold a usable straddle?
+- **Function `filing_times()`**: Accession -> when EDGAR accepted the filing, in New York time (the panel stores UTC).
+- **Function `last_session_before()`**: The newest captured session whose close came before the filing was accepted.
+- **Function `overlap()`**: No docstring
+- **Function `yearly_rate()`**: How many filings a year the desk would read on these names, from the research panel.
+- **Function `moves_needed_to_add()`**: Distinct moves to show a partial rank correlation this large (the desk's score against the
+- **Function `moves_needed_to_beat()`**: Distinct moves to show the desk's rank correlation exceeds the implied move's (Steiger's
+- **Function `power_table()`**: No docstring
+- **Function `size_lean()`**: Does `materiality` lean toward bigger companies WITHIN an event type? Descriptive: ranks of
+- **Function `main()`**: No docstring
+
 ### `event_interaction_t291.py`
 **Module Docstring:** T-291 Deliverable 2 — even_week x is_fomc_week interaction (frozen pre-reg, N_trials+=1).
 - **Function `spy_returns()`**: No docstring
@@ -1172,6 +1187,25 @@
 - **Function `stats()`**: No docstring
 - **Function `paired()`**: No docstring
 - **Function `win()`**: No docstring
+
+### `fundamentals_lag_census_t439.py`
+**Module Docstring:** T-439: how often is "four rows back" NOT one year, in the cached SimFin panel? READ-ONLY.
+- **Class `CensusHalt`**: A load-bearing input is missing or is not what this census models.
+- **Function `load_panel()`**: The cached panel as flat rows sorted by company and period, with every derived gap.
+- **Function `add_gaps()`**: No docstring
+- **Function `load_statement()`**: No docstring
+- **Function `add_fiscal()`**: What each published quarter would hold if the statements were joined on the fiscal
+- **Function `assets_a_year_earlier()`**: Total assets of the same company's row whose period ended nearest to a year before,
+- **Function `check_models_the_code()`**: Our four-rows-back growth must equal the column the edges really read.
+- **Function `against_fiscal()`**: A growth column on the PUBLISHED rows (the only ones an edge can read) against the same
+- **Function `growth_change()`**: No docstring
+- **Function `ttm_windows()`**: One row per (company, publish date): the four rows `ttm_sum` would add up from that day on.
+- **Function `lowest_fifth()`**: The names accruals_inv_asset_growth_v1 would pick: lowest growth, or nobody when too few
+- **Function `baskets()`**: How far the asset-growth edge's own pick (the lowest fifth) moves when the statements are
+- **Function `active_readers()`**: No docstring
+- **Function `member_fn()`**: No docstring
+- **Function `census()`**: No docstring
+- **Function `main()`**: No docstring
 
 ### `gen_substrate_manifest.py`
 **Module Docstring:** Generate (or verify) the pinned data-substrate manifest — and STAMP the verdict.
