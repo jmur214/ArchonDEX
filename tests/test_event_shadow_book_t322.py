@@ -210,6 +210,17 @@ def test_thirty_trades_entered_on_few_days_are_not_thirty_results(tmp_path):
     assert row["n"] == 40 and "ci_low" not in row and "insufficient independent" in row["status"]
 
 
+def test_long_holds_that_overlap_need_more_dates(tmp_path):
+    """Forty daily entries pass at 5 sessions each; held 28 sessions they are barely two
+    separate stretches of market."""
+    b = EventShadowBook(root=str(tmp_path))
+    st = b._state()
+    st["closed"] = _closed(40, "earnings_result", 0.02, hold=28)
+    b._write(st)
+    row = b.promotion_gates()["per_event_type"]["earnings_result"]
+    assert "ci_low" not in row and "H=28" in row["status"]
+
+
 def test_a_mean_that_rests_on_one_stretch_of_days_fails(tmp_path):
     b = EventShadowBook(root=str(tmp_path))
     st = b._state()
@@ -270,11 +281,12 @@ def test_old_duplicates_count_once_in_the_scores(tmp_path):
         return {"symbol": sym, "event_type": etype, "sign": -1, "materiality": mat,
                 "entry_date": "2026-12-04", "exit_date": exit_, "gross_ret": 0.0,
                 "net_ret": -0.005, "twin_ret": 0.04, "excess_vs_twin": ex}
-    rows = [row("TECH", "acquisition_target", -0.04), row("TECH", "delisting_deficiency", -0.06, 1.0, "2026-12-15"),
+    rows = [row("TECH", "acquisition_target", -0.04, exit_="2026-12-15"), row("TECH", "delisting_deficiency", -0.06, 1.0),
             row("AES", "acquisition_target", -0.02), {**row("DUK", "other_material", 0.01), "sign": 1}]
     got = {t["symbol"]: t for t in trades(rows)}
     assert len(got) == 3 and got["TECH"]["excess_vs_twin"] == pytest.approx(-0.05)
     assert (got["TECH"]["event_type"], got["TECH"]["exit_date"]) == ("delisting_deficiency", "2026-12-15")
+    assert len(trades([rows[0], {**rows[0], "sign": 1}])) == 2     # two sides are two trades
     b = EventShadowBook(root=str(tmp_path))
     st = b._state()
     st["closed"] = rows
