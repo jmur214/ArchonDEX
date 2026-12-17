@@ -19,7 +19,8 @@ generalises is:
     **does this record have a durability mechanism IN ITS OWN VENUE?**
 
 Three venues, three mechanisms:
-  * `cloud_paper`  — the ephemeral per-day container → `DURABLE_PATHS` / `DURABLE_DIRS` (S3).
+  * `cloud_paper`  — the ephemeral per-day container → `DURABLE_PATHS` / `DURABLE_DIRS`, and
+    the PM desk's own `PM_DESK_STATE` (S3).
   * `cloud_batch`  — a campaign cell → the entrypoint's per-run S3 upload.
   * `local`        — launchd/hand-run on one machine → git, or NOTHING.
 
@@ -308,9 +309,10 @@ def scan_writers(root: Optional[Path] = None) -> Dict[str, List[str]]:
 
 
 def _durable_paths() -> set:
-    """Read DURABLE_PATHS/DURABLE_DIRS from the source of truth, never a copy."""
-    from paper_trader.cloud_state import DURABLE_DIRS, DURABLE_PATHS
-    return set(DURABLE_PATHS) | set(DURABLE_DIRS)
+    """Read the saved lists from the source of truth, never a copy: what every account's run
+    syncs, and what the PM desk's step loads and saves itself (T-450)."""
+    from paper_trader.cloud_state import DURABLE_DIRS, DURABLE_PATHS, PM_DESK_STATE
+    return set(DURABLE_PATHS) | set(DURABLE_DIRS) | {p.rstrip("/") for p in PM_DESK_STATE}
 
 
 def _covered_by_dir(path: str, dirs: Sequence[str]) -> bool:
