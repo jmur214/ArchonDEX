@@ -384,6 +384,11 @@ class SourceRegister:
                        **({"outcome": self._outcomes[r]["detail"]}
                           if r in self._outcomes else {})}
                    for r in declared_readers}
+        baked: List[Dict[str, Any]] = []
+        if self.strategy == ACCOUNT_1:       # T-448: the files built into the image age too
+            from paper_trader import baked_data
+            baked, too_old = baked_data.check(self.root, _dt.date.fromisoformat(self.as_of))
+            problems = too_old + problems    # before the reads: the list is cut at 20
         problems = [f"{r}: {p}" for r, o in sorted(self._outcomes.items())
                     for p in o["problems"]] + problems      # what broke, before what was read
         unread = {sid: {"rel": rel, "present": (self.root / rel).exists(),
@@ -393,7 +398,8 @@ class SourceRegister:
                 "strategy": self.strategy, "degraded": bool(problems),
                 "n_sources": len(self.sources), "n_reads": n_reads, "n_fresh": n_fresh,
                 "problems": problems[:20], "n_problems": len(problems),
-                "readers": readers, "sources": sources, "unread_collected": unread}
+                "readers": readers, "sources": sources, "unread_collected": unread,
+                "built_in_data": baked}
 
 
 # --------------------------------------------------------------------------------------

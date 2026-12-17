@@ -842,6 +842,7 @@ CADENCE_CLAIMS: Dict[str, str] = {
     "intelligence/analyst/note_schema.py": "clock:analyst_note_written",
     "intelligence/analyst/performance_digest.py": "clock:digest_written_weekly",
     "intelligence/event_call/run_forward.py": "clock:event_desk_rolled",
+    "intelligence/analyst/agentic_readers.py": "clock:analyst_note_written",
     "intelligence/news_panel.py": "clock:news_month_pushed",
     "intelligence/thesis_desk/thesis_desk.py": "clock:scan_filed_when_due",
     "intelligence/watchdog.py": "clock:analyst_note_written",
@@ -853,6 +854,8 @@ CADENCE_CLAIMS: Dict[str, str] = {
                                     "absence is caught by the heartbeat's census key",
     "paper_trader/heartbeat.py": "clock:SELF — the heartbeat IS the per-run receipt every "
                                  "other clock is read out of",
+    "paper_trader/baked_data.py": "clock:SELF — T-448: read inside the source register's block "
+                                  "on every account-1 run; a missing block is visible there",
     "paper_trader/source_register.py": "clock:SELF — T-412: its block is written into the "
                                        "heartbeat at the tail of every account's run, "
                                        "degraded when any declared reader ran on absent or "

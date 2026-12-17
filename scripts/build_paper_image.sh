@@ -68,6 +68,16 @@ echo "[paper-build] staged $TR_REL ($(ls "$TR_SRC"/*.csv | wc -l | tr -d ' ') fi
 $(du -sh "$TR_SRC" | cut -f1 | tr -d ' ')); NOTE: this substrate is RESEARCH-grade and \
 its own last row is the coverage bound query_prices reports — it is not a live quote feed."
 
+# T-448: how old are the files just staged? Judged on the STAGED copy, by the committed
+# rules (paper_trader/baked_data.py). Both had stood still for half a year, through many
+# rebuilds, because nothing here looked past "the file exists".
+"${PYTHON:-python3}" "$STAGE/paper_trader/baked_data.py" --root "$STAGE" || {
+    echo "[paper-build] ERROR: a data file built into the image is too old, unreadable or" \
+         "missing (named above). Refresh it, or waive it in paper_trader/baked_data.py with" \
+         "a reason and an end date. Refusing to build." >&2
+    exit 68
+}
+
 echo "[paper-build] docker build (registry-direct, linux/arm64)"
 # --platform arm64: the Fargate fleet is ARM64 (same as the backtest infra).
 # --provenance/--sbom=false: attestation manifests confuse Fargate's pull.

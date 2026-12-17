@@ -5,8 +5,10 @@ Two host-independent concerns the persistent loop needs:
   1. **Trading-day awareness** — run only on trading days; skip
      weekends/holidays/early-closes (don't fire-and-error on a closed
      day). Backed by Alpaca's calendar API when a client is supplied,
-     with a deterministic offline fallback (weekday minus the US market
-     holiday set) so tests + offline runs still work.
+     with a deterministic offline fallback (``core.nyse_calendar``, the
+     exchange's closures BY RULE) so tests + offline runs still work. Until
+     T-448 the fallback was a typed list for 2026 only: from 2027-01-01 it
+     would have called New Year's Day a trading day.
   2. **Auction submission windows** — the T-169 live finding: Alpaca
      accepts an **OPG** order only in the **7:00pm (prev day) → 9:28am
      ET** window (code 40310000 otherwise), and **CLS** before
@@ -18,8 +20,10 @@ All times are America/New_York. Pure/deterministic given an injected
 from __future__ import annotations
 
 from datetime import date as _date, datetime, time
-from typing import Optional, Set
+from typing import Dict, Optional, Set, Tuple
 from zoneinfo import ZoneInfo
+
+from core.nyse_calendar import is_session
 
 ET = ZoneInfo("America/New_York")
 
@@ -28,16 +32,6 @@ OPG_CLOSE = time(9, 28)       # 9:28am
 CLS_CUTOFF = time(15, 50)     # 3:50pm
 REGULAR_OPEN = time(9, 30)    # 9:30am ET regular-session open
 REGULAR_CLOSE = time(16, 0)   # 4:00pm ET close
-
-# US equity market holidays (fixed + observed) used by the OFFLINE
-# fallback only — the live path uses the broker calendar (authoritative,
-# incl. ad-hoc closures). Kept deliberately small + current-era.
-_FALLBACK_HOLIDAYS_2026: Set[_date] = {
-    _date(2026, 1, 1), _date(2026, 1, 19), _date(2026, 2, 16),
-    _date(2026, 4, 3), _date(2026, 5, 25), _date(2026, 6, 19),  # Juneteenth
-    _date(2026, 7, 3), _date(2026, 9, 7), _date(2026, 11, 26),
-    _date(2026, 12, 25),
-}
 
 
 def now_et() -> datetime:
@@ -50,8 +44,8 @@ class MarketCalendar:
         ``trading_days(start, end)`` → set[date]). None ⇒ offline
         fallback. `holidays`: override the fallback holiday set (tests)."""
         self.client = client
-        self._holidays = holidays if holidays is not None else _FALLBACK_HOLIDAYS_2026
-        self._trading_day_cache: Optional[Set[_date]] = None
+        self._holidays = holidays
+        self._trading_day_cache: Dict[Tuple[int, int], Set[_date]] = {}
 
     # ------------------------------------------------------------------ #
     def is_trading_day(self, d: Optional[_date] = None) -> bool:
@@ -64,20 +58,26 @@ class MarketCalendar:
                     return d in days
             except Exception:
                 pass
-        # Offline fallback: weekday and not a known holiday.
-        return d.weekday() < 5 and d not in self._holidays
+        # Offline fallback: weekday and not a scheduled holiday.
+        if self._holidays is not None:
+            return d.weekday() < 5 and d not in self._holidays
+        return is_session(d)
 
     def _broker_trading_days(self, around: _date) -> Optional[Set[_date]]:
-        if self._trading_day_cache is None:
+        """The broker's trading days for ``around``'s month, fetched once per month asked
+        about. T-448: ONE month (the first asked, so today's) used to be cached and used for
+        every date, so any day of an earlier month was "not a trading day". The no-trades
+        alarm counts sessions back to the last order: on 2026-12-16 it read 12 for account 2,
+        whose last order was 22 sessions earlier, and stayed silent past its limit of 20."""
+        key = (around.year, around.month)
+        if key not in self._trading_day_cache:
             fn = getattr(self.client, "trading_days", None)
             if fn is None:
                 return None
             start = around.replace(day=1)
-            # cover a generous window so caching is useful
-            end = _date(around.year + (1 if around.month == 12 else 0),
-                        1 if around.month == 12 else around.month + 1, 1)
-            self._trading_day_cache = set(fn(start.isoformat(), end.isoformat()))
-        return self._trading_day_cache
+            end = _date(around.year + (around.month == 12), around.month % 12 + 1, 1)
+            self._trading_day_cache[key] = set(fn(start.isoformat(), end.isoformat()))
+        return self._trading_day_cache[key]
 
     # ------------------------------ windows --------------------------- #
     def is_opg_window(self, now: Optional[datetime] = None) -> bool:

@@ -1000,6 +1000,13 @@ aws batch submit-job --profile archondex --region us-east-1 \
 #    Do NOT run this from an agent — it is the go-live trigger.
 ```
 
+The build refuses (exit 68) when a data file it copies into the image is too old. To see the
+ages without building (T-448; rules and waivers are in `paper_trader/baked_data.py`):
+
+```bash
+python paper_trader/baked_data.py --root .
+```
+
 Verify a run: `aws batch describe-jobs --jobs <id>` (SUCCEEDED = canonical
 exit 0), CloudWatch log group `/aws/batch/job` stream prefix `paper-cloud`,
 and the durable state under `s3://archondex-results-407539788432/paper_state/`.

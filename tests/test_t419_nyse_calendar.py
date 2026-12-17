@@ -17,7 +17,7 @@ import os
 import pathlib
 import subprocess
 import sys
-from datetime import date
+from datetime import date, timedelta
 
 import pytest
 
@@ -94,9 +94,14 @@ def test_the_rules_give_the_feature_foundrys_published_list():
     assert rule == foundry.US_MARKET_HOLIDAYS and len(rule) == 85
 
 
-def test_the_rules_give_the_paper_traders_2026_fallback():
-    from paper_trader.market_calendar import _FALLBACK_HOLIDAYS_2026
-    assert nyse_holidays(2026) == frozenset(_FALLBACK_HOLIDAYS_2026)
+def test_the_paper_loops_offline_calendar_is_these_rules():
+    """T-448: it held its own typed list for 2026 only; a list runs out, a rule does not."""
+    from paper_trader.market_calendar import MarketCalendar
+    cal = MarketCalendar()
+    d = date(2026, 1, 1)
+    while d < date(2029, 1, 1):
+        assert cal.is_trading_day(d) == (d.weekday() < 5 and d not in nyse_holidays(d.year)), d
+        d += timedelta(days=1)
 
 
 def test_the_rules_are_the_options_archivers_rules():
