@@ -2,7 +2,7 @@
 task_id: T-447
 title: Pre-registration — may the damped offense (T-298) or the 5 % bitcoin leg (T-272) be opened as a labelled paper BET?
 date: 2026-12-16
-status: DRAFT — not run. Only the director changes this word to FROZEN. No new real-data result has been computed.
+status: FROZEN 2026-12-16 by the director, before any new real-data result was computed. Not edited after this; results go to a separate document.
 code: scripts/t447_bet_candidates.py, tests/test_t447_bet_candidates.py
 ---
 
@@ -237,3 +237,15 @@ cmp <scratch>/t447_A/results.json <scratch>/t447_B/results.json
 
 3. Nothing is quoted unless the two files are identical. The results are appended to a separate document; this one is not
    edited after the freeze.
+
+## 15. The director's freeze (2026-12-16, before the run)
+
+1. **§7's choice: the benchmark is 1× S&P 500 buy-and-hold, for both ideas.** It is what the owner would otherwise hold.
+   The comparison with the sleeve without bitcoin is restated beside it and decides nothing; T-276's shadow already
+   tracks it. Ninety-five percent index fund plus 5 % bitcoin is not tested here.
+2. **E2 and E3 stand.** They are this plan's reading of the words "honest substrate" in `[NN-BET-TRACK]` (2) for a rule
+   that trades at the close. They can only make eligibility harder, and were set before any result.
+3. **The lag finding was checked by the director in the code:** `ensemble_pos()` (`deep_reverify_sleeve_t311.py:80`) ends
+   in `.shift(1)` and `gated_t298()` (`offense_campaign_t312_t315.py:70`) shifts its output by one more.
+4. **Trials: 1 for Idea A, 0 for Idea B,** recorded with the run.
+5. Two runs, quoted only if their result files are identical.
