@@ -392,3 +392,20 @@ def test_a_damaged_status_file_does_not_stop_the_run(tmp_path):
     (root / "data/state/paper_heartbeat.json").write_text("{not json")
     got = r._main(tmp_path, day=h.DAY1)
     assert got["raised"] is None and got["rc"] == 0, got["err"][-1500:]
+
+
+def test_the_daily_run_reports_a_price_tool_that_answered_nothing(tmp_path):
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import test_information_reaches_desks_t412 as h
+    import test_t412_review_locks_2026_11_24 as r
+
+    def patch(mp):
+        import intelligence.analyst.analyst_agentic as ag
+
+        def note(as_of, *, tools, **_):
+            tools.execute("query_prices", {"ticker": "ZZZZ"})
+            return ag.AgenticResult(None, "ok", tool_trace=tools.trace_dicts(), n_tool_calls=1)
+        mp.setattr(ag, "run_agentic_note", note)
+    got = r._main(tmp_path, patch=patch, day=h.DAY1)
+    want = "intel_pulse: agentic analyst: query_prices answered none of its 1 question(s)"
+    assert got["rc"] == 0 and want in got["hb"]["source_register"]["problems"]
