@@ -227,6 +227,7 @@ def run(root: Path = ROOT, *, as_of: Optional[str] = None, mode: str = "auto",
         shared = {}
     data = PMData(as_of=as_of, closes=closes, universe=universe, benchmark=cfg["benchmark"],
                   book=book, news_fn=_news_fn(root, news_cut), sec_get_json=sec_fn,
+                  funds=frozenset(str(x).upper() for x in cfg["universe"].get("extra", [])),
                   cik_of=cik_of,
                   rates_reader=shared.get("query_rate_path"),
                   events_reader=shared.get("query_events"))
@@ -286,7 +287,9 @@ def run(root: Path = ROOT, *, as_of: Optional[str] = None, mode: str = "auto",
         as_of, mode=mode, data=data, tools=tools, prev_call=prev_call,
         prompt_path=str(root / cfg["prompt_path"]),
         pm_call=make_pm_call(cfg["tier"], settings=settings, session=session,
-                             max_cost_usd=float(cfg["budget"]["max_cost_usd"][mode])),
+                             max_cost_usd=float(cfg["budget"]["max_cost_usd"][mode]),
+                             review=pm_service.make_research_review(
+                                 tools, prev_call=prev_call, funds=data.funds)),
         governor=governor, model_id_requested=tier["model_id"],
         prompt_version=cfg["prompt_version"], projected_cost_usd=projected,
         raw_dir=raw_dir,
@@ -301,6 +304,10 @@ def run(root: Path = ROOT, *, as_of: Optional[str] = None, mode: str = "auto",
         w = {p["symbol"]: p["target_weight"] for p in res.call["positions"]}
         out(f"PM-DESK  FILED {status['call_path']} — {len(w)} positions, "
             f"cash {1 - sum(w.values()):.0%}: {w}")
+        gaps = res.call["provenance"].get("research_gaps") or {}
+        if gaps:
+            out(f"PM-DESK  BOUGHT UNREAD: {len(gaps)} new name(s) filed without the reading "
+                f"the prompt requires: {gaps}")
     out(f"PM-DESK  status={res.status} tool_calls={res.n_tool_calls} "
         f"cost=${res.cost_usd:.2f} rejections={res.rejections or 'none'}")
     return status

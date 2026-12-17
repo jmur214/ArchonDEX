@@ -24,7 +24,7 @@ Validation failure ⇒ NO call is filed (the raw reply is archived).
 from __future__ import annotations
 
 import datetime as _dt
-from typing import List, Literal, Optional
+from typing import Dict, List, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -73,6 +73,12 @@ class Position(BaseModel):
     entry_ref_date: Optional[str] = None
 
 
+class PMProvenance(Provenance):
+    """The analyst's stamp plus the new names that were bought without the required reading
+    ({name: reads not made}; empty when there were none)."""
+    research_gaps: Dict[str, List[str]] = Field(default_factory=dict)
+
+
 class PortfolioCall(BaseModel):
     model_config = ConfigDict(extra="forbid")
     schema_version: Literal["portfolio_call/v1"] = "portfolio_call/v1"
@@ -84,7 +90,7 @@ class PortfolioCall(BaseModel):
                          description="what changed against the previous call, and why")
     no_position_reason: Optional[str] = Field(default=None, max_length=1000)
     suspected_prompt_injection: bool = False
-    provenance: Provenance
+    provenance: PMProvenance
     usage: Usage
 
     @field_validator("as_of")

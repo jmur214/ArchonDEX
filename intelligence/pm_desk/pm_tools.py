@@ -473,6 +473,11 @@ def filings_from_submissions(doc: Dict[str, Any], as_of: Any, limit: int) -> Dic
 
 
 # ── news and the ticker → CIK map (pure helpers the runner wires in) ────────────
+def one_spelling(symbol: str) -> str:
+    """One spelling per share class: BRK/B, BRK-B and BRK.B are the same stock."""
+    return str(symbol).upper().strip().replace("/", ".").replace("-", ".")
+
+
 def make_news_fn(panel: pd.DataFrame, cutoff: Any
                  ) -> Callable[[Optional[str], int], List[Dict[str, Any]]]:
     """A newest-first news reader over our panel (columns created_at, symbols, headline,
@@ -483,7 +488,10 @@ def make_news_fn(panel: pd.DataFrame, cutoff: Any
     df = panel.assign(_ca=created)[created.notna() & (created < cut)].sort_values("_ca")
 
     def news_fn(ticker: Optional[str], limit: int) -> List[Dict[str, Any]]:
-        sub = df if not ticker else df[df["symbols"].map(lambda c: ticker in _symbols_of(c))]
+        # the news tape writes a share class as BRK/B, the broker as BRK.B, our lists as BRK-B
+        want = one_spelling(ticker or "")
+        sub = df if not ticker else df[df["symbols"].map(
+            lambda c: want in {one_spelling(x) for x in _symbols_of(c)})]
         return [{"created_at": str(r["_ca"])[:16],
                  "headline": str(r.get("headline", ""))[:300],
                  "summary": str(r.get("content") or r.get("summary") or "")[:400],
@@ -520,6 +528,7 @@ class PMData:
     universe: List[str]
     benchmark: str = BENCHMARK
     book: Optional[BookState] = None
+    funds: frozenset = frozenset()      # the ETFs: no company behind them, no filings to read
     news_fn: Optional[Callable[[Optional[str], int], List[Dict[str, Any]]]] = None
     sec_get_json: Optional[Callable[[str], Dict[str, Any]]] = None
     cik_of: Optional[Callable[[str], Optional[int]]] = None

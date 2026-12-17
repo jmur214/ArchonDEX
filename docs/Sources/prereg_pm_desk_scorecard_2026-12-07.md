@@ -92,3 +92,29 @@ The owner approved one paid call by hand on 2026-12-16, with a $6 limit. It is a
 - **It passes when all of these hold:** (1) the status is `ok` and one call file is written that loads again without an error; (2) the trace shows at least 5 different tools used, `fundamentals` and `filings` among them, each returning data for a named stock; (3) the newest headline in a `news` result is dated within two days of the call; (4) the spend ledger and the raw archive show the same cost, and it is under $6; (5) every position is inside the universe, priced on the call's date, at or under 20 %, with a stop, a review date and an invalidation; (6) the order plan for a $100,000 account matches the call's weights to within one share a name, and nothing is sent.
 - **What it can change:** faults in the machinery are fixed before cohort 1, with a note here. The prompt is not tuned to the portfolio this call happens to pick.
 - **Trials consumed: 0.** No performance number is computed from it.
+
+### Result (2026-12-16, 22:09 to 22:11 CT): all six marks pass; three faults found by reading it
+
+One attempt, status `ok`, 25 tool calls, $0.53 (the projection was $2.50, the limit $6). As declared, its portfolio is not a record of anything and is not repeated here.
+
+| Mark | Observed |
+|---|---|
+| 1. Filed and loads again | one call file, valid, none bad; a second `--call` for the same date was refused without spending |
+| 2. Real tool use | 8 of 9 tools used, 25 calls, no tool error; `fundamentals` and `filings` returned data for named stocks |
+| 3. News is current | newest headline 2026-12-16 14:35 UTC, under 14 hours before the call |
+| 4. Spend agrees | $0.529454 in both the ledger and the raw archive |
+| 5. Positions inside the rules | 7 names, all priced on the date, largest 15 %, each with a stop, a review date and an invalidation; 22 % cash |
+| 6. Order plan | 7 whole-share orders on $100,000, each rounded down from its weight by less than one share; nothing sent |
+
+The same tools were then asked again and the figures in the theses were compared by hand: the prices, returns, growth rates, margins, valuations, analyst targets and the 2026-12-10 rate rise that were checked all match.
+
+**Faults, fixed before cohort 1:**
+
+1. **It bought names it had not read up on.** The prompt requires `price_stats`, `fundamentals`, `filings` and `news` before a name goes in. It read the filings of 2 of its 7 names and the news of 4, and nothing noticed. Now a book with unread new names is sent back once, naming what is missing, and any gap that is left is written on the filed call and printed. An answer given under the tool or cost limit is not sent back.
+2. **What the tools answered was not kept.** Only the questions were, so a claim could not be checked months later. The raw archive now holds every answer and the full input.
+3. **Berkshire had no news.** The tape writes `BRK/B`, the desk asked for `BRK.B`. Any spelling now finds it.
+
+**Noted, not changed** (the prompt is not tuned to this call): for one holding the thesis quoted last year's operating growth of 27 % and left out the latest quarter's 1 %, which it had been shown. The owner's reading of five theses at three months should look for this: not false figures, but the flattering one chosen.
+
+The send-back is proven offline only (a scripted model); its first real use is an artifact to check on cohort 1's first call.
+

@@ -989,11 +989,12 @@ def test_runner_default_is_a_dry_run_that_spends_and_files_nothing(root, closes)
 def test_runner_call_files_one_call_then_refuses_to_pay_for_the_date_twice(root, closes,
                                                                             monkeypatch):
     monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
-    replies = [_tool_turn("screen_universe"),
+    replies = [_tool_turn("screen_universe", "price_stats"),
                _final(_reply([_pos("AAA", 0.2), _pos("CCC", 0.15)]))]
     replies[0]["content"][1]["input"] = {"sort_by": "ret_6m", "limit": 3}
+    replies[0]["content"][2]["input"] = {"tickers": ["AAA", "CCC"]}
     st, sess, _ = _run(root, closes, replies, make_call=True)
-    assert st["status"] == "ok" and st["n_tool_calls"] == 1 and len(sess.bodies) == 2
+    assert st["status"] == "ok" and st["n_tool_calls"] == 2 and len(sess.bodies) == 2
     body = sess.bodies[0]
     assert body["model"] == "claude-opus-5-5" and body["output_config"] == {"effort": "high"}
     assert body["system"].startswith("You manage a concentrated, long-only US stock portfolio")
@@ -1207,8 +1208,9 @@ def test_rehearsal_the_account_the_constructor_builds_matches_the_replayed_book(
         # the model: the same book every day, a bigger one from the second Friday's review
         want = book_b if day >= pd.Timestamp("2026-11-23") else book_a
         st = runner.run(root, closes=panel, universe=UNIVERSE, now=now, make_call=True,
+                        # twice: a book with names it never read up on is sent back once
                         session=FakeSession([{**_final(_reply(want)), "usage": {
-                            "input_tokens": 20_000, "output_tokens": 3_000}}]),
+                            "input_tokens": 20_000, "output_tokens": 3_000}}] * 2),
                         out=lambda *_: None)
         statuses.append((str(day.date()), st["mode"], st["status"],
                          [r["symbol"] for r in (st.get("rejections") or [])]))

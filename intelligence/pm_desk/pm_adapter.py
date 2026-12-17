@@ -67,7 +67,8 @@ def make_pm_call(tier_name: str = "pm", *, settings: Dict[str, Any] | None = Non
                  api_key_env: str = "ANTHROPIC_API_KEY",
                  session: "requests.Session | None" = None,
                  max_cost_usd: Optional[float] = None,
-                 sleep: Optional[Callable[[float], None]] = None) -> Callable:
+                 sleep: Optional[Callable[[float], None]] = None,
+                 review: Optional[Callable[[str], Optional[str]]] = None) -> Callable:
     """Build the PM desk's tool-loop call, bound to ``tiers.<tier_name>``.
 
         call(prompt_text, bundle_json, max_output_tokens, tools, execute, max_calls)
@@ -76,6 +77,11 @@ def make_pm_call(tier_name: str = "pm", *, settings: Dict[str, Any] | None = Non
 
     ``stopped`` is "end_turn", "max_calls" or "cost_cap" (a cap was reached and the model
     was told to answer), or "refusal" / "loop_exhausted" (no answer text).
+
+    ``review(answer text)`` may send the first answer back ONCE with a message (the desk's
+    own reading rule); an answer that came in under a cap is not sent back. The first
+    answer is returned as ``first_text``; if the second round gives none, the first one
+    stands, marked "review_unanswered".
     """
     cfg = settings or load_settings()
     api = cfg["api"]
@@ -97,6 +103,7 @@ def make_pm_call(tier_name: str = "pm", *, settings: Dict[str, Any] | None = Non
         agg = {"input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0}
         served, n_tool_calls, stopped, stop_reason = tier["model_id"], 0, "end_turn", None
         hop, capped_hops = 0, 0
+        first: Optional[str] = None                # the answer that was sent back, if one was
 
         def fail(message: str) -> PMCallError:
             return PMCallError(message, usage=agg, n_tool_calls=n_tool_calls,
@@ -133,7 +140,13 @@ def make_pm_call(tier_name: str = "pm", *, settings: Dict[str, Any] | None = Non
             try:
                 data = send(body).json()
             except ValueError as e:                # a 200 whose body is not JSON
+                if first is not None:
+                    break
                 raise fail("anthropic 200 with an unreadable body") from e
+            except PMCallError:
+                if first is not None:              # a paid answer is in hand: keep it
+                    break
+                raise
             u = data.get("usage", {}) or {}
             # input_tokens is the uncached remainder; report everything the model read
             agg["input_tokens"] += (int(u.get("input_tokens", 0) or 0)
@@ -154,8 +167,17 @@ def make_pm_call(tier_name: str = "pm", *, settings: Dict[str, Any] | None = Non
             tool_uses = [b for b in content if b.get("type") == "tool_use"]
             if stop_reason != "tool_use" or not tool_uses:
                 text = "".join(b.get("text", "") for b in content if b.get("type") == "text")
-                return {"text": text, "model_id_served": served, "usage": agg,
-                        "n_tool_calls": n_tool_calls, "stopped": stopped,
+                over_cost = max_cost_usd is not None and agg["cost_usd"] >= float(max_cost_usd)
+                if (review is not None and first is None and stop_reason == "end_turn"
+                        and not over_cost and n_tool_calls < max_calls):
+                    message = review(text)
+                    if message:
+                        first = text
+                        messages.append({"role": "assistant", "content": content})
+                        messages.append({"role": "user", "content": message})
+                        continue
+                return {"text": text, "first_text": first, "model_id_served": served,
+                        "usage": agg, "n_tool_calls": n_tool_calls, "stopped": stopped,
                         "stop_reason": stop_reason, "n_hops": hop}
             # the assistant turn goes back UNCHANGED (thinking blocks included)
             messages.append({"role": "assistant", "content": content})
@@ -179,6 +201,10 @@ def make_pm_call(tier_name: str = "pm", *, settings: Dict[str, Any] | None = Non
                 break
         else:
             stopped = "loop_exhausted"
+        if first is not None:                      # the second round gave no answer
+            return {"text": first, "first_text": first, "model_id_served": served,
+                    "usage": agg, "n_tool_calls": n_tool_calls,
+                    "stopped": "review_unanswered", "stop_reason": "end_turn", "n_hops": hop}
         # refusal or an exhausted loop: no answer text; the service files nothing
         return {"text": "", "model_id_served": served, "usage": agg,
                 "n_tool_calls": n_tool_calls, "stopped": stopped,
