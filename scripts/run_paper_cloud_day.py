@@ -35,6 +35,7 @@ Run (locally, against the paper account, durable state in S3):
 from __future__ import annotations
 
 import argparse
+import math
 import os
 import sys
 from pathlib import Path
@@ -107,6 +108,35 @@ class _FailClosed(Exception):
     def __init__(self, code: int, msg: str):
         super().__init__(msg)
         self.code, self.msg = code, msg
+
+
+def _account_value_or_halt(client) -> float:
+    """The account value every order is sized from. [NN-FAIL-CLOSED], T-445: a value that is
+    missing, zero, negative or not a number HALTS the run (exit 71). The broker client reads a
+    missing value as 0.0, and every target sized on 0 is 0 shares, so each constructor answered
+    it by selling the whole book with nothing marked degraded."""
+    raw = client.get_account().get("equity")
+    try:
+        equity = float(raw)
+    except (TypeError, ValueError):
+        equity = math.nan
+    if not math.isfinite(equity) or equity <= 0.0:
+        raise _FailClosed(71, f"the broker's account value is unusable ({raw!r}); sizing on it "
+                              f"would sell every holding")
+    return equity
+
+
+def _account_value_after_orders(client, before: float) -> float:
+    """The value the trackers record. An unusable second read is announced and replaced by
+    ``before``, which this run read and checked just ahead of its orders. Recorded as it comes
+    it would be a 100% loss; raised, it would skip the rest of account 1's day, since the shadow
+    books and the analyst's note share the tracker's try."""
+    try:
+        return _account_value_or_halt(client)
+    except _FailClosed:
+        print(f"   TRACK warn: the account value was unusable after the orders; recording "
+              f"${before:,.2f}, read before them")
+        return before
 
 
 # T-412: the EARLY alt-data pull's bound per directory. It fetches only the handful of
@@ -239,7 +269,7 @@ def _run_family_strategy(*, constructor, fetch_universe, tracking_universe,
              or (_pd.Timestamp(today) - closes[t].index[-1]).days > 5]
     if stale:
         raise _FailClosed(68, f"price data missing/stale for {stale}")
-    equity = float(client.get_account().get("equity", 0.0))
+    equity = _account_value_or_halt(client)
     sizing_equity = min(equity, cap) if cap else equity
     # 2026-11-10 corporate-action gate. A confirmed split the broker has not
     # applied yet is sized in the POST-split share basis the (vendor-adjusted)
@@ -924,7 +954,12 @@ def main(argv=None, *, now=None, client=None, cloud=None, root=None,
                   f"{stale} — refusing to trade a stale signal.", file=sys.stderr)
             cloud.emit_metrics(happened=True, canonical=False); cloud.push()
             return 68
-        equity = float(client.get_account().get("equity", broker_cash))
+        try:
+            equity = _account_value_or_halt(client)
+        except _FailClosed as fc:
+            print(f"FATAL: [NN-FAIL-CLOSED] sleeve {fc.msg} — refusing to trade.", file=sys.stderr)
+            cloud.emit_metrics(happened=True, canonical=False); cloud.push()
+            return fc.code
         sizing_equity = min(equity, args.sleeve_notional_cap) if args.sleeve_notional_cap else equity
         if args.sleeve_notional_cap:
             print(f"   SLEEVE     notional cap ${args.sleeve_notional_cap:,.0f} "
@@ -1243,7 +1278,7 @@ def main(argv=None, *, now=None, client=None, cloud=None, root=None,
     if args.strategy == "trend_sleeve" and sleeve_closes:
         try:
             from paper_trader.sleeve_tracker import SleeveTracker
-            equity = float(client.get_account().get("equity", broker_cash))
+            equity = _account_value_after_orders(client, equity)
             did_rebalance = bool(plan.orders)
             # order-state errors this cycle: any un-clean reconcile + a halt.
             order_errs = ((summary.reconcile_total_cycles
@@ -1595,7 +1630,7 @@ def main(argv=None, *, now=None, client=None, cloud=None, root=None,
                                  detail=f"raised {type(exc).__name__}")
             try:
                 from paper_trader.intel_pulse import run_intel_pulse
-                _eq = float(client.get_account().get("equity", broker_cash)) or 1.0
+                _eq = equity      # the value this run checked before sizing (T-445)
                 _held_w = {t: round(broker_positions.get(t, 0) * sleeve_closes[t] / _eq, 4)
                            for t in sleeve_closes} if sleeve_closes else {}
                 register.read(_sr.INTEL_PULSE)
@@ -1797,7 +1832,7 @@ def main(argv=None, *, now=None, client=None, cloud=None, root=None,
         # T-288 fleet Accounts 2/3 forward tracker + report-only execution gates
         # (shared helper; per-strategy tracker file; robo benchmark = SPY/AGG/GLD).
         try:
-            equity = float(client.get_account().get("equity", broker_cash))
+            equity = _account_value_after_orders(client, equity)
             robo_closes = {t: sleeve_closes[t] for t in ("SPY", "AGG", "GLD")
                            if t in sleeve_closes}
             tsum = _record_family_tracker(

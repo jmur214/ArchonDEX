@@ -17,6 +17,7 @@ client uses the correct name.
 from __future__ import annotations
 
 import os
+import sys
 from collections import defaultdict, deque
 from pathlib import Path
 from typing import Any, Deque, Dict, List, Optional, Protocol, Union
@@ -283,7 +284,10 @@ class AlpacaPaperClient:
         """Daily adjusted closes for the sleeve signal (T-238). Read-only
         market data via alpaca's StockHistoricalDataClient (same paper creds).
         Returns {ticker: pd.Series(close, index=date)} — the caller checks
-        staleness and HALTS on a missing/stale bar ([NN-FAIL-CLOSED])."""
+        staleness and HALTS on a missing/stale bar ([NN-FAIL-CLOSED]). A series holding a
+        close that is not a positive number is refused and named, so it reads as missing
+        (T-445: after IP's 2026-12-07 spin-off the provider's adjustment made every earlier
+        close negative)."""
         import pandas as pd
         from datetime import datetime, timedelta, timezone
         from alpaca.data.historical import StockHistoricalDataClient
@@ -305,6 +309,12 @@ class AlpacaPaperClient:
             sub = df.xs(t, level=0)
             s = sub["close"].astype(float)
             s.index = pd.to_datetime(s.index).tz_localize(None).normalize()
+            bad = s[~((s > 0) & (s < float("inf")))]
+            if len(bad):
+                print(f"   PRICES warn: {t} refused — {len(bad)} of {len(s)} closes are not "
+                      f"positive numbers (first {bad.iloc[0]!r} on {bad.index[0].date()})",
+                      file=sys.stderr)
+                continue
             out[t] = s.sort_index()
         return out
 
