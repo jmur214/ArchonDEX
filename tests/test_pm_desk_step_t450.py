@@ -285,6 +285,15 @@ def _edit(root, change):
     (root / step.RECORD_REL).write_text(json.dumps(rec))
 
 
+def _edit_calls(root, book, sold):
+    """A later call of ``book`` that no longer holds ``sold``."""
+    calls = root / f"data/intel/{book}/calls"
+    last = json.loads(max(calls.glob("*.json")).read_text())
+    last["as_of"] = "2026-11-30"
+    last["positions"] = [p for p in last["positions"] if p["symbol"] not in sold]
+    (calls / "call_2026-11-30.json").write_text(json.dumps(last))
+
+
 def _later(n):
     return MON + dt.timedelta(days=n)
 
@@ -512,7 +521,8 @@ def test_a_held_name_without_a_price_waits_for_a_person_and_can_be_settled(root,
 
 def test_a_sold_name_whose_ticker_is_dropped_keeps_its_result(root):
     """Alpaca answers for the symbols of today: after a change of ticker the old one is empty,
-    or is another company's. The desk keeps the closes it saw of every name it called."""
+    is another company's, or is cut short. The desk keeps the closes it saw of every name it
+    called."""
     closes = _prices()
     closes["S39"] = closes["S39"].copy()
     closes["S39"]["2026-12-01":] *= 1.1
@@ -520,11 +530,57 @@ def test_a_sold_name_whose_ticker_is_dropped_keeps_its_result(root):
     _day(root, now=_later(1), closes=closes, replies=[_book("S38"), _book("S38")])
     got, _, _ = _day(root, now=_later(2), closes=closes, replies=[_book("S38"), _book("S38")])
     assert got["book"] == pytest.approx(1.02, abs=0.002)
-    for n, now in ((3, {}), (4, {"S39": d._series(900.0, 0.0, DAYS)["2026-12-02":]})):
+    for n, now in ((3, {}), (4, {"S39": d._series(900.0, 0.0, DAYS)["2026-12-02":]}),
+                   (7, {"S39": closes["S39"][:"2026-11-27"]})):
         left = {k: v for k, v in closes.items() if k != "S39"} | now
         got, _, _ = _day(root, now=_later(n), closes=left, replies=[_book("S38"), _book("S38")])
         assert got["status"] == fl.RUNNING and got["book"] == pytest.approx(1.02, abs=0.004)
         assert not any("past value" in p for p in got["problems"])
+
+
+def test_a_dropped_ticker_costs_neither_the_control_nor_a_reader_its_value(root):
+    from scripts import run_pm_desk as desk
+    _day(root)
+    _day(root, now=_later(1), replies=[_book("S38"), _book("S38")])
+    _day(root, now=_later(2), replies=[_book("S38"), _book("S38")])
+    rule, _ = pm_service.load_calls(str(root / "data/intel/rule_book/calls"))
+    other = next(p["symbol"] for p in rule[0]["positions"] if p["symbol"] not in ("S39", "S38"))
+    _edit_calls(root, "rule_book", ("S39", other))                     # the control sold it since
+    left = {k: v for k, v in _prices().items() if k not in ("S39", other)}
+    got, _, _ = _day(root, now=_later(3), closes=left, replies=[_book("S38"), _book("S38")])
+    assert got["status"] == fl.RUNNING and got["rule_book"] is not None
+    told = desk.report(root, closes=_upto(left, _later(3)), out=lambda *_: None)
+    assert told["book_return"] == pytest.approx(got["book"] - 1, abs=1e-4)
+
+
+def test_the_prices_kept_do_not_go_stale_as_the_window_moves_on(root):
+    """Each day's prices start a day later than the last day's: that is not a dropped ticker."""
+    for n in (0, 1, 2):
+        got, _, _ = _day(root, now=_later(n), closes={k: v.iloc[n:] for k, v in _prices().items()})
+        assert got["status"] == fl.RUNNING and got["n_days"] == n + 1
+
+
+def test_a_settlement_that_is_corrected_leaves_nothing_behind(root):
+    ended = {**_prices(), "S39": _prices()["S39"][:"2026-11-30"]}
+    worth = 2 * float(ended["S39"].iloc[-1])
+    _day(root)
+    _day(root, now=_later(1))
+    _settle(root, "S39", "2026-12-01", worth)
+    got, _, _ = _day(root, now=_later(2), closes=ended, replies=[_book("S38"), _book("S38")])
+    assert got["book"] == pytest.approx(1.2, abs=0.01)
+    _settle(root, "S39", "2026-12-02", worth)                 # it was a day later
+    _day(root, now=_later(3), closes=ended, replies=[_book("S38"), _book("S38")])
+    assert _rec(root)[2]["book"] == pytest.approx(1, abs=0.01)
+
+
+def test_a_second_run_whose_source_lost_the_days_price_keeps_what_the_first_saw(root):
+    closes = _crash("2026-12-01", 1.1)
+    _day(root, closes=closes)
+    _day(root, now=_later(1), closes=closes)
+    first, _, _ = _day(root, now=_later(2), closes=closes)
+    got, _, _ = _day(root, now=_later(2), closes=_shift(_upto(closes, _later(2)), ["S39"]))
+    assert got["status"] == fl.RUNNING and got["book"] == first["book"] > 1.03
+    assert not any("past value" in p for p in got["problems"])
 
 
 def test_a_call_is_judged_by_the_stock_list_it_was_filed_under(root):
@@ -817,6 +873,18 @@ def test_one_morning_of_wrong_prices_cannot_close_the_desk(root):
     assert _record(root)["closed"]["since"] == "2026-10-30" and got["status"] == fl.STOPPED
 
 
+def test_two_mornings_that_show_different_stops_confirm_neither(root):
+    _rules(root, trail_points=10)
+    _day(root)
+    _day(root, now=_later(1))
+    _day(root, now=_later(2), closes=_crash("2026-12-01"), replies=[])
+    _day(root, now=_later(3), closes=_crash("2026-12-02"), replies=[])
+    assert "closed" not in _record(root)
+    assert _record(root)["breach"] == {"since": "2026-12-02", "seen": "2026-12-03"}
+    _day(root, now=_later(4), closes=_crash("2026-12-02"), replies=[])
+    assert _record(root)["closed"]["since"] == "2026-12-02"
+
+
 def test_a_fall_of_exactly_the_limit_is_not_more_than_it():
     rows = _rows(("2027-01-04", 1.0, 1.0), ("2027-01-05", 0.75, 1.0))
     assert fl.pauses(rows, RULES) == []
@@ -921,8 +989,9 @@ def test_a_paused_desk_buys_nothing_until_the_session_after_the_review(root):
 
 
 def test_a_review_that_arrives_late_does_not_trade_the_past(root):
-    """Dated 12-02, in the image on 12-07: nobody could have bought on 12-03 or 12-04, and the
+    """Dated 12-01, in the image on 12-07: nobody could have traded on 12-02 to 12-04, and the
     record must not say the desk did."""
+    from scripts import run_pm_desk as desk
     _rules(root, peak_drawdown=0.2)
     closes, three = _fall_then_drift(), [_book("S39", "S38", "S37")] * 2
     for n in (0, 1):
@@ -930,10 +999,10 @@ def test_a_review_that_arrives_late_does_not_trade_the_past(root):
     for n in (2, 3, 4):
         assert _day(root, now=_later(n), closes=closes, replies=[])[0]["status"] == fl.PAUSED
     before = _rec(root)
-    _rules(root, peak_drawdown=0.2, drawdown_reviews=["2026-12-02", "2026-11-30"])
+    _rules(root, peak_drawdown=0.2, drawdown_reviews=["2026-12-01", "2026-11-30"])
     got, _, _ = _day(root, now=_later(7), closes=closes, replies=[_book("S01")] * 2)
     assert got["status"] == fl.RUNNING and got["call"] == "ok"
-    assert any("2026-12-02 reached the desk only now" in p for p in got["problems"])
+    assert any("2026-12-01 reached the desk only now" in p for p in got["problems"])
     rows = _rec(root)
     assert rows[:len(before)] == before                       # nothing in the past moved
     assert rows[-1]["book"] == pytest.approx(
@@ -942,6 +1011,8 @@ def test_a_review_that_arrives_late_does_not_trade_the_past(root):
     assert got["book"] == pytest.approx(
         _nav(root, closes, "2026-12-07", [("2026-12-01", "2026-12-04")]), abs=1e-6)
     assert not any("only now" in p for p in got["problems"])
+    told = desk.report(root, closes=_upto(closes, _later(8)), out=lambda *_: None)
+    assert told["book_return"] == pytest.approx(got["book"] - 1, abs=1e-4)
 
 
 def test_a_review_from_before_the_fall_does_not_lift_it_however_late_it_is_read():

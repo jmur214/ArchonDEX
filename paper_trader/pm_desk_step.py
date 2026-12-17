@@ -161,14 +161,12 @@ def check_panel(closes: Dict[str, Any], universe: List[str], bench: str, today: 
     return want
 
 
-def check_held(carried: Dict[str, List[str]], closes: Dict[str, Any], *, after: str,
-               upto: str) -> None:
-    """Every name carried into a session that is new to the record (later than ``after``; the
-    newest one always) must still have had prices then, or NotToday. It was held INTO the
-    session, so one that is sold in it counts. A name that only missed a day has a later close;
-    one whose prices have ended has not, and a person settles it."""
-    ended = sorted({s for day, names in carried.items() if after < day <= upto or day == upto
-                    for s in names if _last_day(closes.get(s)) < day})
+def check_held(carried: Dict[str, List[str]], closes: Dict[str, Any], upto: str) -> None:
+    """Every name carried into a session must still have had prices then, or NotToday. It was
+    held INTO the session, so one that is sold in it counts. A name that only missed a day has
+    a later close; one whose prices have ended has not, and a person settles it."""
+    ended = sorted({s for day, names in carried.items() for s in names
+                    if _last_day(closes.get(s)) < day})
     if ended:
         raise NotToday("error:held_name_unpriced",
                        f"no close up to {upto} for held {ended}; if it no longer trades, a person "
@@ -186,8 +184,9 @@ def check_held(carried: Dict[str, List[str]], closes: Dict[str, Any], *, after: 
 
 def known_closes(root: Any, closes: Dict[str, Any]) -> Dict[str, Any]:
     """The panel, and for a called name the price source no longer answers for (or answers for
-    only from a later day on: a ticker given to another company) the closes this desk last saw.
-    They end there, so a holding then waits to be settled and a past one keeps its result."""
+    only in part: it starts later, a ticker given to another company, or ends earlier) the
+    closes this desk last saw. They end there, so a holding then waits to be settled and a past
+    one keeps its result."""
     import pandas as pd
     p = Path(root) / CLOSES_REL
     out = dict(closes)
@@ -195,7 +194,7 @@ def known_closes(root: Any, closes: Dict[str, Any]) -> Dict[str, Any]:
         old = pd.Series(list(days.values()), index=pd.to_datetime(list(days)), dtype=float)
         now = closes.get(sym)
         now = now.dropna() if now is not None else old[:0]
-        if not len(now) or now.index[0] > old.index[0]:
+        if not len(now) or now.index[0] > old.index[0] or now.index[-1] < old.index[-1]:
             out[sym] = old
     return out
 
@@ -267,12 +266,6 @@ def add_rows(rows: List[Dict[str, Any]], values: Dict[str, Dict[str, float]],
 
 
 # ── one day ────────────────────────────────────────────────────────────────────
-def _acting(pauses: List[Tuple[str, Optional[str]]], upto: str) -> List[Tuple[str, Optional[str]]]:
-    """The pauses that can have changed a value by ``upto``: one found on a session acts from
-    the next."""
-    return [p for p in pauses if p[0] < upto]
-
-
 def _problems_of(st: Dict[str, Any], who: str) -> List[str]:
     return [f"{who}: {st.get('status')}"] if st.get("status") not in _FINE else []
 
@@ -360,9 +353,6 @@ def _run(root: Path, cfg: Dict[str, Any], block: Dict[str, Any], *, now, client,
     closes = settle(panel, ends, bench)
     block["as_of"] = upto
 
-    def newest_with(key: str) -> str:
-        return max((r["as_of"] for r in rows if key in r), default="")
-
     def trading(book: Any) -> Dict[str, List[str]]:
         return {day: [s for s in names if s not in ends] for day, names in book.carried.items()}
 
@@ -370,7 +360,7 @@ def _run(root: Path, cfg: Dict[str, Any], block: Dict[str, Any], *, now, client,
         try:
             ctl = pm_book.replay(rule_calls, closes, upto=upto, benchmark=bench, band=rb.BAND,
                                  max_age_days=rb.MAX_CALL_AGE_DAYS)
-            check_held(trading(ctl), closes, after=newest_with("rule_book"), upto=upto)
+            check_held(trading(ctl), closes, upto)
         except (ValueError, NotToday) as e:
             problems.append(f"rule book: {e}")
             return {}
@@ -406,11 +396,11 @@ def _run(root: Path, cfg: Dict[str, Any], block: Dict[str, Any], *, now, client,
                 "n_calls": len(desk_calls), "n_rule_calls": len(rule_calls),
                 "spent": round(_spent(ledger), 6)})
             before, halted = halted, fl.pauses(new, rules)
-            if _acting(halted, upto) == _acting(before, upto):
+            if halted == before:
                 break
         else:
             raise NotToday("error:record_unbuildable", "the rows and their pauses do not agree")
-        check_held(trading(book), closes, after=newest_with("book"), upto=upto)
+        check_held(trading(book), closes, upto)
         rows[:] = new
         if changed:
             problems.append(changed)
@@ -476,7 +466,7 @@ def _run(root: Path, cfg: Dict[str, Any], block: Dict[str, Any], *, now, client,
     had_a_row, filed_before = bool(desk_calls), {c["as_of"] for c in desk_calls}
     desk_calls, bad = pm_service.load_calls(desk_dir)
     new = [p for c in desk_calls if c["as_of"] not in filed_before for p in c["positions"]]
-    if desk_calls and not rec.get("closed"):
+    if desk_calls:
         funds = {str(s).upper() for s in cfg["universe"].get("extra", [])}
         try:
             rst = rule.run(root, file=True, closes=closes, now=utc, out=out,

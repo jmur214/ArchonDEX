@@ -2464,12 +2464,17 @@ own (`PM_DESK_STATE` in `paper_trader/cloud_state.py`): loaded and saved by the 
 the desk is on, so no other account and no trading verdict depends on them. The record is
 `data/state/pm_desk_record.json`, one row a session; the census clock is `pm_desk_rolled`.
 What a person does, all in `config/pm_desk.json` under `forward_run` (a deploy each time):
-- `stops.drawdown_reviews` — add the date of the written review to end a pause.
+- `stops.drawdown_reviews` — add the date of the written review to end a pause. Written in late, it
+  counts from the day the desk first sees it.
 - `settled` — `{"XYZ": {"date": "2027-03-01", "price": 41.5}}` when a holding stops trading. Until
   then the step says `error:held_name_unpriced` every day and the desk stands still.
 - `reads[].done` — the path of the write-up, which silences that read's daily reminder.
 Other lines: `error:state_not_loaded` / `error:state_incomplete` (files missing or not fitting
 together: look in S3 before anything else), `error:prices`, `error:split_suspected` (waits one day).
+`error:run_died` as a row's call: that run was killed while the model was answering; the row's cost
+is filled in by the next run. `data/intel/pm_desk/closes.json` holds the closes of every name the
+desk ever called, for the day its price source drops one. Keep it: the record cannot be rebuilt
+without it.
 
 
 ## Rule book — the PM desk's no-model control (added 2026-12-07, NOT deployed)

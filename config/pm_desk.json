@@ -30,7 +30,7 @@
   "max_attempts_per_as_of": 2
  },
  "forward_run": {
-  "_doc": "T-450: the desk's slot in account 1's daily run (paper_trader/pm_desk_step.py), used only when `enabled` is true. The stops and reads are the ones in docs/Sources/prereg_pm_desk_scorecard_2026-12-07.md, evaluated by paper_trader/forward_limits.py from the record itself. `drawdown_reviews` takes the date of each written review of a pause; the desk starts again the session after it.",
+  "_doc": "T-450: the desk's slot in account 1's daily run (paper_trader/pm_desk_step.py), used only when `enabled` is true. The stops and reads are the ones in docs/Sources/prereg_pm_desk_scorecard_2026-12-07.md, evaluated by paper_trader/forward_limits.py from the record itself. `drawdown_reviews` takes the date of each written review of a pause; the desk starts again the session after it, or, when it was written in late, the session after the desk first saw it.",
   "_doc_latest_start_s": "No paid call starts once the run is this old (seconds): the job is killed at 1800, and a weekly review may need 600 plus 180 for its answer.",
   "latest_start_s": 700,
   "max_days": 365,
