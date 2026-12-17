@@ -8,5 +8,5 @@ rode the same stocks. Pre-registration: docs/Sources/prereg_rule_book_control_20
 
 It files the same ``portfolio_call/v1`` the desk files, so the desk's record
 (``pm_book.replay``) and order builder (``PMConstructor``) read it unchanged.
-NOT DEPLOYED: no scheduled job runs it and no account trades it.
+No account trades it. Its monthly call is filed by the PM desk's daily step (T-450), switched off.
 """

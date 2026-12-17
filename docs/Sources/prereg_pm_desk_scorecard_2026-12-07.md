@@ -118,3 +118,30 @@ The same tools were then asked again and the figures in the theses were compared
 
 The send-back is proven offline only (a scripted model); its first real use is an artifact to check on cohort 1's first call.
 
+
+## PROPOSED amendment: cohort 1 starts on the replay alone (2026-12-16, waiting for the owner)
+
+Not in force until the owner says yes. Written before any call of cohort 1 exists.
+
+**The change.** "Cohort 1 starts with the first call filed once a paper account and a daily clock are in place" becomes "once a daily clock is in place". The primary record was always the replay of the filed calls; a paper account only adds a second record beside it. No paper account is free today, and the choice of who gets one should wait for the bet candidates (T-447).
+
+**What is built for it (T-450, switched off).** `paper_trader/pm_desk_step.py` runs at the end of account 1's daily run, after the trading day is saved. It makes the desk's call, files the rule book's monthly call, replays both and adds one dated row to the record. It places no order. One switch, `enabled` in `config/pm_desk.json`, turns both on.
+
+**The stop conditions above are now evaluated by code** (`paper_trader/forward_limits.py`), from the record's own rows, unchanged:
+
+| Rule on this card | What the code does |
+|---|---|
+| More than 25 % below its own peak | no new calls until a person writes the review date in the config |
+| More than 15 points behind SPY at a month's end, after month 3 | stopped for good: no calls, no rows |
+| Monthly budget used up | refused by the governor, as before |
+| More than 20 % of 30 sessions voided | reported every day |
+| The 4-week, 3-, 6- and 12-month reads | reported every day from the due date until the config names the write-up |
+| Day 365 | ended: no more paid calls; what follows is the owner's decision |
+
+**New limits on time, since the job is killed at 30 minutes:** a weekly review has 10 minutes and a daily check 5, then 3 more to write its answer; no call starts after minute 13 of the run. Such a day is recorded as "late".
+
+**It is not a bet under `[NN-BET-TRACK]`.** That rule asks for a point estimate from a backtest. A language model has read the history it would be tested on, so no honest one exists. The desk is the AI exploration `[NN-AI-GATE]` allows, under this card's own rules, and takes none of the three bet places.
+
+**What to expect from luck.** Assume a book this concentrated moves 15 % a year against SPY. With no skill at all it would then be stopped by the month-end rule within the year about one time in four (simulated, 20,000 paths), so a stop is weak evidence that the desk is bad, as a good year is weak evidence that it is good. Its control is even wilder: in a free rehearsal on real prices from 2026-11-30 to 12-16 the rule book's 15 names were mostly memory-chip and refining stocks and moved 5.7 % in one day. That rehearsal used a scripted stand-in for the model and is not a record of anything.
+
+**Trials consumed: 0** (no call made).

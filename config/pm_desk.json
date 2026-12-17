@@ -1,5 +1,5 @@
 {
- "_doc": "The PM desk (intelligence/pm_desk) — a frontier model running a concentrated long-only stock book on PAPER. Built 2026-12-07 on the owner's word after the 2026-12-03 audit (F3). `[NN-AI-GATE]` exploration: forward-only, paper-only, no engine or real-money wiring. Scorecard, written before the first call: docs/Sources/prereg_pm_desk_scorecard_2026-12-07.md. NOT DEPLOYED: nothing in the daily paper job reads this file until the owner says so.",
+ "_doc": "The PM desk (intelligence/pm_desk) — a frontier model running a concentrated long-only stock book on PAPER. Built 2026-12-07 on the owner's word after the 2026-12-03 audit (F3). `[NN-AI-GATE]` exploration: forward-only, paper-only, no engine or real-money wiring. Scorecard, written before the first call: docs/Sources/prereg_pm_desk_scorecard_2026-12-07.md. SWITCHED OFF: account 1's daily run reads `enabled` here (T-450) and does nothing with the desk while it is false; turning it on is the owner's word, and it also runs the rule book.",
  "enabled": false,
  "tier": "pm",
  "prompt_path": "config/prompts/pm/pm_v1.md",
