@@ -449,9 +449,12 @@ def test_the_rule_is_vectorized_over_mixed_rows() -> None:
 
 # ───────────────────────────── 3. calendar, session and slot (R2, R5) ──────────────────────
 
-def test_rule_calendar_matches_the_paper_fallback_for_2026_and_known_edges() -> None:
-    from paper_trader.market_calendar import _FALLBACK_HOLIDAYS_2026
-    assert m.nyse_holidays(2026) == frozenset(_FALLBACK_HOLIDAYS_2026)
+def test_rule_calendar_matches_the_published_2026_list_and_known_edges() -> None:
+    # typed from the exchange's list; the paper loop held this copy until T-448
+    assert m.nyse_holidays(2026) == {
+        date(2026, 1, 1), date(2026, 1, 19), date(2026, 2, 16), date(2026, 4, 3),
+        date(2026, 5, 25), date(2026, 6, 19), date(2026, 7, 3), date(2026, 9, 7),
+        date(2026, 11, 26), date(2026, 12, 25)}
     assert date(2027, 3, 26) in m.nyse_holidays(2027)          # Good Friday 2027
     assert date(2027, 12, 24) in m.nyse_holidays(2027)         # Christmas on a Saturday
     assert date(2021, 12, 31) not in m.nyse_holidays(2021)     # Sat New Year: no Friday close

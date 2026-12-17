@@ -22,7 +22,9 @@ small — the size-bound in ``agentic_tools`` is the second line of defence.
 Store map (paths are root-relative; a store that does not exist yet simply
 returns ``[]`` until it is populated):
   * query_news              → data/intel/news_panel/news_YYYYMM.parquet  (EXISTS)
-  * query_prices            → data/processed/tr_reconciled/<TKR>_1d.csv  (EXISTS)
+  * query_prices            → the run's OWN daily closes when the caller passes them
+                              (``live_closes``; T-448), else the research files
+                              data/processed/tr_reconciled/<TKR>_1d.csv (history only)
   * query_rate_path         → data/macro_data/alt/fred_rate_path.parquet (accrues)
   * query_events            → data/intel/event_calls.jsonl               (accrues)
   * query_own_notes         → data/intel/analyst_notes_agentic/*.json    (accrues)
@@ -87,11 +89,67 @@ def _symbols_of(cell: Any) -> set[str]:
         return {str(cell).upper()}
 
 
+# ── prices: one selection, used by the reader AND by its coverage statement ────
+LIVE, FILE = "live", "research_file"
+
+
+def _live_frame(live_closes: Any, ticker: str, as_of: dt.date) -> List["tuple[dt.date, float]"]:
+    """The run's own closes for ``ticker``: COMPLETED sessions only (strictly before
+    ``as_of`` — at 09:45 ET the broker already returns a partial bar dated today), and only
+    closes that are positive numbers."""
+    for k, s in (live_closes or {}).items():
+        if str(k).upper() != ticker or s is None:
+            continue
+        out = []
+        for d, c in s.items():
+            day, px = _opt_date(d), pd.to_numeric(c, errors="coerce")
+            if day is not None and day < as_of and pd.notna(px) and 0 < float(px) < float("inf"):
+                out.append((day, float(px)))
+        return sorted(out)
+    return []
+
+
+def _file_frame(root: Path, ticker: str, as_of: dt.date) -> List["tuple[dt.date, float]"]:
+    path = root / "data" / "processed" / "tr_reconciled" / f"{ticker}_1d.csv"
+    if not path.exists():
+        return []
+    df = pd.read_csv(path)
+    if "Date" not in df.columns or "Close" not in df.columns:
+        return []
+    day = pd.to_datetime(df["Date"], errors="coerce").dt.date
+    px = pd.to_numeric(df["Close"], errors="coerce")
+    ok = day.notna() & px.notna()
+    return sorted((d, float(c)) for d, c in zip(day[ok], px[ok]) if d <= as_of)   # PIT
+
+
+def select_prices(root: Union[str, Path], as_of: dt.date, inp: Dict[str, Any],
+                  live_closes: Any = None) -> Dict[str, Any]:
+    """Which prices answer this request, and from where (T-448).
+
+    ONE source per answer, never a splice: the run's closes and the research files are
+    adjusted as of different days, so a joined series would show a price jump that never
+    happened. The answer is the LAST ``MAX_ROWS`` sessions of the window, so the window's
+    END decides: inside the run's own series → that series; before it begins → the files."""
+    ticker = str(inp.get("ticker", "")).upper().strip()
+    lo, hi = _opt_date(inp.get("date_from")), _opt_date(inp.get("date_to"))
+    live = _live_frame(live_closes, ticker, as_of) if ticker else []
+    use_live = bool(live) and (hi is None or hi >= live[0][0])
+    rows = live if use_live else (_file_frame(Path(root), ticker, as_of) if ticker else [])
+    span = (rows[0][0], rows[-1][0]) if rows else None
+    hit = [(d, c) for d, c in rows if (lo is None or d >= lo) and (hi is None or d <= hi)]
+    return {"source": (LIVE if use_live else FILE) if rows else None, "span": span,
+            "live_from": live[0][0] if live else None, "n_in_window": len(hit),
+            "rows": hit[-MAX_ROWS:]}
+
+
 # ── the factory ────────────────────────────────────────────────────────────────
 def build_readers(root: Union[str, Path],
-                  as_of: Union[str, dt.date, dt.datetime]) -> Dict[str, Reader]:
+                  as_of: Union[str, dt.date, dt.datetime],
+                  live_closes: Any = None) -> Dict[str, Reader]:
     """Return the six read-only, PIT-guarded, fail-closed readers bound to
-    ``root`` (repo/app root) and ``as_of`` (the note's trade date)."""
+    ``root`` (repo/app root) and ``as_of`` (the note's trade date). ``live_closes``
+    (T-448) = ``{ticker: pd.Series}``, the closes this run already fetched to trade on;
+    without it ``query_prices`` has the research files only."""
     root_p = Path(root)
     as_of_date = _as_date(as_of)
     # Strict PIT cutoff for tz-aware ``created_at`` (news): midnight UTC of as_of.
@@ -138,26 +196,8 @@ def build_readers(root: Union[str, Path],
     # -- query_prices ----------------------------------------------------------
     def query_prices(inp: Dict[str, Any]) -> List[Dict[str, Any]]:
         try:
-            ticker = str(inp.get("ticker", "")).upper().strip()
-            if not ticker:
-                return []
-            path = root_p / "data" / "processed" / "tr_reconciled" / f"{ticker}_1d.csv"
-            if not path.exists():
-                return []
-            df = pd.read_csv(path)
-            if "Date" not in df.columns or "Close" not in df.columns:
-                return []
-            ddate = pd.to_datetime(df["Date"], errors="coerce").dt.date
-            close = pd.to_numeric(df["Close"], errors="coerce")
-            mask = ddate.notna() & close.notna() & (ddate <= as_of_date)  # PIT: ≤ as_of
-            dfrom, dto = _opt_date(inp.get("date_from")), _opt_date(inp.get("date_to"))
-            if dfrom is not None:
-                mask &= ddate >= dfrom
-            if dto is not None:
-                mask &= ddate <= dto
-            sub = df.assign(_d=ddate, _c=close)[mask].sort_values("_d").tail(MAX_ROWS)
-            return [{"date": str(r["_d"]), "close": round(float(r["_c"]), 6)}
-                    for _, r in sub.iterrows()]
+            got = select_prices(root_p, as_of_date, inp, live_closes)
+            return [{"date": str(d), "close": round(c, 6)} for d, c in got["rows"]]
         except Exception:  # noqa: BLE001
             return []
 
@@ -315,72 +355,70 @@ def build_readers(root: Union[str, Path],
     }
 
 
-def _price_span(ticker: Optional[str], root: Union[str, Path]
-                ) -> Optional["tuple[str, str]"]:
-    """(first, last) date in a ticker's price file — the store's REAL span, read
-    from the artifact rather than assumed. None when the file is absent."""
-    try:
-        if not ticker:
-            return None
-        p = Path(root) / "data" / "processed" / "tr_reconciled" / f"{str(ticker).upper()}_1d.csv"
-        if not p.exists():
-            return None
-        df = pd.read_csv(p, usecols=["Date"])
-        d = pd.to_datetime(df["Date"], errors="coerce").dropna()
-        return (str(d.min())[:10], str(d.max())[:10]) if len(d) else None
-    except Exception:      # noqa: BLE001
-        return None
-
-
-def build_coverage(root: Union[str, Path], as_of: Union[str, dt.date]) -> Dict[str, Reader]:
+def build_coverage(root: Union[str, Path], as_of: Union[str, dt.date],
+                   live_closes: Any = None) -> Dict[str, Reader]:
     """T-327j — COVERAGE functions, keyed by the tool they describe. Deliberately a
     SEPARATE factory from ``build_readers``: that one's output is guarded as an exact
     six-key allowlist (the tool surface), and a coverage helper is not a tool. These
     never reach ``specs()``; ``AgenticTools`` appends their output to the rendered
-    result so a tool can state what it cannot answer."""
-    readers = build_readers(root, as_of)
-    as_of_date = as_of if isinstance(as_of, dt.date) else dt.date.fromisoformat(str(as_of)[:10])
+    result so a tool can state what it cannot answer.
+
+    It reads the SAME selection as the reader (``select_prices``), so the statement can
+    never describe a different source from the one that answered."""
+    as_of_date = _as_date(as_of)
 
     def price_coverage(inp: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         """T-350e: the EMPTY case is the one that most needs explaining.
 
         The first price_fed note (2026-09-11) proved it. The model asked for
         SPY 2026-08-01→2026-09-11 — a perfectly sensible "recent prices" window —
-        and got `n_results: 0`, because this RESEARCH substrate ends 2026-05-22.
-        Coverage returned None on an empty result, so no explanation was attached
-        either, and the arm concluded "no live price history" and said so in its
-        note. The store was full and the answer was empty and nothing said why:
-        the silent-zero shape, reproduced inside the very fix meant to end it.
+        and got `n_results: 0`, because the research files end 2026-05-22. Coverage
+        returned None on an empty result, so no explanation was attached either, and the
+        arm concluded "no live price history" and said so in its note. So an empty result
+        explains ITSELF — naming the store's real span and saying plainly that the
+        requested window lies outside it.
 
-        So an empty result now explains ITSELF — naming the store's real span and
-        saying plainly that the requested window lies outside it."""
+        T-448: explaining was not enough. In the 45 notes from 2026-10-14 to 2026-12-16
+        the arm asked for prices in all 45; 90 of 94 answers were empty. It is now given
+        the closes the run itself trades on, and the statement says which source answered."""
         try:
-            rows = readers["query_prices"](inp)
-            if not rows:
-                span = _price_span(inp.get("ticker"), root)
-                if span is None:
-                    return {"result": "empty",
-                            "note": ("no price store for this ticker at all — not a "
-                                     "date-window problem; treat prices as UNAVAILABLE "
-                                     "for it, and do not infer a level.")}
-                first, last = span
-                return {"result": "empty", "store_covers": f"{first} … {last}",
+            got = select_prices(root, as_of_date, inp, live_closes)
+            if got["source"] is None:
+                return {"result": "empty",
+                        "note": ("no price store for this ticker at all — not a "
+                                 "date-window problem; treat prices as UNAVAILABLE "
+                                 "for it, and do not infer a level.")}
+            first, last = (str(d) for d in got["span"])
+            stale = (as_of_date - got["span"][1]).days
+            if not got["rows"]:
+                tail = (f"This series ends {last}, the last COMPLETED session; today's "
+                        "session is not in it." if got["source"] == LIVE else
+                        f"This RESEARCH substrate ends {last}; there is no live quote feed "
+                        "behind it for this ticker.")
+                return {"result": "empty", "source": got["source"],
+                        "store_covers": f"{first} … {last}",
                         "requested_from": inp.get("date_from"),
                         "requested_to": inp.get("date_to"),
                         "note": ("EMPTY because your requested window lies outside the "
-                                 "store's coverage, NOT because prices do not exist. "
-                                 f"This RESEARCH substrate ends {last}; there is no "
-                                 "live quote feed behind this tool. Re-query inside "
-                                 "the covered span for history, and do NOT treat the "
+                                 f"store's coverage, NOT because prices do not exist. {tail} "
+                                 "Re-query inside the covered span, and do NOT treat the "
                                  "absence as evidence about today's market.")}
-            newest = rows[-1]["date"]
-            stale = (as_of_date - dt.date.fromisoformat(newest)).days
-            return {"last_available": newest, "as_of": str(as_of_date),
-                    "staleness_days": int(stale),
-                    "note": ("RESEARCH substrate, NOT a live quote feed. The last row is "
-                             "%s, %d day(s) before as_of — do NOT treat it as the current "
-                             "price. Use it for history and how comparable setups "
-                             "resolved, not for today's level." % (newest, stale))}
+            newest = got["rows"][-1][0]
+            out = {"source": got["source"], "last_available": last, "as_of": str(as_of_date),
+                   "staleness_days": int(stale), "sessions_in_window": got["n_in_window"],
+                   "sessions_shown": len(got["rows"])}
+            if got["source"] == LIVE:
+                out["note"] = (
+                    "Daily closes fetched by today's run, adjusted for splits and dividends. "
+                    f"{last} is the last COMPLETED session; today's session is not included. "
+                    f"This series starts {first}; for older history set date_to before that.")
+            else:
+                out["note"] = (
+                    "RESEARCH substrate, NOT a live quote feed. The last row is %s, %d day(s) "
+                    "before as_of — do NOT treat it as the current price. Use it for history "
+                    "and how comparable setups resolved, not for today's level."
+                    % (newest, (as_of_date - newest).days))
+            return out
         except Exception:  # noqa: BLE001
             return None
 
