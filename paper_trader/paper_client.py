@@ -312,7 +312,7 @@ class AlpacaPaperClient:
             bad = s[~((s > 0) & (s < float("inf")))]
             if len(bad):
                 print(f"   PRICES warn: {t} refused — {len(bad)} of {len(s)} closes are not "
-                      f"positive numbers (first {bad.iloc[0]!r} on {bad.index[0].date()})",
+                      f"positive numbers (first {float(bad.iloc[0])} on {bad.index[0].date()})",
                       file=sys.stderr)
                 continue
             out[t] = s.sort_index()

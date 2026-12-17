@@ -166,7 +166,7 @@ def test_a_series_with_an_impossible_price_is_refused_and_named(bad, capsys):
     got = _client_returning({"IP": [bad, 32.05, 31.0], "SPY": [600.0, 601.0, 602.0]}) \
         .fetch_daily_closes(["IP", "SPY"])
     assert list(got) == ["SPY"] and list(got["SPY"]) == [600.0, 601.0, 602.0]
-    assert "IP refused" in capsys.readouterr().err
+    assert f"IP refused — 1 of 3 closes are not positive numbers (first {bad} on 2026-12-03)" in capsys.readouterr().err
 
 
 def test_a_traded_asset_with_an_impossible_price_halts_the_run(tmp_path):
