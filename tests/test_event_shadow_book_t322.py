@@ -11,6 +11,7 @@ import json
 import sys
 from pathlib import Path
 
+import pandas as pd
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -18,7 +19,7 @@ sys.path.insert(0, str(ROOT))
 
 from paper_trader.event_shadow_book import (  # noqa: E402
     DeskConfig, EVENT_DESK, GATE_MIN_CLOSED_PER_TYPE, MATERIALITY_FLOOR, MAX_WEIGHT,
-    EventShadowBook, parse_horizon_days)
+    EventShadowBook, one_call_per_company, parse_horizon_days, trades)
 
 
 def _call(sym="ACME", direction="bullish", mat=0.8, horizon="5 trading days",
@@ -167,11 +168,19 @@ def test_the_retired_analyst_desk_stays_retired(tmp_path):
 
 
 # ---------- the SHARED D/T-304 gate ----------
+def _closed(n, etype, excess, *, per_day=1, hold=5):
+    """``n`` closed trades, each its own company, ``per_day`` entered per session."""
+    days = pd.bdate_range("2026-12-07", periods=n // per_day + 1)
+    return [{"symbol": f"C{i}", "event_type": etype, "sign": 1, "materiality": 0.8,
+             "entry_date": str(days[i // per_day].date()),
+             "exit_date": str((days[i // per_day] + pd.tseries.offsets.BDay(hold)).date()),
+             "net_ret": excess, "excess_vs_twin": excess} for i in range(n)]
+
+
 def test_promotion_gate_uses_D_bar_and_never_passes_prematurely(tmp_path):
     b = EventShadowBook(root=str(tmp_path))
     st = b._state()
-    st["closed"] = [{"event_type": "going_concern", "excess_vs_twin": 0.02, "net_ret": 0.02}
-                    for _ in range(GATE_MIN_CLOSED_PER_TYPE - 1)]    # one short of the bar
+    st["closed"] = _closed(GATE_MIN_CLOSED_PER_TYPE - 1, "going_concern", 0.02)   # one short
     b._write(st)
     g = b.promotion_gates()
     assert g["per_event_type"]["going_concern"]["status"].startswith("accruing")
@@ -182,13 +191,98 @@ def test_promotion_gate_uses_D_bar_and_never_passes_prematurely(tmp_path):
 def test_promotion_gate_can_pass_on_consistent_positive_excess(tmp_path):
     b = EventShadowBook(root=str(tmp_path))
     st = b._state()
-    st["closed"] = [{"event_type": "tender_offer", "excess_vs_twin": 0.03, "net_ret": 0.03}
-                    for _ in range(GATE_MIN_CLOSED_PER_TYPE + 5)]
+    st["closed"] = _closed(40, "tender_offer", 0.03)        # 40 dates = 8 blocks of 5 sessions
     b._write(st)
     g = b.promotion_gates()
     row = g["per_event_type"]["tender_offer"]
     assert row["status"] == "PASS" and row["ci_low"] > 0
     assert g["promote_to_paper_leg"] is True
+
+
+def test_thirty_trades_entered_on_few_days_are_not_thirty_results(tmp_path):
+    """T-451: five trades a day for eight days share eight market moves. The old bootstrap
+    drew them one by one and passed this."""
+    b = EventShadowBook(root=str(tmp_path))
+    st = b._state()
+    st["closed"] = _closed(40, "earnings_result", 0.02, per_day=5)
+    b._write(st)
+    row = b.promotion_gates()["per_event_type"]["earnings_result"]
+    assert row["n"] == 40 and "ci_low" not in row and "insufficient independent" in row["status"]
+
+
+def test_a_mean_that_rests_on_one_stretch_of_days_fails(tmp_path):
+    b = EventShadowBook(root=str(tmp_path))
+    st = b._state()
+    st["closed"] = _closed(80, "earnings_result", -0.01)
+    for c in st["closed"][30:40]:
+        c["excess_vs_twin"] = 0.12                          # ten neighbouring days carry it all
+    b._write(st)
+    row = b.promotion_gates()["per_event_type"]["earnings_result"]
+    assert row["mean_excess"] > 0 and row["ci_low"] < 0 and row["status"] == "FAIL"
+
+
+# ---------- one company, one position (T-451) ----------
+def test_five_items_of_one_filing_open_one_position(tmp_path):
+    """The real 2026-12-03 TECH filing: five tradable calls and a neutral one."""
+    calls = [_call("TECH", "bearish", m, h, t, "2026-12-03") for m, h, t in (
+        (0.95, "5 trading days", "acquisition_target"), (1.0, "7 trading days", "acquisition_target"),
+        (0.95, "7 trading days", "delisting_deficiency"), (0.95, "5 trading days", "acquisition_target"),
+        (0.95, "5 trading days", "acquisition_target"))]
+    calls += [_call("TECH", "neutral", 0.95, "5 trading days", "acquisition_target", "2026-12-03"),
+              _call("HSY", "bullish", 0.78, "10 trading days", "acquisition_acquirer", "2026-12-03")]
+    b = EventShadowBook(root=str(tmp_path))
+    s = b.record("2026-12-04", closes={"TECH": 60.0, "HSY": 180.0, "SPY": 600.0}, calls=calls)
+    assert s["n_open"] == 2
+    tech, hsy = b._state()["open"]
+    assert (tech["symbol"], tech["materiality"], tech["horizon_days"], tech["weight"]) == ("TECH", 1.0, 7, 0.2)
+    assert hsy["symbol"] == "HSY"
+    why = b._state()["days"][0]["reasons"]
+    assert "TECH: 5 calls on one company → one position" in why
+    assert any("direction=neutral" in r for r in why)
+
+
+def test_calls_that_disagree_on_one_company_open_nothing(tmp_path):
+    calls = [_call(direction="bullish"), _call(direction="bearish"), _call("OTHR")]
+    b = EventShadowBook(root=str(tmp_path))
+    b.record("2026-07-28", closes={"ACME": 10.0, "OTHR": 10.0, "SPY": 600.0}, calls=calls)
+    assert [p["symbol"] for p in b._state()["open"]] == ["OTHR"]
+    assert "ACME: 2 calls disagree on direction → PARKED" in b._state()["days"][0]["reasons"]
+
+
+def test_the_most_material_call_with_a_readable_horizon_is_the_one_kept():
+    a, b, c = _call(mat=0.9, horizon="soon"), _call(mat=0.7), _call(mat=0.8, horizon="2 weeks")
+    kept, why = one_call_per_company([a, b, c], "2026-07-28")
+    assert kept == [a, c] and len(why) == 1                 # `a` goes on to be parked, with its reason
+
+
+def test_the_name_limit_counts_what_is_already_open(tmp_path):
+    b = EventShadowBook(root=str(tmp_path))
+    px = {"ACME": 10.0, "SPY": 600.0}
+    b.record("2026-07-28", closes=px, calls=[_call(mat=0.6, horizon="20 days")])
+    b.record("2026-07-29", closes=px, calls=[_call(mat=0.8, horizon="20 days")])
+    assert len(b._state()["open"]) == 1
+    assert any("0.28 in one name > 0.2 → REJECTED" in r for r in b._state()["days"][1]["reasons"])
+
+
+def test_old_duplicates_count_once_in_the_scores(tmp_path):
+    """The eight rows closed by 2026-12-16 are three companies."""
+    def row(sym, etype, ex, mat=0.95, exit_="2026-12-11"):
+        return {"symbol": sym, "event_type": etype, "sign": -1, "materiality": mat,
+                "entry_date": "2026-12-04", "exit_date": exit_, "gross_ret": 0.0,
+                "net_ret": -0.005, "twin_ret": 0.04, "excess_vs_twin": ex}
+    rows = [row("TECH", "acquisition_target", -0.04), row("TECH", "delisting_deficiency", -0.06, 1.0, "2026-12-15"),
+            row("AES", "acquisition_target", -0.02), {**row("DUK", "other_material", 0.01), "sign": 1}]
+    got = {t["symbol"]: t for t in trades(rows)}
+    assert len(got) == 3 and got["TECH"]["excess_vs_twin"] == pytest.approx(-0.05)
+    assert (got["TECH"]["event_type"], got["TECH"]["exit_date"]) == ("delisting_deficiency", "2026-12-15")
+    b = EventShadowBook(root=str(tmp_path))
+    st = b._state()
+    st["closed"] = rows
+    b._write(st)
+    s = b._summary(st)
+    assert (s["n_closed"], s["n_trades"]) == (4, 3)
+    assert s["mean_excess_vs_twin"] == pytest.approx((-0.05 - 0.02 + 0.01) / 3, abs=1e-5)
+    assert b.promotion_gates()["n_closed_scored"] == 3
 
 
 if __name__ == "__main__":
