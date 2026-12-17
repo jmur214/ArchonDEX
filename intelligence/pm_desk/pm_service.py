@@ -73,7 +73,10 @@ def build_pm_bundle(*, as_of: str, mode: str, data, tools, prev_call: Optional[d
     bench = (_row(data.benchmark, st.loc[data.benchmark], _FULL_KEYS)
              if data.benchmark in st.index else None)
     sessions = list(data.closes[data.benchmark].index) if data.benchmark in data.closes else []
-    priced = sorted(s for s in data.universe if s in st.index)
+    # priced = it traded on the bundle's own date; a company that stopped trading still has an
+    # old last price in the panel
+    priced = sorted(s for s in data.universe
+                    if s in st.index and sessions and st.loc[s, "last_date"] == sessions[-1])
     bundle: Dict[str, Any] = {
         "as_of": str(as_of)[:10],
         "mode": mode,

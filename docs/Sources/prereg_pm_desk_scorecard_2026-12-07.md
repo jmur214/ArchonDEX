@@ -79,3 +79,5 @@ No outcome on this card authorises real money. That is a separate decision of th
 | 1 | first filed call (not yet) | `claude-opus-5-5` high effort / `pm/v1` | initial |
 
 Amended 2026-12-07, before any call was filed (so no cohort boundary): the three sentences on forward-only filing, the fail-closed replay and the funded rebalance in "The record", and known limit 6, were added after an independent review of the code. Nothing in the reads, the decision table or the stop conditions changed.
+
+Amended 2026-12-16, before any call was filed (so no cohort boundary; cohort 1 starts on the corrected tools): the free dry run on real filings showed the `fundamentals` tool presenting abandoned figures as current and mixing years in its ratios. It now shows current figures only, names what is missing, and adds trailing twelve months; so in known limit 3, fourth quarters ARE broken out (except earnings per share) and valuation uses the trailing year where the filings allow it. A company without a close on the call's own date is no longer offered and cannot be bought. Nothing in the reads, the decision table or the stop conditions changed.

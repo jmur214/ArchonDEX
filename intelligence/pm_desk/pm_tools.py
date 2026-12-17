@@ -29,7 +29,7 @@ from __future__ import annotations
 
 import datetime as _dt
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
@@ -201,129 +201,236 @@ _FULL_KEYS = ["last", "last_date", "ret_1w", "ret_1m", "ret_3m", "ret_6m", "ret_
 
 
 # ── SEC fundamentals ───────────────────────────────────────────────────────────
-_FLOW = {   # label → XBRL concepts, first one with data wins
+# label → XBRL concepts. The concept with the newest period wins; on a tie, the first one.
+_FLOW = {
     "revenue": ("RevenueFromContractWithCustomerExcludingAssessedTax", "Revenues",
-                "SalesRevenueNet", "RevenueFromContractWithCustomerIncludingAssessedTax"),
+                "RevenuesNetOfInterestExpense", "SalesRevenueNet",
+                "RevenueFromContractWithCustomerIncludingAssessedTax"),
     "operating_income": ("OperatingIncomeLoss",),
-    "net_income": ("NetIncomeLoss",),
-    "eps_diluted": ("EarningsPerShareDiluted",),
-    "operating_cash_flow": ("NetCashProvidedByUsedInOperatingActivities",),
-    "capex": ("PaymentsToAcquirePropertyPlantAndEquipment",),
+    "net_income": ("NetIncomeLoss", "NetIncomeLossAvailableToCommonStockholdersBasic",
+                   "ProfitLoss"),
+    "eps_diluted": ("EarningsPerShareDiluted", "IncomeLossFromContinuingOperationsPerDilutedShare"),
+    "operating_cash_flow": ("NetCashProvidedByUsedInOperatingActivities",
+                            "NetCashProvidedByUsedInOperatingActivitiesContinuingOperations"),
+    "capex": ("PaymentsToAcquirePropertyPlantAndEquipment", "PaymentsToAcquireProductiveAssets",
+              "PaymentsToAcquireOtherPropertyPlantAndEquipment"),
 }
 _STOCK = {
-    "cash": ("CashAndCashEquivalentsAtCarryingValue",),
-    "long_term_debt": ("LongTermDebt", "LongTermDebtNoncurrent"),
-    "equity": ("StockholdersEquity",),
+    "cash": ("CashAndCashEquivalentsAtCarryingValue",
+             "CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents"),
+    "long_term_debt": ("LongTermDebt", "LongTermDebtNoncurrent",
+                       "LongTermDebtAndCapitalLeaseObligations"),
+    "equity": ("StockholdersEquity",
+               "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest"),
 }
+_DILUTED = ("WeightedAverageNumberOfDilutedSharesOutstanding",)
+_ANNUAL_FORMS = ("10-K", "20-F", "40-F")          # and their /A and T variants
+# How old a period may be and still be shown as the company's current figure: a fiscal year
+# is reported up to ~90 days after it ends and replaced a year later; a quarter likewise.
+MAX_AGE_ANNUAL, MAX_AGE_QUARTER = 480, 200
+
+Period = Tuple[Optional[str], str]
 
 
-def _facts(doc: Dict[str, Any], concepts: tuple, as_of: _dt.date,
-           taxonomy: str = "us-gaap") -> List[Dict[str, Any]]:
-    """Entries for the first concept that has any, filed on or before ``as_of``, one per
-    (start, end) period — the latest filing of that period wins (restatements)."""
-    tax = (doc.get("facts") or {}).get(taxonomy) or {}
-    best: List[Dict[str, Any]] = []
-    for c in concepts:
-        seen: Dict[tuple, Dict[str, Any]] = {}
-        for rows in ((tax.get(c) or {}).get("units") or {}).values():
-            for e in rows:
-                try:
-                    if _dt.date.fromisoformat(str(e["filed"])[:10]) > as_of:
-                        continue
-                    key = (e.get("start"), e["end"])
-                    if key not in seen or str(e["filed"]) > str(seen[key]["filed"]):
-                        seen[key] = e
-                except Exception:   # noqa: BLE001 — skip a malformed entry
-                    continue
-        rows2 = sorted(seen.values(), key=lambda e: str(e["end"]))
-        # prefer the concept whose data is most recent (issuers switch concepts)
-        if rows2 and (not best or str(rows2[-1]["end"]) > str(best[-1]["end"])):
-            best = rows2
-    return best
+def _periods(doc: Dict[str, Any], concept: str, as_of: _dt.date,
+             taxonomy: str = "us-gaap") -> Dict[Period, Dict[str, Any]]:
+    """(start, end) → the latest filing of that period on or before ``as_of`` (a restatement
+    wins). Proxy statements are skipped: they repeat net income ROUNDED. One unit only."""
+    units = (((doc.get("facts") or {}).get(taxonomy) or {}).get(concept) or {}).get("units") or {}
+    rows = next((units[u] for u in ("USD", "USD/shares", "shares") if u in units), [])
+    out: Dict[Period, Dict[str, Any]] = {}
+    for e in rows:
+        try:
+            filed, form, key = str(e["filed"])[:10], str(e.get("form", "")), (e.get("start"), e["end"])
+            if _dt.date.fromisoformat(filed) > as_of or "14A" in form:
+                continue
+            old = out.get(key)
+            annual = form.startswith(_ANNUAL_FORMS) or bool(old and old["annual"])
+            if old is None or filed > old["filed"]:
+                out[key] = {"value": float(e["val"]), "filed": filed, "annual": annual}
+            else:
+                old["annual"] = annual
+        except Exception:   # noqa: BLE001 — skip a malformed entry
+            continue
+    return out
 
 
-def _days(e: Dict[str, Any]) -> Optional[int]:
+def _gap(a: Optional[str], b: Optional[str]) -> int:
+    """Days from ``a`` to ``b``; -1 when either is missing."""
     try:
-        return (_dt.date.fromisoformat(e["end"]) - _dt.date.fromisoformat(e["start"])).days
-    except Exception:   # noqa: BLE001
+        return (_dt.date.fromisoformat(str(b)) - _dt.date.fromisoformat(str(a))).days
+    except ValueError:
+        return -1
+
+
+def _rows(found: Dict[str, Dict[str, Any]], n: int) -> List[Dict[str, Any]]:
+    return [{"end": end, **found[end]} for end in sorted(found)[-n:]]
+
+
+def _annual(per: Dict[Period, Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Fiscal years only: a year-long period counts when an annual report carried it. (Some
+    10-Qs also report trailing twelve months, which are not fiscal years.)"""
+    return _rows({e: {"value": v["value"], "filed": v["filed"]} for (s, e), v in per.items()
+                  if 350 <= _gap(s, e) <= 380 and v["annual"]}, 4)
+
+
+def _quarterly(per: Dict[Period, Dict[str, Any]], additive: bool) -> List[Dict[str, Any]]:
+    """Reported quarters, plus the ones a company reports only inside a year-to-date figure:
+    cash flows after the first quarter, and every fourth quarter. ``derived`` marks those."""
+    out = {e: {"value": v["value"], "filed": v["filed"]} for (s, e), v in per.items()
+           if 80 <= _gap(s, e) <= 120}
+    if additive:
+        by_start: Dict[str, List[str]] = {}
+        for s, e in per:
+            if 80 <= _gap(s, e) <= 380:
+                by_start.setdefault(str(s), []).append(e)
+        for s, ends in by_start.items():
+            ends.sort()
+            for a, b in zip(ends, ends[1:]):
+                if b not in out and 80 <= _gap(a, b) <= 120:
+                    late, early = per[(s, b)], per[(s, a)]
+                    out[b] = {"value": late["value"] - early["value"],
+                              "filed": max(late["filed"], early["filed"]), "derived": True}
+    return _rows(out, 6)
+
+
+def _ttm(per: Dict[Period, Dict[str, Any]], annual: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Trailing twelve months: the last fiscal year, plus this year to date, less the same
+    stretch of last year. The fiscal year itself when nothing newer is out."""
+    if not annual:
         return None
+    fy = annual[-1]
+    ytd = [(s, e) for s, e in per if -3 <= _gap(fy["end"], s) <= 10 and s and _gap(s, e) >= 80
+           and s > fy["end"]]
+    if not ytd:
+        return {"end": fy["end"], "value": fy["value"]}
+    s1, e1 = max(ytd, key=lambda k: k[1])
+    prior = [k for k in per if 350 <= _gap(k[0], s1) <= 380 and 350 <= _gap(k[1], e1) <= 380]
+    if not prior:
+        return None
+    return {"end": e1, "value": fy["value"] + per[(s1, e1)]["value"] - per[prior[0]]["value"]}
 
 
-def _periods(rows: List[Dict[str, Any]], lo: int, hi: int, n: int) -> List[Dict[str, Any]]:
-    sel = [e for e in rows if (_days(e) or 0) >= lo and (_days(e) or 0) <= hi]
-    return [{"end": e["end"], "value": e["val"], "filed": str(e["filed"])[:10]}
-            for e in sel[-n:]]
+def _newest(options: List[List[Dict[str, Any]]]) -> List[Dict[str, Any]]:
+    """The option whose last period is newest; the first such on a tie."""
+    best: List[Dict[str, Any]] = []
+    for rows in options:
+        if rows and (not best or rows[-1]["end"] > best[-1]["end"]):
+            best = rows
+    return best
 
 
 def _yoy(per: List[Dict[str, Any]]) -> Optional[float]:
     """Latest period against the one ending about a year before it."""
-    if len(per) < 2:
-        return None
-    end = _dt.date.fromisoformat(per[-1]["end"])
     for p in reversed(per[:-1]):
-        gap = (end - _dt.date.fromisoformat(p["end"])).days
-        if 350 <= gap <= 380 and p["value"] and p["value"] > 0:
-            return round(float(per[-1]["value"]) / float(p["value"]) - 1.0, 4)
+        if 350 <= _gap(p["end"], per[-1]["end"]) <= 380 and p["value"] > 0:
+            return round(per[-1]["value"] / p["value"] - 1.0, 4)
     return None
 
 
 def fundamentals_from_facts(doc: Dict[str, Any], as_of: Any,
                             last_px: Optional[float]) -> Dict[str, Any]:
-    """Shape a SEC companyfacts document into the fundamentals the tool returns."""
+    """Shape a SEC companyfacts document into the fundamentals the tool returns. Only CURRENT
+    figures are shown: companies change tags, and the last value under an abandoned tag can be
+    ten years old. What is missing is named in ``not_current``. A ratio needs both of its
+    figures from the same period."""
     day = _dt.date.fromisoformat(str(as_of)[:10])
     out: Dict[str, Any] = {"entity": doc.get("entityName"), "source": "SEC XBRL companyfacts",
-                           "annual": {}, "quarterly": {}, "latest": {}, "derived": {}}
-    for label, concepts in _FLOW.items():
-        rows = _facts(doc, concepts, day)
-        ann, qtr = _periods(rows, 350, 380, 4), _periods(rows, 80, 100, 6)
-        if ann:
-            out["annual"][label] = ann
-        if qtr:
-            out["quarterly"][label] = qtr
-        g_a, g_q = _yoy(ann), _yoy(qtr)
-        if g_a is not None:
-            out["derived"][f"{label}_yoy_annual"] = g_a
-        if g_q is not None:
-            out["derived"][f"{label}_yoy_latest_quarter"] = g_q
-    for label, concepts in _STOCK.items():
-        rows = _facts(doc, concepts, day)
-        if rows:
-            out["latest"][label] = {"end": rows[-1]["end"], "value": rows[-1]["val"]}
-    shares = _facts(doc, ("EntityCommonStockSharesOutstanding",), day, taxonomy="dei")
-    if shares:
-        out["latest"]["shares_outstanding"] = {"end": shares[-1]["end"],
-                                               "value": shares[-1]["val"]}
-
-    def _last(label: str) -> Optional[float]:
-        v = out["annual"].get(label)
-        return float(v[-1]["value"]) if v else None
-
-    rev, ni, opi = _last("revenue"), _last("net_income"), _last("operating_income")
-    ocf, capex = _last("operating_cash_flow"), _last("capex")
+                           "annual": {}, "quarterly": {}, "ttm": {}, "latest": {},
+                           "derived": {}, "not_current": {}}
     d = out["derived"]
-    if rev and rev > 0:
-        if opi is not None:
-            d["operating_margin_fy"] = round(opi / rev, 4)
-        if ni is not None:
-            d["net_margin_fy"] = round(ni / rev, 4)
-    if ocf is not None and capex is not None:
-        d["free_cash_flow_fy"] = ocf - capex
-    sh = (out["latest"].get("shares_outstanding") or {}).get("value")
-    if sh and last_px:
-        cap = float(sh) * float(last_px)
-        d["market_cap"] = round(cap)
-        if ni and ni > 0:
-            d["price_to_earnings_fy"] = round(cap / ni, 2)
-        if rev and rev > 0:
-            d["price_to_sales_fy"] = round(cap / rev, 2)
-        if d.get("free_cash_flow_fy") and d["free_cash_flow_fy"] > 0:
-            d["fcf_yield_fy"] = round(d["free_cash_flow_fy"] / cap, 4)
-    out["notes"] = ("Valuation uses the latest FISCAL-YEAR figures and the share count "
-                    "on the latest filing cover; a split, buyback or issue since then "
-                    "makes market_cap approximate. Fourth quarters are not reported "
-                    "separately, so the quarterly rows skip them.")
+
+    def keep(block: str, label: str, rows: List[Dict[str, Any]], max_age: int) -> bool:
+        if rows and _gap(rows[-1]["end"], str(day)) <= max_age:
+            return True
+        out["not_current"][f"{block} {label}"] = (
+            f"last reported for {rows[-1]['end']}" if rows else "not reported under the tags we read")
+        return False
+
+    for label, concepts in _FLOW.items():
+        per = [_periods(doc, c, day) for c in concepts]
+        additive = label != "eps_diluted"
+        years = [_annual(p) for p in per]
+        ann, qtr = _newest(years), _newest([_quarterly(p, additive) for p in per])
+        if keep("annual", label, ann, MAX_AGE_ANNUAL):
+            out["annual"][label] = ann
+            if (g := _yoy(ann)) is not None:
+                d[f"{label}_yoy_annual"] = g
+        if keep("quarterly", label, qtr, MAX_AGE_QUARTER):
+            out["quarterly"][label] = qtr
+            if (g := _yoy(qtr)) is not None:
+                d[f"{label}_yoy_latest_quarter"] = g
+        if additive:
+            t = _newest([[x] for p, y in zip(per, years) if (x := _ttm(p, y))])
+            if t and _gap(t[-1]["end"], str(day)) <= MAX_AGE_QUARTER:
+                out["ttm"][label] = t[-1]
+
+    def stock(label: str, concepts: tuple, taxonomy: str = "us-gaap") -> Optional[Dict[str, Any]]:
+        rows = _newest([_rows({e: {"value": v["value"]} for (s, e), v in
+                               _periods(doc, c, day, taxonomy).items() if s is None}, 1)
+                        for c in concepts])
+        return rows[-1] if keep("latest", label, rows, MAX_AGE_QUARTER) else None
+
+    for label, concepts in _STOCK.items():
+        if (got := stock(label, concepts)) is not None:
+            out["latest"][label] = got
+    shares = stock("shares_outstanding", ("EntityCommonStockSharesOutstanding",), "dei")
+    if shares is None:        # several share classes: the cover count is not in this feed
+        rows = _quarterly(_periods(doc, _DILUTED[0], day), additive=False)
+        if rows and _gap(rows[-1]["end"], str(day)) <= MAX_AGE_QUARTER:
+            shares = {"end": rows[-1]["end"], "value": rows[-1]["value"],
+                      "basis": "average diluted shares of the last reported quarter"}
+            out["not_current"].pop("latest shares_outstanding")
+    if shares:
+        out["latest"]["shares_outstanding"] = shares
+
+    def same(basis: str, *labels: str) -> Optional[List[float]]:
+        """The labels' values on one basis, or None unless they all end on the same day."""
+        got = [out["ttm"].get(x) if basis == "ttm" else (out["annual"].get(x) or [None])[-1]
+               for x in labels]
+        if any(g is None for g in got) or len({g["end"] for g in got}) != 1:
+            return None
+        return [g["value"] for g in got]
+
+    for b in ("ttm", "fy"):
+        for name, label in (("operating_margin", "operating_income"), ("net_margin", "net_income")):
+            v = same(b, label, "revenue")
+            if v and v[1] > 0:
+                d[f"{name}_{b}"] = round(v[0] / v[1], 4)
+        v = same(b, "operating_cash_flow", "capex")
+        if v:
+            d[f"free_cash_flow_{b}"] = v[0] - v[1]
+
+    if shares and last_px:
+        cap = shares["value"] * float(last_px)
+        ratios: Dict[str, float] = {}
+        for label, name in (("net_income", "price_to_earnings"), ("revenue", "price_to_sales")):
+            for b in ("ttm", "fy"):
+                v = same(b, label)
+                if v:            # the newest basis decides: a trailing loss has no P/E,
+                    if v[0] > 0:  # and last year's profit must not stand in for it
+                        ratios[f"{name}_{b}"] = round(cap / v[0], 2)
+                    break
+        # a count for another share class (Berkshire's is in A shares) gives a market cap
+        # hundreds of times too small
+        if any(v < (1.0 if k.startswith("price_to_earnings") else 0.02) for k, v in ratios.items()):
+            out["not_current"]["market_cap"] = "the share count on file is for another share class"
+        else:
+            d["market_cap"] = round(cap)
+            d.update(ratios)
+            for b in ("ttm", "fy"):
+                if f"free_cash_flow_{b}" in d:
+                    d[f"fcf_yield_{b}"] = round(d[f"free_cash_flow_{b}"] / cap, 4)
+                    break
+    out["notes"] = ("ttm = trailing twelve months, fy = last fiscal year. A quarter marked "
+                    "derived is the difference of two year-to-date figures. not_current names "
+                    "what this company does not report under the tags we read: treat it as "
+                    "unknown, not as zero. A split, buyback or issue since the last filing "
+                    "makes market_cap approximate, and per-share figures from before a split "
+                    "stay on the old basis until the company refiles them. Fourth-quarter "
+                    "eps is not reported.")
     if not out["annual"] and not out["quarterly"]:
-        return {"error": "no XBRL fundamentals on file for this registrant "
+        return {"error": "no current XBRL fundamentals on file for this registrant "
                          "(an ETF, a foreign filer, or a very recent listing)"}
     return out
 

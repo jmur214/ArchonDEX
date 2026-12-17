@@ -877,6 +877,11 @@ CADENCE_CLAIMS: Dict[str, str] = {
                                       "the trading census (canonical verdict), not this one",
     "paper_trader/sleeve_constructor.py": "exempt: pure constructor — emits weights on demand, "
                                           "holds no forward record; the BOOKS it feeds are clocked",
+    # T-443: "daily" and "weekly" name the desk's two kinds of call, not a schedule.
+    "intelligence/pm_desk/pm_book.py": "exempt: the PM desk is NOT scheduled — it runs by hand "
+        "(scripts/run_pm_desk.py); scheduling it must add a clock here (T-443)",
+    "intelligence/pm_desk/pm_service.py": "exempt: as pm_book — run by hand, no schedule (T-443)",
+    "intelligence/pm_desk/pm_tools.py": "exempt: as pm_book — run by hand, no schedule (T-443)",
     "paper_trader/offense_sso_constructor.py": "exempt: pure constructor, as sleeve_constructor; "
                                                "acct-2 fleet record is clocked in its own container",
     "paper_trader/econ_health.py": "exempt: read-only diagnostic over other artifacts; it "

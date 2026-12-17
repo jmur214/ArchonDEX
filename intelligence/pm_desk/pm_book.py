@@ -360,7 +360,8 @@ def stamp_entries(positions: List[Dict[str, Any]], *, prev_call: Optional[Dict[s
     (and not stopped) keeps its reference; a new name gets the close at ``as_of``.
     Returns (kept, rejected): a name that cannot be priced, or that is inside the
     post-stop cool-off (``blocked``), is REJECTED with a reason — its weight becomes
-    cash; it is never entered blind."""
+    cash; it is never entered blind. A new name must have traded ON ``as_of``: the last close
+    of a company that stopped trading weeks ago is not a price it can be bought at."""
     prev = {str(p["symbol"]).upper(): p for p in (prev_call or {}).get("positions", []) or []}
     kept: List[Dict[str, Any]] = []
     rejected: List[Dict[str, Any]] = []
@@ -376,8 +377,9 @@ def stamp_entries(positions: List[Dict[str, Any]], *, prev_call: Optional[Dict[s
             p = {**p, "entry_ref_price": old.get("entry_ref_price"),
                  "entry_ref_date": old.get("entry_ref_date")}
         else:
-            px = last_close(closes.get(sym), as_of)
-            if px is None:
+            series = closes.get(sym)
+            px = last_close(series, as_of)
+            if px is None or pd.Timestamp(str(as_of)[:10]) not in series.dropna().index:
                 rejected.append({"symbol": sym, "reason": "no_price_at_as_of"})
                 continue
             p = {**p, "entry_ref_price": round(px, 4), "entry_ref_date": str(as_of)[:10]}
