@@ -1062,6 +1062,20 @@ then LOW. Within each severity, list newest at the top.
 
 ### MEDIUM
 
+### [MEDIUM] The AI analyst's ticker news crashed on every cloud run, and only the model was told (T-442, 2026-12-16; found by the director while checking an unmerged cloud branch)
+- Engine: paper path and intelligence — `intelligence/analyst/context_builder.py` (`_news_section`).
+- Description: `row.get("symbols") or ...` raises on the numpy array a parquet panel returns when an article names two or more companies. The section has read `news_error:ValueError` since the cloud first loaded a news month; 95 of 95 constrained notes complain of it. The run's log never said so. Behind the crash, the cap kept the oldest items on file. The analyst's broad headline tape was not affected.
+- Status: FIXED on branch `t442-analyst-news`; not merged, not deployed. Account 3 trades on these notes, so the deploy is the user's.
+- LEFT OPEN: Alpaca's news supplier changed from Benzinga to Fiscal.ai (complete on 2026-11-16). No article since names SPY, AGG or GLD, so the repaired section is empty today. Any study of news counts or novelty must treat that date as a break.
+- LESSON: the August repair had a pre-stated pass mark for exactly this and nobody read it. A pre-stated check needs a date and an owner.
+
+### [MEDIUM] One fiscal quarter can split into two rows in the SimFin panel, so "four rows back" is not a year and some balance sheets are never read (T-439, 2026-12-16; the lag raised by the T-437 review, the cause found by the census)
+- Engine: data manager and Engine A — `engines/data_manager/fundamentals/simfin_adapter.py` (`build_panel`, `compute_factors`), `engines/engine_a_alpha/edges/_fundamentals_helpers.py` (`ttm_sum`).
+- Description: `build_panel` joins the three statements on the report date, and SimFin rounds that date differently per statement. 64 quarters (43 companies) split into two rows. `asset_growth` uses `shift(4)`, so those companies' growth is taken over 7 to 11 months: 67 published values wrong, 62 missing, 27 without basis, against 37,215 right. 62 balance sheets have no publish date and no edge can see them (ADBE, COST, DIS in the production book). `ttm_sum` takes the last four PUBLISHED quarters, so a late filing breaks it (54 of 40,449 windows). A twice-a-year filer would double its trailing earnings; none exists in the panel today.
+- Reach: four active edges (`accruals_inv_asset_growth_v1`, `accruals_inv_sloan_v1`, `value_earnings_yield_v1`, `value_book_to_market_v1`). It replaces 0.2 % of the asset-growth edge's S&P 500 picks and 0.4 % on the production book.
+- Status: PROPOSED, not applied; the user decides. Fix: join on the fiscal quarter, lag and sum by fiscal quarter, refuse any period that is not Q1–Q4, count every blank. It changes a pinned file, so it belongs in the next planned re-pin. `docs/Measurements/2026-12/fundamentals_lag_census_t439_2026_12_16.md`.
+- Also seen: 17 rows in 6 companies (AY, JUPW, LAND, SNCE, TELL, TRKA) carry a publish date more than 60 days before their own quarter ended, so a backtest could read them early. None is in the production book.
+
 ### [MEDIUM 2026-06-04 by engine-auditor] Engine B defensive-capability surface is doc-buried — living docs omit ≥4 crisis/de-gross paths that Path B needs to find
 - Engine: B
 - First flagged: 2026-06-04
