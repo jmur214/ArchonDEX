@@ -69,6 +69,9 @@ def test_after_month_three_means_three_calendar_months():
                             ("2026-11-30", "2027-02-28", "2027-03-01")):
         rows = _rows((start, 1.0, 1.0), (end, 0.84, 1.0), (nxt, 0.9, 1.0))
         assert fl.judge(rows, RULES, today="2027-05-10").since == end
+    # from 07-31, three months are over on 10-31; October's last session was the 30th
+    rows = _rows(("2026-07-31", 1.0, 1.0), ("2026-10-30", 0.80, 1.0), ("2026-11-02", 0.9, 1.0))
+    assert fl.judge(rows, RULES, today="2026-11-03").state == fl.RUNNING
     rows = _rows(("2027-02-01", 1.0, 1.0), ("2027-04-30", 0.80, 1.0), ("2027-05-03", 0.9, 1.0))
     assert fl.judge(rows, RULES, today="2027-05-10").state == fl.RUNNING
 
@@ -107,9 +110,9 @@ def test_a_fall_from_the_peak_pauses_until_a_person_reviews_it():
 
 def test_a_review_starts_the_peak_again_and_a_second_fall_pauses_again():
     rows = _rows(("2027-01-04", 2.0, 1.0), ("2027-01-05", 1.4, 1.0), ("2027-01-06", 1.3, 1.0),
-                 ("2027-01-07", 1.25, 1.0), ("2027-01-08", 0.97, 1.0))
+                 ("2027-01-07", 1.04, 1.0), ("2027-01-08", 0.97, 1.0))
     rules = {**RULES, "drawdown_reviews": ["2027-01-06"]}
-    assert fl.pauses(rows[:4], rules) == [("2027-01-05", "2027-01-06")]     # 1.25 of 1.30
+    assert fl.pauses(rows[:4], rules) == [("2027-01-05", "2027-01-06")]     # 1.04 of 1.30
     assert fl.pauses(rows, rules) == [("2027-01-05", "2027-01-06"), ("2027-01-08", None)]
     # a review written before the fall lifts nothing
     assert fl.pauses(rows, {**RULES, "drawdown_reviews": ["2027-01-04"]}) == [("2027-01-05", None)]
@@ -554,10 +557,12 @@ def test_a_call_that_cannot_be_saved_first_is_not_made(root):
     got, sess, _ = _day(root, replies=[], cloud=_Cloud(root, not_saved=["x"]))
     assert sess.bodies == [] and got["call"] == "skipped:cannot_save_before_paying"
     assert _ledger(root) == [9.0, -9.0] and "NOT saved" in got["problems"][-1]
+    _day(root, replies=[], cloud=_Cloud(root, not_saved=["x"]))
     got, sess, _ = _day(root)                                # nothing was paid: it may try again
     assert got["call"] == "ok"
     raw = [json.loads(p.read_text()) for p in sorted((root / "data/intel/pm_desk/raw").glob("*"))]
-    assert sorted((r["attempt"], r["stopped"]) for r in raw) == [(1, "not_saved"), (2, "end_turn")]
+    assert sorted((r["attempt"], r["stopped"]) for r in raw) == [
+        (1, "not_saved"), (2, "not_saved"), (3, "end_turn")]
 
 
 def test_a_run_killed_during_the_call_leaves_the_attempt_and_its_ceiling_on_the_books(root):
@@ -671,6 +676,80 @@ def test_a_stop_that_the_next_days_prices_do_not_confirm_is_not_a_stop(root):
     assert row["book_first"] < 0.8 and row["book"] == pytest.approx(1, abs=0.02)
 
 
+def test_on_a_halted_session_nothing_trades_but_stops():
+    """Halted after the first date, up to and including the second."""
+    from intelligence.pm_desk import pm_book
+    closes = {"SPY": d._series(400.0, 0.0, DAYS), "A": d._series(50.0, 0.0, DAYS),
+              "B": d._series(50.0, 0.0, DAYS), "C": d._series(50.0, 0.0, DAYS)}
+    closes["C"] = closes["C"].copy()
+    closes["C"]["2026-12-02":] *= 0.5                         # through its stop
+
+    def call(day, *syms):
+        return {"as_of": day, "positions": [{**d._pos(s, 0.2), "entry_ref_date": day} for s in syms]}
+    calls = [call("2026-11-30", "A", "C"), call("2026-12-01", "B", "C")]      # swap A for B on 12-02
+
+    def held(upto, halted):
+        return {p["symbol"] for p in pm_book.replay(calls, closes, upto=upto, halted=halted).positions}
+    assert held("2026-12-02", [("2026-12-01", None)]) == {"A", "C"}           # the swap waits
+    assert held("2026-12-03", [("2026-12-01", None)]) == {"A"}                # the stop does not
+    assert held("2026-12-02", [("2026-12-02", None)]) == {"B", "C"}           # that day had traded
+    assert held("2026-12-03", [("2026-12-01", "2026-12-03")]) == {"A"}        # the review's own day
+    assert held("2026-12-04", [("2026-12-01", "2026-12-03")]) == {"B"}
+
+
+def _fall_then_drift():
+    """Two names halve and worse on 12-01; the third runs up on 12-02 and gives most of it
+    back on 12-03. A desk that is not paused trims the third at the top."""
+    closes = _crash()
+    closes["S37"] = closes["S37"].copy()
+    closes["S37"]["2026-12-02":] *= 1.6
+    closes["S37"]["2026-12-03":] *= 0.7
+    return closes
+
+
+def _nav(root, closes, upto, halted):
+    from intelligence.pm_desk import pm_book
+    calls, _ = pm_service.load_calls(str(root / "data/intel/pm_desk/calls"))
+    return float(pm_book.replay(calls, closes, upto=upto, halted=halted).nav.iloc[-1])
+
+
+def test_every_reader_of_the_record_applies_its_pauses(root):
+    from scripts import run_pm_desk as desk
+    from scripts import run_rule_book as rule
+    _rules(root, peak_drawdown=0.2)
+    closes, three = _fall_then_drift(), [_book("S39", "S38", "S37")] * 2
+    _day(root, closes=closes, replies=list(three))
+    _day(root, now=_later(1), closes=closes, replies=list(three))
+    for n in (2, 3, 4):
+        got, _, _ = _day(root, now=_later(n), closes=closes, replies=[])
+        assert got["status"] == fl.PAUSED
+    halted = [("2026-12-01", None)]
+    paused, traded = (_nav(root, closes, "2026-12-03", h) for h in (halted, ()))
+    assert abs(paused - traded) > 0.01                        # the pause matters here
+    assert _rec(root)[-1]["book"] == pytest.approx(paused, abs=1e-6)
+    seen = _upto(closes, _later(4))
+    assert desk.report(root, closes=seen, out=lambda *_: None)["book_return"] == pytest.approx(
+        paused - 1, abs=1e-4)
+    assert rule.compare(root, closes=seen, out=lambda *_: None)["desk"] == pytest.approx(
+        paused - 1, abs=1e-4)
+    # and so does the model, shown its own record in the first call after the review
+    _rules(root, peak_drawdown=0.2, drawdown_reviews=["2026-12-03"])
+    got, sess, _ = _day(root, now=_later(4), closes=closes, replies=[_book("S01"), _book("S01")])
+    shown = json.loads(sess.bodies[0]["messages"][0]["content"])["book"]["summary"]
+    assert got["status"] == fl.RUNNING and shown["book_return"] == pytest.approx(paused - 1, abs=1e-4)
+
+
+def test_every_reader_of_the_record_carries_a_settled_holding_at_its_worth(root):
+    from scripts import run_pm_desk as desk
+    _day(root)
+    _day(root, now=_later(1))
+    cfg = json.loads((root / "config/pm_desk.json").read_text())
+    cfg["forward_run"]["settled"] = {"s39": {"date": "2026-12-01", "price": 2 * float(_prices()["S39"]["2026-11-30"])}}
+    _config(root, **cfg)
+    closes = _shift(_upto(_prices(), _later(2)), ["S39"])
+    assert desk.report(root, closes=closes, out=lambda *_: None)["book_return"] == pytest.approx(0.2, abs=0.01)
+
+
 def test_a_paused_desk_buys_nothing_until_the_session_after_the_review(root):
     _rules(root, peak_drawdown=0.2)
     _day(root, replies=[_book("S39", "S38", "S37"), _book("S39", "S38", "S37")])
@@ -689,23 +768,20 @@ def test_a_paused_desk_buys_nothing_until_the_session_after_the_review(root):
 
 
 def test_a_pause_that_begins_in_a_session_without_a_run_stops_what_came_after_it(root):
-    """12-02 crashes while the machine is down. The filled-in rows hold the pause, so the
-    call in force may not re-balance into the fall on 12-03."""
+    """12-01 crashes while the machine is down. The filled-in rows hold the pause, so the
+    call in force may not trade on 12-02 or 12-03."""
     _rules(root, peak_drawdown=0.2)
-    _day(root)
-    _day(root, now=_later(1))
-    closes = _crash("2026-12-01", 0.4)
+    closes = _fall_then_drift()
+    for n in (0, 1):
+        _day(root, now=_later(n), closes=closes, replies=[_book("S39", "S38", "S37")] * 2)
     got, sess, _ = _day(root, now=_later(4), closes=closes, replies=[])
     rows = _rec(root)
     assert [r["call"] for r in rows[2:]] == [step.NO_RUN, step.NO_RUN, "skipped:paused"]
     assert [r.get("filled") for r in rows[2:]] == [True, True, None]
     assert any("2 session(s) without a run" in p for p in got["problems"])
-    from intelligence.pm_desk import pm_book
-    calls, _ = pm_service.load_calls(str(root / "data/intel/pm_desk/calls"))
-    by_hand = pm_book.replay(calls, closes, upto="2026-12-03", halted=fl.pauses(rows, {
-        "peak_drawdown": 0.2}))
     assert fl.pauses(rows, {"peak_drawdown": 0.2}) == [("2026-12-01", None)]
-    assert rows[-1]["book"] == pytest.approx(float(by_hand.nav.iloc[-1]), abs=1e-6)
+    assert rows[-1]["book"] == pytest.approx(
+        _nav(root, closes, "2026-12-03", [("2026-12-01", None)]), abs=1e-6)
 
 
 def test_the_window_ends_the_desk(root):

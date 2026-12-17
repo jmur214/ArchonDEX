@@ -25,7 +25,7 @@ import datetime as dt
 import json
 import sys
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -37,6 +37,7 @@ if str(ROOT) not in sys.path:
 from intelligence.analyst.cost_governor import CostGovernor, GovernorConfig  # noqa: E402
 from intelligence.pm_desk import pm_book, pm_service  # noqa: E402
 from intelligence.pm_desk.pm_adapter import HARD_COST  # noqa: E402
+from paper_trader.pm_desk_step import as_recorded  # noqa: E402
 from intelligence.pm_desk.pm_tools import (  # noqa: E402
     PMData, build_pm_tools, make_cik_of, make_news_fn, unavailable_tools)
 
@@ -179,12 +180,10 @@ def run(root: Path = ROOT, *, as_of: Optional[str] = None, mode: str = "auto",
         make_call: bool = False, client: Any = None, closes: Optional[Dict] = None,
         session: Any = None, sec_get_json: Optional[Callable] = None,
         universe: Optional[List[str]] = None, now: Optional[dt.datetime] = None,
-        halted: Sequence[Tuple[str, Optional[str]]] = (),
         save: Optional[Callable[[], bool]] = None,
         out=print) -> Dict[str, Any]:
-    """One desk run. Returns a small status dict; never places an order. ``halted`` is the
-    record's pauses (pm_book.replay); ``save`` puts the attempt and its ceiling outside this
-    machine before the model is called."""
+    """One desk run. Returns a small status dict; never places an order. ``save`` puts the
+    attempt and its ceiling outside this machine before the model is called."""
     root = Path(root)
     cfg = load_config(root)
     settings = json.loads((root / LLM_SETTINGS_REL).read_text())
@@ -229,6 +228,7 @@ def run(root: Path = ROOT, *, as_of: Optional[str] = None, mode: str = "auto",
 
     prior = [c for c in calls if c["as_of"] < as_of]
     prev_call = prior[-1] if prior else None
+    closes, halted = as_recorded(root, cfg, closes)
     try:
         book = pm_book.replay(prior, closes, upto=as_of, benchmark=cfg["benchmark"],
                               halted=halted)
@@ -356,9 +356,9 @@ def report(root: Path = ROOT, *, client: Any = None, closes: Optional[Dict] = No
         closes = fetch_panel(client, sorted(called_symbols(calls) | {cfg["benchmark"]}),
                              before=today, lookback_days=panel_lookback_days(calls, today))
     upto = str(closes[cfg["benchmark"]].index[-1].date())
-    from paper_trader.pm_desk_step import halts
+    closes, halted = as_recorded(root, cfg, closes)
     book = pm_book.replay(calls, closes, upto=upto, benchmark=cfg["benchmark"],
-                          halted=halts(root, cfg))
+                          halted=halted)
     s = book.summary()
     out(f"PM-DESK RECORD through {upto}: {s}")
     out("  Plain returns, replayed from the filed calls with 5 bps turnover cost. Too short "

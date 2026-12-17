@@ -78,9 +78,19 @@ def _save(root: Path, rec: Dict[str, Any]) -> None:
     tmp.replace(p)
 
 
-def halts(root: Path, cfg: Dict[str, Any]) -> List[Tuple[str, Optional[str]]]:
-    """The record's pauses so far: on those sessions the replay buys nothing."""
-    return fl.pauses(load_record(root)["days"], cfg["forward_run"]["stops"])
+def as_recorded(root: Any, cfg: Dict[str, Any], closes: Dict[str, Any]
+                ) -> Tuple[Dict[str, Any], List[Tuple[str, Optional[str]]]]:
+    """(closes, halted) for ``pm_book.replay`` of the DESK's calls, for every reader of the
+    record: holdings a person settled carry their last worth, and nothing is bought while the
+    record's own rules had paused it. A replay without both is not the record."""
+    run_cfg = cfg.get("forward_run") or {}
+    return (settle(closes, settled(cfg), cfg["benchmark"]),
+            fl.pauses(load_record(Path(root))["days"], run_cfg.get("stops") or {}))
+
+
+def settled(cfg: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+    got = (cfg.get("forward_run") or {}).get("settled") or {}
+    return {str(s).upper(): end for s, end in got.items()}
 
 
 def _spent(ledger: Path) -> float:
@@ -154,12 +164,12 @@ def check_held(held: List[str], closes: Dict[str, Any], upto: str) -> None:
                                f"looks like an unadjusted split; the row waits one day")
 
 
-def settle(closes: Dict[str, Any], settled: Dict[str, Dict[str, Any]], bench: str) -> Dict[str, Any]:
+def settle(closes: Dict[str, Any], ends: Dict[str, Dict[str, Any]], bench: str) -> Dict[str, Any]:
     """A name whose prices have ended (bought out, delisted) is worth what a person wrote down
     for it, from that date on. Without this the desk would stand still for good."""
     import pandas as pd
     out = dict(closes)
-    for sym, end in settled.items():
+    for sym, end in ends.items():
         day, days, old = pd.Timestamp(end["date"]), closes[bench].dropna().index, closes.get(sym)
         tail = pd.Series(float(end["price"]), index=days[days >= day])
         out[sym] = tail if old is None else pd.concat([old[old.index < day], tail])
@@ -281,8 +291,8 @@ def _run(root: Path, cfg: Dict[str, Any], block: Dict[str, Any], *, now, client,
     # 2. one price panel
     if universe is None:
         universe = desk.resolve_universe(cfg, root, today)
-    settled = {str(s).upper(): end for s, end in (run_cfg.get("settled") or {}).items()}
-    universe = [s for s in universe if s not in settled]     # so the next call must sell it
+    ends = settled(cfg)
+    universe = [s for s in universe if s not in ends]        # so the next call must sell it
     if closes is None:
         called = desk.called_symbols(desk_calls) | desk.called_symbols(rule_calls)
         closes = desk.fetch_panel(
@@ -290,11 +300,11 @@ def _run(root: Path, cfg: Dict[str, Any], block: Dict[str, Any], *, now, client,
             lookback_days=max(rule.PANEL_DAYS,
                               desk.panel_lookback_days(desk_calls + rule_calls, today)))
     upto = check_panel(closes, universe, bench, today)
-    closes = settle(closes, settled, bench)
+    closes = settle(closes, ends, bench)
     block["as_of"] = upto
 
     def trading(book: Any) -> List[str]:
-        return [p["symbol"] for p in book.positions if p["symbol"] not in settled]
+        return [p["symbol"] for p in book.positions if p["symbol"] not in ends]
 
     def write_row() -> None:
         """Value both books and write the session's row. A call dated ``upto`` starts on the
@@ -355,8 +365,7 @@ def _run(root: Path, cfg: Dict[str, Any], block: Dict[str, Any], *, now, client,
     else:
         try:
             st = desk.run(root, make_call=True, closes=closes, universe=universe, now=utc,
-                          session=session, sec_get_json=sec_get_json, out=out, save=save,
-                          halted=fl.pauses(rows, stops))
+                          session=session, sec_get_json=sec_get_json, out=out, save=save)
         except Exception as e:   # noqa: BLE001 — the day's row and the save still follow
             st = {"status": f"error:{type(e).__name__}"}
             problems.append(f"desk: raised {type(e).__name__}: {str(e)[:120]}")

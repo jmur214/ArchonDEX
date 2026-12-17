@@ -30,6 +30,7 @@ if str(ROOT) not in sys.path:
 
 from intelligence.pm_desk import pm_book, pm_service  # noqa: E402
 from intelligence.rule_book import rule_book as rb  # noqa: E402
+from paper_trader.pm_desk_step import as_recorded  # noqa: E402
 from scripts import run_pm_desk as desk  # noqa: E402
 
 CONFIG_REL = "config/rule_book.json"
@@ -140,8 +141,9 @@ def compare(root: Path = ROOT, *, client: Any = None, closes: Optional[Dict] = N
         closes = _panel(cfg, root, rule_calls + desk_calls, [], today, client)
     bench = cfg["benchmark"]
     upto = str(closes[bench].dropna().index[-1].date())
+    closes, halted = as_recorded(root, desk_cfg, closes)
     books = {
-        "desk": pm_book.replay(desk_calls, closes, upto=upto, benchmark=bench),
+        "desk": pm_book.replay(desk_calls, closes, upto=upto, benchmark=bench, halted=halted),
         "rule_book": pm_book.replay(rule_calls, closes, upto=upto, benchmark=bench,
                                     band=rb.BAND, max_age_days=rb.MAX_CALL_AGE_DAYS)}
     since = max(b.nav.index[0] for b in books.values())

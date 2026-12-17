@@ -2411,7 +2411,9 @@ using read-only tools (price screen and statistics, SEC XBRL fundamentals, filin
 its own record). Code `intelligence/pm_desk/`; config `config/pm_desk.json`; prompt
 `config/prompts/pm/pm_v1.md`; scorecard `docs/Sources/prereg_pm_desk_scorecard_2026-12-07.md`.
 
-No command here places an order, and no scheduled job runs the desk. `--call` needs
+No command here places an order. Account 1's daily run has a slot for the desk
+(`paper_trader/pm_desk_step.py`, T-450), switched OFF by `enabled` in `config/pm_desk.json`;
+see "The desk in the daily run" below. `--call` needs
 `ANTHROPIC_API_KEY`, the paper data keys (prices), and the S&P 500 membership file
 (`data/universe/sp500_membership_pit.parquet`; without it the run refuses rather than fall back
 to the ETF list). It files `data/intel/pm_desk/calls/call_<as_of>.json` (one per date, never
@@ -2438,8 +2440,27 @@ exit code 1 for the `error:*` ones:
 - `skipped:attempts_exhausted(n)` — the date already has `limits.max_attempts_per_as_of` (2)
   paid attempts that filed nothing. Each attempt keeps its own raw reply
   (`pm_raw_<as_of>.json`, then `pm_raw_<as_of>.2.json`).
+- `skipped:too_late_for_todays_close` — `--call` on a weekday after 12:30 New York time. The
+  record buys at that day's close, so a later call could know it.
 One call's own spend is bounded by `budget.max_cost_usd` in `config/pm_desk.json` ($6 a weekly
-review, $2 a daily check): past it the model is told to answer with what it has.
+review, $2 a daily check): past it the model is told to answer with what it has, and past 1.5
+times it nothing more is sent. That 1.5 times ($9, $3) is booked on the ledger before the call
+and checked against the month; what was not spent is given back on a second line.
+
+### The desk in the daily run (T-450, switched off)
+
+The step prints one `13. PM-DESK` line and reports into the source register. Its files are its
+own (`PM_DESK_STATE` in `paper_trader/cloud_state.py`): loaded and saved by the step, only when
+the desk is on, so no other account and no trading verdict depends on them. The record is
+`data/state/pm_desk_record.json`, one row a session; the census clock is `pm_desk_rolled`.
+What a person does, all in `config/pm_desk.json` under `forward_run` (a deploy each time):
+- `stops.drawdown_reviews` — add the date of the written review to end a pause.
+- `settled` — `{"XYZ": {"date": "2027-03-01", "price": 41.5}}` when a holding stops trading. Until
+  then the step says `error:held_name_unpriced` every day and the desk stands still.
+- `reads[].done` — the path of the write-up, which silences that read's daily reminder.
+Other lines: `error:state_not_loaded` / `error:state_incomplete` (files missing or not fitting
+together: look in S3 before anything else), `error:prices`, `error:split_suspected` (waits one day).
+
 
 ## Rule book — the PM desk's no-model control (added 2026-12-07, NOT deployed)
 
