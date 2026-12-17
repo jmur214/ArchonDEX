@@ -81,3 +81,14 @@ No outcome on this card authorises real money. That is a separate decision of th
 Amended 2026-12-07, before any call was filed (so no cohort boundary): the three sentences on forward-only filing, the fail-closed replay and the funded rebalance in "The record", and known limit 6, were added after an independent review of the code. Nothing in the reads, the decision table or the stop conditions changed.
 
 Amended 2026-12-16, before any call was filed (so no cohort boundary; cohort 1 starts on the corrected tools): the free dry run on real filings showed the `fundamentals` tool presenting abandoned figures as current and mixing years in its ratios. It now shows current figures only, names what is missing, and adds trailing twelve months; so in known limit 3, fourth quarters ARE broken out (except earnings per share) and valuation uses the trailing year where the filings allow it. A company without a close on the call's own date is no longer offered and cannot be bought. Nothing in the reads, the decision table or the stop conditions changed.
+
+## The mechanics test, declared before it is made (2026-12-16, 22:15 CT)
+
+The owner approved one paid call by hand on 2026-12-16, with a $6 limit. It is a test of the machinery and is **outside the record**. Written down before the call, so that its result cannot decide how it is counted:
+
+- **It is not cohort 1, and it is not a filed call of this scorecard.** It runs in a stand-alone folder, not in the repository's `data/`, and its portfolio is never replayed, never traded and never quoted as performance, whether it later looks good or bad. Cohort 1 starts with the first call filed once a paper account and a daily clock are in place.
+- **Configuration:** the frozen one above, unchanged, as a weekly review for the last completed session (2026-12-16), on the stock list the paper image carries today. The refreshed list (T-446) waits for the owner.
+- **One paid attempt.** If it files nothing, the cause is reported and any second attempt is a new question to the owner.
+- **It passes when all of these hold:** (1) the status is `ok` and one call file is written that loads again without an error; (2) the trace shows at least 5 different tools used, `fundamentals` and `filings` among them, each returning data for a named stock; (3) the newest headline in a `news` result is dated within two days of the call; (4) the spend ledger and the raw archive show the same cost, and it is under $6; (5) every position is inside the universe, priced on the call's date, at or under 20 %, with a stop, a review date and an invalidation; (6) the order plan for a $100,000 account matches the call's weights to within one share a name, and nothing is sent.
+- **What it can change:** faults in the machinery are fixed before cohort 1, with a note here. The prompt is not tuned to the portfolio this call happens to pick.
+- **Trials consumed: 0.** No performance number is computed from it.
