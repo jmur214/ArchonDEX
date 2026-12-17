@@ -38,7 +38,7 @@ from intelligence.analyst.cost_governor import CostGovernor
 from intelligence.pm_desk import pm_book
 from intelligence.pm_desk.pm_schema import (
     MAX_POSITIONS, MAX_STOP, MAX_WEIGHT, MIN_STOP, validate_portfolio_call)
-from intelligence.pm_desk.pm_tools import _FULL_KEYS, _row, unavailable_tools
+from intelligence.pm_desk.pm_tools import _FULL_KEYS, _row, one_spelling, unavailable_tools
 
 DAILY_MAX_TURNOVER = 0.30
 MAX_REJECTED_WEIGHT_SHARE = 0.5
@@ -108,6 +108,60 @@ def build_pm_bundle(*, as_of: str, mode: str, data, tools, prev_call: Optional[d
     return _scrub(bundle)
 
 
+# ── what the prompt requires before a name goes into the book ──────────────────
+REQUIRED_READS = ("price_stats", "fundamentals", "filings", "news")
+
+
+def research_gaps(symbols: List[str], tools, *, prev_call: Optional[dict],
+                  funds=frozenset()) -> Dict[str, List[str]]:
+    """{new name: the required reads that were not made}, over the tools this run offered. The prompt says to read a name's
+    prices, fundamentals, filings and news before it goes into the book; on the first paid
+    call (2026-12-16) the desk bought seven names and had read the filings of two. A name
+    already held needs no second introduction; a fund has no filings or fundamentals."""
+    read: Dict[str, set] = {t: set() for t in REQUIRED_READS}
+    for rec in tools.trace_dicts():
+        if rec.get("is_error") or rec.get("tool") not in read:
+            continue
+        inp = rec.get("input") if isinstance(rec.get("input"), dict) else {}
+        many = inp.get("tickers")
+        for s in [inp.get("ticker")] + (list(many) if isinstance(many, (list, tuple)) else [many]):
+            if s:
+                read[rec["tool"]].add(one_spelling(s))
+    held = {one_spelling(p["symbol"]) for p in (prev_call or {}).get("positions", []) or []}
+    offered = {t["name"] for t in tools.specs()}
+    gaps: Dict[str, List[str]] = {}
+    for s in symbols:
+        key = one_spelling(s)
+        if key in held:
+            continue
+        need = ("price_stats", "news") if s in funds else REQUIRED_READS
+        missing = [t for t in need if t in offered and key not in read[t]]
+        if missing:
+            gaps[s] = missing
+    return gaps
+
+
+def make_research_review(tools, *, prev_call: Optional[dict], funds=frozenset()) -> Callable:
+    """review(answer text) -> the one message the desk is sent back when its book holds new
+    names it has not read up on, or None. Never raises: an answer this cannot parse goes on
+    to the firewall, which refuses it by name."""
+    def review(text: str) -> Optional[str]:
+        try:
+            symbols = [str(p["symbol"]).upper().strip() for p in _loads_lenient(text)["positions"]]
+            gaps = research_gaps(symbols, tools, prev_call=prev_call, funds=funds)
+        except Exception:   # noqa: BLE001
+            return None
+        if not gaps:
+            return None
+        listed = "; ".join(f"{s}: {', '.join(t)}" for s, t in gaps.items())
+        return ("This book is not filed yet. Your instructions say to read a name's "
+                "price_stats, fundamentals, filings and news before it goes into the book. "
+                f"Not read so far: {listed}. Read what is missing for the names you want to "
+                "keep, or drop the name. Then return the whole final portfolio JSON again, "
+                "changed or not.")
+    return review
+
+
 def _turnover(new: Dict[str, float], old: Dict[str, float]) -> float:
     return sum(abs(new.get(s, 0.0) - old.get(s, 0.0)) for s in set(new) | set(old))
 
@@ -158,9 +212,18 @@ def _run(as_of, *, mode, data, tools, prev_call, prompt_path, pm_call, governor,
     cap = _arm_output_cap(decision.max_output_tokens, max_output_tokens)
 
     # 3. the tool loop
+    # what each tool ANSWERED is kept beside the call: filings are amended and news files grow,
+    # so a claim in a thesis can only be checked later against what the desk was shown
+    results: List[dict] = []
+
+    def execute(name: str, tool_input: Dict[str, Any]) -> "Tuple[str, bool]":
+        text, is_error = tools.execute(name, tool_input)
+        results.append({"tool": name, "input": tool_input, "is_error": is_error, "result": text})
+        return text, is_error
+
     try:
         resp = pm_call(prompt, canonical_json(bundle), cap, tools.specs(),
-                       tools.execute, max_tool_calls)
+                       execute, max_tool_calls)
     except Exception as e:   # noqa: BLE001
         # a loop that failed part-way has still been billed for the hops before the failure
         usage = getattr(e, "usage", None) or {}
@@ -174,7 +237,8 @@ def _run(as_of, *, mode, data, tools, prev_call, prompt_path, pm_call, governor,
                 "n_tool_calls": getattr(e, "n_tool_calls", None),
                 "n_hops": getattr(e, "n_hops", None), "stopped": "model_call_error",
                 "max_output_tokens": cap, "usage": usage,
-                "tool_trace": tools.trace_dicts(), "input_bundle_sha256": sha})
+                "tool_trace": tools.trace_dicts(), "tool_results": results,
+                "input_bundle_sha256": sha})
         return PMResult(None, f"skipped:model_call_error:{type(e).__name__}",
                         raw_path=raw_path, tool_trace=tools.trace_dicts(),
                         n_tool_calls=int(getattr(e, "n_tool_calls", 0) or 0), cost_usd=cost)
@@ -185,11 +249,11 @@ def _run(as_of, *, mode, data, tools, prev_call, prompt_path, pm_call, governor,
     governor.record_spend(now_iso, cost)          # the money first, whatever happens next
     raw_path = _archive(raw_dir, as_of, {
         "as_of": as_of, "mode": mode, "response": resp.get("text", ""),
-        "model_id_served": resp.get("model_id_served"), "n_tool_calls": n_calls,
+        "first_response": resp.get("first_text"), "model_id_served": resp.get("model_id_served"), "n_tool_calls": n_calls,
         "n_hops": resp.get("n_hops"), "stopped": resp.get("stopped"),
         "stop_reason": resp.get("stop_reason"), "max_output_tokens": cap,
-        "usage": usage, "tool_trace": tools.trace_dicts(),
-        "input_bundle_sha256": sha})
+        "usage": usage, "tool_trace": tools.trace_dicts(), "tool_results": results,
+        "input_bundle_sha256": sha, "input_bundle": bundle})
 
     def done(call, status, rejections=None) -> PMResult:
         return PMResult(call, status, raw_path=raw_path, rejections=rejections or None,
@@ -199,11 +263,16 @@ def _run(as_of, *, mode, data, tools, prev_call, prompt_path, pm_call, governor,
         return done(None, f"skipped:{resp.get('stopped')}")
 
     # 4. tolerant parse → the model's fields only → strict validation
-    try:
-        raw = _loads_lenient(resp.get("text", ""))
-        if not isinstance(raw, dict):
-            raise ValueError("not an object")
-    except Exception:   # noqa: BLE001
+    raw, stopped = None, str(resp.get("stopped", "end_turn"))
+    for text in (resp.get("text", ""), resp.get("first_text")):
+        try:
+            raw = _loads_lenient(text or "")
+        except Exception:   # noqa: BLE001
+            raw = None
+        if isinstance(raw, dict):
+            break
+        stopped = "review_unanswered"     # words instead of the JSON: the first answer stands
+    if not isinstance(raw, dict):
         return done(None, _unparseable_status(resp.get("text", ""), resp.get("stop_reason")))
     payload: Dict[str, Any] = {k: raw[k] for k in _MODEL_FIELDS if k in raw}
     positions = payload.get("positions")
@@ -223,7 +292,7 @@ def _run(as_of, *, mode, data, tools, prev_call, prompt_path, pm_call, governor,
             "prompt_version": prompt_version, "prompt_sha256": prompt_sha,
             "input_bundle_sha256": sha, "tool_trace": tools.trace_dicts(),
             "n_tool_calls": n_calls,
-            "agentic_stopped": str(resp.get("stopped", "end_turn"))},
+            "agentic_stopped": stopped},
         usage={"input_tokens": int(usage.get("input_tokens", 0) or 0),
                "output_tokens": int(usage.get("output_tokens", 0) or 0),
                "cost_usd": cost})
@@ -251,6 +320,8 @@ def _run(as_of, *, mode, data, tools, prev_call, prompt_path, pm_call, governor,
             return done(None, f"invalid:daily_turnover({turn:.2f}>{daily_max_turnover:.2f})",
                         rejected)
     call_d["positions"] = kept
+    call_d["provenance"]["research_gaps"] = research_gaps(
+        [p["symbol"] for p in kept], tools, prev_call=prev_call, funds=data.funds)
     if not kept and not call_d.get("no_position_reason"):
         call_d["no_position_reason"] = "every position was rejected by the firewall"
     final, err = validate_portfolio_call(call_d)

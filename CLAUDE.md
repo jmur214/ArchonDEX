@@ -281,6 +281,30 @@ actual file availability and step ordering. When a drill can
 exercise the failure path (stall the feed, deny the push), the drill 
 is the verification.
 
+**`[NN-BET-TRACK]` An idea that cannot be proven may run as a labelled 
+BET, on paper only.** Adopted by the user 2026-12-16 (T-444). The 
+proof gate is unchanged; this is a second, labelled door beside it. 
+An idea may run forward on paper as a BET when all of these are 
+written down before it starts: (1) a reason it should work that does 
+not depend on the backtest (who is on the other side, and why they 
+keep losing); (2) a point estimate that is not negative on the honest 
+substrate, quoted with its interval, however wide; (3) a loss limit: 
+the bet stops, by rule, when it trails its benchmark by 10 points 
+since its start; (4) a review date, at most 12 months out, and what 
+would be concluded at each outcome; (5) its family, so trials are 
+counted within the family and not across the whole project. At most 
+3 bets run at once, on idle paper accounts only. A bet is labelled BET 
+everywhere it appears, is reported as plain forward returns against 
+its benchmark, and ends as "stopped at its limit" or with what it 
+earned — never "proven", "refuted", "deployment evidence" or "beats 
+the robo". The forward run does not add to the project-wide trial 
+count; a bet that later seeks the word "proven" is tested by the proof 
+gate from scratch. `[NN-AI-GATE]` stands, and real money on a bet is a 
+separate decision of the user's. **Change of label, for every test:** 
+a point estimate that is positive with an interval that includes zero 
+is filed `not_proven`, not `refuted`; `refuted` is kept for a negative 
+point estimate or an interval that excludes the claimed effect.
+
 ## Git discipline
 
 **Commit early and often.** After any logically-complete unit of 

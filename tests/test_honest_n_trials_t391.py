@@ -530,3 +530,16 @@ def test_the_lint_passes_on_the_REAL_ledger_and_the_REAL_record(capsys):
     """The enforcement: the full suite fails the day a ledger row declares N the record lacks, or a forward
     verdict closes without stating N. (The registry cross-check runs read-only where the registry exists.)"""
     assert hnt.check() == 0, capsys.readouterr().out
+
+
+def test_not_proven_is_a_closed_label_and_owes_a_trials_record(tmp_path):
+    """T-444 (`[NN-BET-TRACK]`): the new closed label must not be a way around the trial count — a
+    `not_proven` row owes the same record and the same stated N as a `refuted` one."""
+    from scripts.doc_lint import TASK_LEDGER_VALID_STATUSES
+    assert "not_proven" in TASK_LEDGER_VALID_STATUSES
+    for label in ("refuted", "not_proven"):
+        silent = _lint(tmp_path, [fixture_row()], _row("T-5", "2026-12-20", label, "positive point, interval spans zero"))
+        assert any("closes without stating N_trials" in f for f in silent), label
+        assert any("no trials-record row" in f for f in silent), label
+        assert _lint(tmp_path, [fixture_row(), fixture_row("T-5", 1, ledger_id="T-5")],
+                     _row("T-5", "2026-12-20", label, "N_trials +1")) == [], label

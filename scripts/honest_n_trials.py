@@ -21,7 +21,7 @@ THE LINT (`check`), fail closed:
   * every TASK_LEDGER.md row declaring N > 0 has record rows with that ledger_id summing >= the declared N;
   * forward-only from the record's activation_date (a date RANGE reads by its LATEST date; a row with no
     parseable date is treated as forward): a row that states a trial count in ANY status (`dispatched`
-    and `in-flight` included), OR whose status is closed (done/refuted/superseded), must have >= 1 record
+    and `in-flight` included), OR whose status is closed (done/refuted/not_proven/superseded), must have >= 1 record
     row (an n_trials 0 row counts); a closed row must also STATE N (`N_trials 0` counts). A row is exempt
     only while it states no count and is not closed;
   * no record row names a ledger_id the ledger lacks;
@@ -47,7 +47,7 @@ LEDGER = ROOT / "docs" / "State" / "TASK_LEDGER.md"
 ROW_KEYS = ("trial_id", "task_id", "date", "n_trials", "counted_in", "ledger_id", "family", "substrate",
             "prereg", "verdict", "source", "pending_ruling", "also_in_registry_as", "note")
 HEADER_KEYS = ("schema", "task", "activation_date", "grandfathered_through", "rule", "note")
-FORWARD_STATUSES = ("done", "refuted", "superseded")
+FORWARD_STATUSES = ("done", "refuted", "not_proven", "superseded")
 
 # The N-declaration forms the ledger actually uses (T-336's two, plus the B-series `N_trials +k`,
 # `n_trials_consumed k` and `N_trials consumed: k`). Case-sensitive on purpose: prose like "n+1" is not one.
