@@ -2127,8 +2127,9 @@
 - **Function `called_symbols()`**: No docstring
 - **Function `pick_mode()`**: Weekly review on the first call, on the configured weekday, or when the last review
 - **Function `news_cutoff()`**: News is read up to the run's own clock — but a look back at an earlier date must not
+- **Function `too_late_today()`**: Is it past the hour a call may still be made for today's close? Never on a weekend:
 - **Function `build_governor()`**: No docstring
-- **Function `run()`**: One desk run. Returns a small status dict; never places an order.
+- **Function `run()`**: One desk run. Returns a small status dict; never places an order. ``save`` puts the
 - **Function `report()`**: The record so far: the replayed book against SPY, and what is held.
 - **Function `plan()`**: The orders the latest call implies for an account of ``equity`` holding
 - **Function `main()`**: No docstring
@@ -2612,6 +2613,56 @@
 - **Function `positive_controls()`**: Known answers on this module's own code path. A miss HALTS the census.
 - **Function `refuse_data_path()`**: The census never writes into any data tree (the worktree's, the main checkout's, or --data-root).
 - **Function `run()`**: No docstring
+- **Function `main()`**: No docstring
+
+### `t447_bet_candidates.py`
+**Module Docstring:** T-447 — may the damped offense (T-298) or the 5 % bitcoin leg (T-272) be opened as a labelled paper BET?
+- **Class `T447Halt`**: A fail-closed halt in the measurement path. Never caught inside this module.
+- **Class `FreezeGuard`**: The study was started without the frozen pre-registration.
+- **Class `Funds`**: Daily returns of the three things held: the 1x fund (also THE BAR), the 2x fund, and cash.
+- **Class `Market`**: No docstring
+- **Function `file_hash()`**: No docstring
+- **Function `check_freeze()`**: The prereg must say FROZEN and its SHA-256 must be the one named on the command line.
+- **Function `check_out()`**: Never under a data/ tree, never over an earlier run.
+- **Function `pointed_at()`**: The imported engines read data/ under their own checkout; point them at `data_root` and put them back.
+- **Function `require()`**: No docstring
+- **Function `check_inputs()`**: Every file this study reads, by md5. A stale or rebuilt file halts here, before a return is parsed.
+- **Function `exposure_target()`**: T-284/T-298's target exposure: 2 x the share of the three averages the close is above, held `lag` bars
+- **Function `damp()`**: T-298: cut at once, add only when the target is more than `band` above what is held.
+- **Function `make_funds()`**: fee="splice" (the study): the 1x fund's fee is taken out once, and the 2x fund levers the index before that
+- **Function `weights()`**: Dollars in the 1x and the 2x fund per dollar of wealth; the rest is cash.
+- **Function `trade_costs()`**: Slippage per bar. legs="both" (the study): every dollar traded in either fund. legs="t312" (controls): the
+- **Function `audit_costs()`**: T-315 charged a yearly cost every day and nothing noticed. Cost may fall only on a bar where the exposure
+- **Function `arm_returns()`**: Daily net return of holding exposure `e`: cash below 1x, a 1x/2x mix above.
+- **Function `log_gap()`**: Daily log-growth difference on identical bars.
+- **Function `interval()`**: d(log growth) a year with the project's block bootstrap (MetricsEngine.bootstrap_distribution, moving
+- **Function `rolling()`**: Every `years`-long window that starts on the first bar of a month and fits inside the series.
+- **Function `describe()`**: No docstring
+- **Function `turnover()`**: No docstring
+- **Function `load_market()`**: T-306 equity and cash through T-311's loader (calendar guard asserted). The last bar must be the frozen one.
+- **Function `haircut_market()`**: The same market with `a_year` less equity return. The price is rebuilt, so the trend rule sees it too.
+- **Function `build()`**: The damped arm, its undamped parent and the bar on every bar where the rule is defined. The exposure is
+- **Function `cut()`**: No docstring
+- **Function `read()`**: The two differences with intervals, and the description of the three series.
+- **Function `gap_only()`**: No docstring
+- **Function `excise()`**: Drop the bars a..z from every series (the exposures keep their full-history values); the years kept.
+- **Function `bridge()`**: From T-312's published point to the study's, one correction at a time (d log growth a year, primary window).
+- **Function `idea_a()`**: No docstring
+- **Function `eligibility_a()`**: Prereg section 4, applied mechanically. Intervals are quoted and never decide. The comparison with the
+- **Function `net_year()`**: Schedule D netting at flat rates: each kind against its own carryover, then one against the other. Unused
+- **Function `simulate_account()`**: One account in dollars and tax lots (T-409's LotBook: highest basis sold first, one lot a month, held 12
+- **Function `after_tax()`**: Prereg section 5: the damped arm against buy-and-hold in the same account, Roth beside taxable.
+- **Function `load_btc_paths()`**: T-272's own daily paths ($10,000 each): A = the base sleeve, B = 95 % of it + the 5 % bitcoin leg.
+- **Function `implied_leg()`**: The bitcoin leg's daily return, solved from B = 0.95 A + 0.05 leg. No bitcoin price is on disk.
+- **Function `corrected_sleeve()`**: T-311's sleeve with two conventions put right, for a window after the splice. (1) SPY's price is already
+- **Function `idea_b()`**: No docstring
+- **Function `run_t298_script()`**: Execute T-298's own script unchanged except for its hard-coded checkout, which no longer exists.
+- **Function `settle()`**: One missed target halts everything.
+- **Function `controls()`**: Published numbers only. Raises unless every one is met.
+- **Function `input_identity()`**: Idea B: are T-272's three base-sleeve price files the same series as today's substrate on its window (with
+- **Function `print_controls()`**: No docstring
+- **Function `cmd_controls()`**: No docstring
+- **Function `cmd_run()`**: No docstring
 - **Function `main()`**: No docstring
 
 ### `tail_rescore_t234.py`

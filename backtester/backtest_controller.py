@@ -416,6 +416,12 @@ class BacktestController:
         if _unknown:
             self._census_regime_unknown_bars += 1
 
+        # T-449 (observation only): how many bars the HMM answered without that bar's own features.
+        _hmm = regime_meta.get("hmm_regime") if regime_meta else None
+        if isinstance(_hmm, dict):
+            _bars, _bad = getattr(self, "_census_hmm", None) or (0, 0)
+            self._census_hmm = (_bars + 1, _bad + int(bool(_hmm.get("degraded"))))
+
         return regime_meta
 
     def _update_trailing_stops(self, slice_map, regime_meta):
@@ -1372,6 +1378,11 @@ class BacktestController:
             census["regime_unknown_bars"] = unk
             census["regime_unknown_frac"] = round(unk / tot, 4) if tot else 1.0
             census["macro_panel_complete"] = bool(tot > 0 and unk < tot)
+        # T-449: recorded, not gated — a window that starts before 2006-04 carries such bars.
+        # Absent = the HMM never answered in this run.
+        if getattr(self, "_census_hmm", None) is not None:
+            census["hmm_bars"] = int(self._census_hmm[0])
+            census["hmm_degraded_bars"] = int(self._census_hmm[1])
         # A regime layer OFF by design is DECLARED, never inferred from a quiet counter: no detector
         # = "off", and the run is canonical only with the pre-registration's label, recorded here
         # (CENSUS_REGIME_OFF_LABEL = the brief that declares the layer off).

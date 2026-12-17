@@ -115,3 +115,33 @@ means a re-pin and a fresh canonical anchor, and earlier verdicts on the four ac
 - "S&P 500 names" in the first table matches tickers, so a reused ticker (MIR) is included. The pick table uses
   membership dates and is not affected.
 - The panel ends 2025-04-30. A rebuild with newer data would need this census again.
+
+## Addendum, 2026-12-16 (night): the fix as built, and where it departs from the proposal
+
+Built on branch `t439-fiscal-quarter` (`e3716e00`, 22 new test cases, all 21 planted bugs caught). **Not merged, on purpose:**
+`ttm_sum` changes canonical numbers the moment it is in the code, so it goes in with the next re-pin, as approved.
+
+**1. Matching on the fiscal label alone would have put future numbers into the past.** The labels are wrong in one
+statement for some companies (TDG, AFRM, AE, PRGO, UA, HRB, PTE found so far), so proposal step 1 would join, for
+example, a June income statement to a September balance sheet. The uniqueness check stopped on TDG's rows, which is how
+it was found. The branch uses the dates, with the label as a witness:
+
+| step | proposed | as built |
+|---|---|---|
+| join the statements | same fiscal year and period | same label **and** dates at most 45 days apart; else the same date (within 5 days); else blank |
+| a year earlier | same period, one fiscal year back | the quarter dated 365 ± 45 days earlier |
+| four quarters | four consecutive labels | dates 91 ± 45 days apart, and periods Q1–Q4 |
+
+Checked against the stored panel: the old code reproduces it exactly; the new code has 51,051 rows instead of 51,133,
+reads 53 balance sheets and 61 cash-flow statements that were hidden, and loses nothing that was right. Fifteen growth
+figures disagree with the label yardstick above; read one by one, fourteen are the label's mistake and HRB's is a
+changed fiscal year. Of the 54 broken yearly sums, 25 are now right and 29 are blank and counted.
+
+**2. A balance sheet can be shown before it was filed (found while checking; not fixed, the owner's decision).** Every
+row carries the INCOME statement's publish date. SimFin dates the same quarter's balance sheet or cash flow later in
+some rows: by more than 5 days in 464 of 51,037 (15 of them in the production book, 11 companies), by more than 30 days
+in 225, at most 174. Where that later date is right, a backtest reads the number early. **Proposed for the same
+re-pin:** a row becomes visible on the latest of its three publish dates.
+
+**3. Small, not fixed:** `latest_value` takes the newest publish date, so an old quarter filed late can replace a newer
+one (34 rows, none in the production book).

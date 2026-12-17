@@ -92,7 +92,7 @@ def test_engine_f_sharpe_annualization_respects_trade_frequency():
     assert abs(reported - 0.6) < 0.15, f"reported {reported:.2f} for a true-SR-0.6 edge at 50 trades/yr"
 
 
-@pytest.mark.xfail(strict=True, reason=XFAIL_REASON + " §1A.2 [NN-FP-GUARDS] in the referee")
+# T-449: xfail marker removed — fixed (tolerance guard)
 def test_engine_f_sharpe_helper_uses_tolerance_std_guard():
     """CLAUDE.md [NN-FP-GUARDS]: std guards must be `std < 1e-12 or not isfinite`,
     never bare `== 0`. `_edge_sharpe_from_pnl` uses `if std == 0`. A constant
@@ -237,7 +237,7 @@ def test_mbl_n_effective_fails_closed_when_registry_absent(tmp_path):
 # NEW-4  `stream_sharpe` (the Sharpe Gates 2–4 and DSR consume) uses a bare
 #        `if s == 0.0` guard — attribution.py:113-115 — [NN-FP-GUARDS].
 # --------------------------------------------------------------------------- #
-@pytest.mark.xfail(strict=True, reason=XFAIL_REASON + " NEW-4 [NN-FP-GUARDS] in stream_sharpe")
+# T-449: xfail marker removed — fixed (tolerance guard)
 def test_stream_sharpe_uses_tolerance_guard():
     from engines.engine_d_discovery.attribution import stream_sharpe
 
