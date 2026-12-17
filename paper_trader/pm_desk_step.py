@@ -106,9 +106,7 @@ def run_step(root: Any, *, now: _dt.datetime, client: Any = None, elapsed_s: flo
     utc = now.astimezone(_dt.timezone.utc) if now.tzinfo else now
     rec = load_record(root)
     rows = rec["days"]
-    # yesterday's rows decide whether today may spend; today's own row is judged afterwards
-    verdict = fl.judge([r for r in rows if r["date"] < today], run_cfg["stops"], today=today,
-                       max_days=run_cfg["max_days"])
+    verdict = fl.judge(rows, run_cfg["stops"], today=today, max_days=run_cfg["max_days"])
     problems: List[str] = []
     block: Dict[str, Any] = {"as_of": None, "status": verdict.state, "why": verdict.why,
                              "problems": problems, "cost_usd": 0.0}

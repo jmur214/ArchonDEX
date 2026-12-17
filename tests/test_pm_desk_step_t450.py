@@ -57,6 +57,12 @@ def test_the_month_end_limit_waits_for_the_third_month_and_for_the_month_to_end(
     assert (v.state, v.since, v.may_spend) == (fl.STOPPED, "2027-04-30", False)
 
 
+def test_a_bad_day_inside_a_month_is_not_a_month_end():
+    rows = _rows(("2027-01-04", 1.0, 1.0), ("2027-04-14", 0.8, 1.0), ("2027-04-30", 0.99, 1.0),
+                 ("2027-05-03", 0.99, 1.0))
+    assert fl.judge(rows, RULES, today="2027-05-04").state == fl.RUNNING
+
+
 def test_the_month_end_limit_is_more_than_not_equal_to():
     rows = _rows(("2027-01-04", 1.0, 1.0), ("2027-04-30", 0.85, 1.0), ("2027-05-03", 0.85, 1.0))
     assert fl.judge(rows, RULES, today="2027-05-04").state == fl.RUNNING
@@ -244,8 +250,9 @@ def test_the_next_days_add_one_row_each_and_match_a_replay_by_hand(root):
     closes = _prices()
     _day(root)
     for n, now in enumerate((MON + dt.timedelta(days=1), MON + dt.timedelta(days=2)), 2):
-        got, _, _ = _day(root, now=now)
+        got, sess, _ = _day(root, now=now)
         assert got["n_days"] == n and got["call"] == "ok" and got["mode"] == "daily_check"
+        assert max(sess.timeouts) <= 300 + TIME_GRACE_S      # the daily limit reached the call
     rows = _rec(root)
     assert [r["as_of"] for r in rows] == ["2026-11-27", "2026-11-30", "2026-12-01"]
     # bought at the 11-30 close at 20% each, less 5 bps on the 40% traded; earns on 12-01
@@ -322,6 +329,56 @@ def test_a_paused_desk_makes_no_call_but_its_record_goes_on(root):
     (root / step.RECORD_REL).write_text(json.dumps(rec))
     got, sess, _ = _day(root, now=MON + dt.timedelta(days=1), replies=[])
     assert sess.bodies == [] and got["call"] == "skipped:paused" and got["n_days"] == 4
+
+
+def test_the_day_a_limit_is_reached_is_said_the_same_day(root):
+    _plant(root, ("2026-06-01", 1.0, 1.0), ("2026-10-30", 0.8, 1.0))     # October not over yet
+    got, _, _ = _day(root)
+    assert got["call"] == "ok" and got["status"] == fl.STOPPED
+    assert any("now stopped: 20.0 points behind" in p for p in got["problems"])
+
+
+def test_a_read_that_is_due_and_too_many_voided_calls_are_reported(root):
+    days = [(str(x.date()), 1.0, 1.0) for x in pd.bdate_range("2026-10-01", "2026-11-25")]
+    _plant(root, *days)
+    rec = json.loads((root / step.RECORD_REL).read_text())
+    for r in rec["days"][-10:]:
+        r["call"] = "invalid:not_json"
+    (root / step.RECORD_REL).write_text(json.dumps(rec))
+    got, _, _ = _day(root)
+    assert any("4-week read is due" in p for p in got["problems"])
+    assert any("33% of the last 30 calls were voided" in p for p in got["problems"])
+
+
+def test_the_control_holds_stocks_only_and_never_resizes_between_its_calls(root):
+    """Its own two settings (rule_book.BAND, MAX_CALL_AGE_DAYS) reach the replay: a name that
+    triples is left alone, where the desk's settings would trim it the next day."""
+    closes = _prices()
+    closes["GLD"] = d._series(100.0, 0.004, DAYS)             # the best score by far, and a fund
+    closes["S39"] = closes["S39"].copy()
+    closes["S39"]["2026-12-03":] *= 3
+    closes["S39"]["2026-12-08":] *= 1.5
+    sess = d.FakeSession([_book("S01"), _book("S01")])
+    kw = dict(universe=NAMES + ["SPY", "GLD"], out=lambda *_: None)
+    step.run_step(root, now=MON, closes=_upto(closes, MON), session=sess, **kw)
+    rule, _ = pm_service.load_calls(str(root / "data/intel/rule_book/calls"))
+    held = [p["symbol"] for p in rule[0]["positions"]]
+    assert "S39" in held and "GLD" not in held and "SPY" not in held
+    now = MON + dt.timedelta(days=9)                          # 12-09, before December's own call counts
+    step.run_step(root, now=now, closes=_upto(closes, now), session=d.FakeSession([]),
+                  elapsed_s=9999, **kw)
+    w = rule[0]["positions"][0]["target_weight"]
+    buy, end = "2026-11-30", "2026-12-08"
+    grown = sum(w * closes[s][end] / closes[s][buy] for s in held) + 1 - w * len(held)
+    assert _rec(root)[-1]["rule_book"] == pytest.approx(grown * (1 - w * len(held) * 5 / 1e4), abs=2e-4)
+
+
+def test_everything_the_step_writes_outlives_the_container():
+    from paper_trader.cloud_state import DURABLE_DIRS, DURABLE_PATHS
+    desk, rule = (json.loads((REPO / f"config/{n}.json").read_text()) for n in ("pm_desk", "rule_book"))
+    assert {desk["paths"]["calls_dir"], desk["paths"]["raw_dir"],
+            rule["paths"]["calls_dir"]} <= set(DURABLE_DIRS)
+    assert {desk["budget"]["ledger_rel"], step.RECORD_REL} <= set(DURABLE_PATHS)
 
 
 def test_a_past_value_that_changes_is_reported(root):
