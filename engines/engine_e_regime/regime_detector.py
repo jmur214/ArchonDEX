@@ -123,6 +123,8 @@ class RegimeDetector:
         # Loaded lazily here at construction to fail fast on bad config.
         self._hmm_clf = None
         self._hmm_feature_panel: Optional[pd.DataFrame] = None
+        self._hmm_gap: Optional[str] = None       # why this bar's posterior is degraded (T-449)
+        self._hmm_gap_warned = False
         if getattr(self.cfg, "hmm", None) and self.cfg.hmm.hmm_enabled:
             self._init_hmm()
 
@@ -293,6 +295,10 @@ class RegimeDetector:
                     ),
                     "argmax": (max(hmm_proba, key=hmm_proba.get)
                                if hmm_proba else None),
+                    # [NN-FAIL-CLOSED]: True when the posterior does not rest on this bar's own
+                    # features. `probabilities` is unchanged; the backtest census counts the bars.
+                    "degraded": self._hmm_gap is not None,
+                    "degraded_reason": self._hmm_gap,
                 }
                 if hmm_proba is not None else None
             ),
@@ -429,9 +435,10 @@ class RegimeDetector:
     def _predict_hmm(self, now: Optional[str]) -> Optional[Dict[str, float]]:
         """Return HMM posterior P(state | features at `now`).
 
-        None on any error; uniform distribution if features are NaN
-        (delegated to HMMRegimeClassifier).
+        None on any error. When a feature is missing the classifier still answers (uniform, or an
+        earlier bar's posterior); `self._hmm_gap` then says why, and the first such bar warns.
         """
+        self._hmm_gap = None
         if self._hmm_clf is None or self._hmm_feature_panel is None:
             return None
         if not now:
@@ -445,12 +452,31 @@ class RegimeDetector:
         if row is None:
             return None
         try:
-            return self._hmm_clf.predict_proba_at(
+            proba = self._hmm_clf.predict_proba_at(
                 row, history_panel=self._hmm_feature_panel
             )
+            self._hmm_gap = self._hmm_clf.input_gap(
+                row, history_panel=self._hmm_feature_panel
+            ) or self._panel_ended(row, now)
         except Exception as exc:
             _log.debug(f"HMM predict failed at {now}: {exc}")
             return None
+        if self._hmm_gap and not self._hmm_gap_warned:
+            self._hmm_gap_warned = True
+            _log.warning(f"HMM posterior degraded from {now}: {self._hmm_gap} "
+                         f"(said once; the census counts every bar)")
+        return proba
+
+    @staticmethod
+    def _panel_ended(row: pd.Series, now: str) -> Optional[str]:
+        """The feature panel stopped more than a week before `now` — longer than any market closure."""
+        asked = pd.Timestamp(now)
+        if asked.tzinfo is not None:
+            asked = asked.tz_localize(None)
+        last = pd.Timestamp(row.name)
+        if (asked - last).days <= 7:
+            return None
+        return f"the feature panel ends {last.date()}; the posterior is that of its last bar"
 
     # ------------------------------------------------------------------
     # Multi-resolution HMM (Workstream C slice 2 — 2026-05)

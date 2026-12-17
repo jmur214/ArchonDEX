@@ -269,7 +269,7 @@ def _edge_sharpe_from_pnl(pnls: np.ndarray) -> float:
     if len(pnls) < 2:
         return 0.0
     std = pnls.std()
-    if std == 0:
+    if std < 1e-12 or not np.isfinite(std):      # [NN-FP-GUARDS]: never bare `== 0`
         return 0.0
     # Assuming daily trade frequency; scale by sqrt(252) matches existing governor code.
     return float(pnls.mean() / std * np.sqrt(252))

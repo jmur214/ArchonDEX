@@ -104,14 +104,14 @@ def per_edge_realized_pnl_returns(
 def stream_sharpe(returns: pd.Series, periods_per_year: int = 252) -> float:
     """Annualized Sharpe of a per-day return stream.
 
-    Returns 0.0 when std == 0 or len < 2 (degenerate inputs). Used by
+    Returns 0.0 when std is zero to float noise (< 1e-12), not finite, or len < 2. Used by
     Gates 2-4 to compute Sharpe-of-attribution.
     """
     r = pd.Series(returns).dropna()
     if len(r) < 2:
         return 0.0
     s = float(r.std())
-    if s == 0.0:
+    if s < 1e-12 or not np.isfinite(s):          # [NN-FP-GUARDS]: never bare `== 0`
         return 0.0
     return float((r.mean() / s) * np.sqrt(periods_per_year))
 

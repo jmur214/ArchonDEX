@@ -35,6 +35,7 @@ Run (locally, against the paper account, durable state in S3):
 from __future__ import annotations
 
 import argparse
+import json
 import math
 import os
 import sys
@@ -627,6 +628,12 @@ def main(argv=None, *, now=None, client=None, cloud=None, root=None,
     # take the module default — identical in production, where root IS the repo
     # root, but it meant an injected root could not fully redirect the run's state.)
     hb = PaperHeartbeat(root=str(root))
+    # T-448: the previous run's status file, as pulled, before this run replaces it. The ops
+    # watchdog compares today with it. Absent or unreadable = no comparison today.
+    try:
+        prev_heartbeat = json.loads(hb.status_path.read_text())
+    except (OSError, ValueError):
+        prev_heartbeat = None
 
     # Non-trading day: skip cleanly. Still emit a 'happened' pulse so the
     # silent-stop alarm sees the schedule fired (the calendar — not a dead
@@ -1465,7 +1472,8 @@ def main(argv=None, *, now=None, client=None, cloud=None, root=None,
                                      bars=last_bars(_got), final=last_prices(_got),
                                      delistings=_gone)
                     print(f"   EVENT-DESK[{_cfg.name}] days={_es.get('n_days')} "
-                          f"open={_es.get('n_open')} closed={_es.get('n_closed')}"
+                          f"open={_es.get('n_open')} closed={_es.get('n_closed')} "
+                          f"trades={_es.get('n_trades')}"
                           + (f" void={_es['n_void']}" if _es.get("n_void") else "")
                           + (f" mean_excess_vs_twin={_es.get('mean_excess_vs_twin')}"
                              if _es.get('mean_excess_vs_twin') is not None else "")
@@ -1640,7 +1648,10 @@ def main(argv=None, *, now=None, client=None, cloud=None, root=None,
                     now_iso=now_et().isoformat(),
                     # the last completed session, from this run's own price series: the
                     # event interpreter's window must reach back to it across a holiday
-                    prev_session=str(latest_bar_date) if latest_bar_date else None)
+                    prev_session=str(latest_bar_date) if latest_bar_date else None,
+                    # T-448: the closes this run traded on (completed sessions, already in
+                    # memory) answer the agentic arm's price questions. No extra request.
+                    live_closes=eval_price_series, prev_heartbeat=prev_heartbeat)
                 print(f"   INTEL      {_ip.summary_line()}")
                 # T-412: the event interpreter's view of its feed, on the record.
                 # T-419: with the causes of its invalid and refused calls (counts by
@@ -1650,6 +1661,13 @@ def main(argv=None, *, now=None, client=None, cloud=None, root=None,
                 register.outcome(_sr.INTEL_PULSE, {"event": {
                     k: _ev.get(k) for k in _sr.EVENT_OUTCOME_KEYS}},
                     problem=_sr.event_interpreter_problems(_ev))
+                # T-448: what the agentic arm's tools answered. A tool that should always
+                # have an answer and gave none to any question is a fault in its feed.
+                from paper_trader.intel_pulse import tool_answer_problems
+                _ta = (_ip.agentic or {}).get("tool_answers") or {}
+                print(f"   AGENT-TOOLS {_ta or 'no tool calls'}")
+                register.outcome(_sr.INTEL_PULSE, {"agentic_tools": _ta},
+                                 problem=tool_answer_problems(_ta))
             except Exception as exc:
                 print(f"   INTEL warn: {type(exc).__name__} (non-fatal, report-only)")
                 register.raised(_sr.INTEL_PULSE, exc)
