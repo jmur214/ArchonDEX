@@ -397,3 +397,55 @@ reason; where a drill can exercise the failure path, the drill is the
 verification (T-327 Act 1 menu). Related: `[NN-FAIL-CLOSED]` (measurement-path
 halting), the silent-wrongness doctrine (report OUTCOME not CONFIG), and
 `[NN-SUBSTRATE-REVERIFY]` (the same epistemology applied to substrates).
+
+---
+
+## `[NN-BET-TRACK]` An idea that cannot be proven may run as a labelled BET, on paper only
+
+**The rule (from CLAUDE.md):** Adopted by the user 2026-12-16 (T-444). The
+proof gate is unchanged; this is a second, labelled door beside it. An idea
+may run forward on paper as a BET when all of these are written down before it
+starts: (1) a reason it should work that does not depend on the backtest (who
+is on the other side, and why they keep losing); (2) a point estimate that is
+not negative on the honest substrate, quoted with its interval, however wide;
+(3) a loss limit: the bet stops, by rule, when it trails its benchmark by 10
+points since its start; (4) a review date, at most 12 months out, and what
+would be concluded at each outcome; (5) its family, so trials are counted
+within the family and not across the whole project. At most 3 bets run at
+once, on idle paper accounts only. A bet is labelled BET everywhere it
+appears, is reported as plain forward returns against its benchmark, and ends
+as "stopped at its limit" or with what it earned — never "proven", "refuted",
+"deployment evidence" or "beats the robo". The forward run does not add to the
+project-wide trial count; a bet that later seeks the word "proven" is tested
+by the proof gate from scratch. `[NN-AI-GATE]` stands, and real money on a bet
+is a separate decision of the user's. **Change of label, for every test:** a
+point estimate that is positive with an interval that includes zero is filed
+`not_proven`, not `refuted`; `refuted` is kept for a negative point estimate
+or an interval that excludes the claimed effect.
+
+**Why it exists:** the proof gate asks for t ≥ 2.96 against SPY. By the
+2026-12-03 audit's arithmetic a strategy with a true information ratio of 0.5
+(an excellent professional) clears that in 26 years of data 34 % of the time,
+and nine tests since 2026-11-14 were closed unrun because they could not pass.
+The gate is right for calling something proven; it was the only door. Proposal
+and the user's options: `docs/Audit/bet_track_proposal_2026-12-07.md`.
+
+**Why hard:** the danger is a back door, where everything that fails the gate is
+re-filed as a bet. The limit of 3, the reason that does not depend on a
+backtest, and the loss limit are the guards. Raising the limit of 3 or the 10
+points is the user's decision only.
+
+**How it is applied (director's reading, the strict side of each question):**
+
+- Any BACKTEST run to get the point estimate counts in honest N as every
+  executed backtest does (`[NN-MBL]`); only the forward run is free. A number
+  from an older substrate is re-run first (`[NN-SUBSTRATE-REVERIFY]`).
+- A bet does not start until its page with the five items is committed AND a
+  scheduled check reads its loss limit and its review date
+  (`[NN-FIRST-ARTIFACT]`: a limit nobody reads is not a limit).
+- The PM desk and its rule-book control count as ONE of the three once a paper
+  account trades them. Their own scorecard's stop conditions also apply; where
+  the two differ, the tighter one binds.
+- The label change is forward-only from 2026-12-16. An older `refuted` row keeps
+  its label until someone checks that row's own numbers; none is re-labelled in
+  bulk, and no teammate's ruling text is rewritten.
