@@ -2118,6 +2118,30 @@
 **Module Docstring:** T-2026-06-17-193 Phase-0b — the first HONEST test of the Foundry vocabulary.
 - **Function `main()`**: No docstring
 
+### `run_pm_desk.py`
+**Module Docstring:** Run the PM desk — the model that manages a concentrated long-only stock book on paper.
+- **Function `load_config()`**: No docstring
+- **Function `resolve_universe()`**: S&P 500 members on ``as_of`` plus the configured ETFs. RAISES when the membership
+- **Function `fetch_panel()`**: Completed daily closes (strictly before ``before``) for the universe, in chunks, via
+- **Function `panel_lookback_days()`**: Far enough back to carry the whole record: the default, or to the first filed call
+- **Function `called_symbols()`**: No docstring
+- **Function `pick_mode()`**: Weekly review on the first call, on the configured weekday, or when the last review
+- **Function `news_cutoff()`**: News is read up to the run's own clock — but a look back at an earlier date must not
+- **Function `build_governor()`**: No docstring
+- **Function `run()`**: One desk run. Returns a small status dict; never places an order.
+- **Function `report()`**: The record so far: the replayed book against SPY, and what is held.
+- **Function `plan()`**: The orders the latest call implies for an account of ``equity`` holding
+- **Function `main()`**: No docstring
+
+### `run_rule_book.py`
+**Module Docstring:** Run the rule book — the PM desk's no-model control (15 highest 12-1 momentum S&P 500
+- **Function `load_config()`**: No docstring
+- **Function `run()`**: One run. Files at most one call a calendar month, always for the last completed
+- **Function `report()`**: The record so far against SPY — the same replay the PM desk's record uses, with
+- **Function `compare()`**: The three records side by side — the PM desk, the rule book and SPY — over the SAME
+- **Function `plan()`**: The orders the call in force implies — printed, never sent.
+- **Function `main()`**: No docstring
+
 ### `run_shadow_paper.py`
 - **Function `load_candidates()`**: Load 'Candidate' edges from the registry.
 - **Function `run_shadow_session()`**: No docstring

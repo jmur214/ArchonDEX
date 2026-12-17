@@ -124,17 +124,23 @@ class AgenticTools:
     # T-327j: {tool_name: fn} describing what a tool CANNOT answer. Never offered as
     # tools (specs() reads _TOOL_SPECS ∩ readers); appended to the rendered result.
     coverage: Dict[str, Reader] = field(default_factory=dict)
+    # The catalogue this instance offers from, and its result-size cap. The analyst
+    # arms use the module's own (the defaults — their behaviour is unchanged); another
+    # desk (intelligence/pm_desk) passes its own catalogue and reuses this dispatcher,
+    # so there is ONE scrub / size-bound / fail-closed path for every tool result.
+    catalogue: Dict[str, Dict[str, Any]] = field(default_factory=lambda: _TOOL_SPECS)
+    max_result_chars: int = MAX_RESULT_CHARS
 
     def specs(self) -> List[Dict[str, Any]]:
         """The Messages-API ``tools`` array — only the tools we have a reader for."""
-        return [{"name": name, "description": _TOOL_SPECS[name]["description"],
-                 "input_schema": _TOOL_SPECS[name]["input_schema"]}
-                for name in _TOOL_SPECS if name in self.readers]
+        return [{"name": name, "description": self.catalogue[name]["description"],
+                 "input_schema": self.catalogue[name]["input_schema"]}
+                for name in self.catalogue if name in self.readers]
 
     def execute(self, name: str, tool_input: Dict[str, Any]) -> "tuple[str, bool]":
         """Run one tool. Returns (result_text, is_error). NEVER raises. The result
         is scrubbed + size-bounded before it goes back to the model."""
-        if name not in _TOOL_SPECS or name not in self.readers:
+        if name not in self.catalogue or name not in self.readers:
             self.trace.append(ToolCallRecord(name, tool_input, True, reason="unknown_tool"))
             return f"error: unknown tool {name!r}", True
         try:
@@ -142,8 +148,9 @@ class AgenticTools:
             scrubbed = _scrub(raw)
             n = len(scrubbed) if isinstance(scrubbed, (list, dict)) else None
             text = json.dumps(scrubbed, default=str)
-            if len(text) > MAX_RESULT_CHARS:
-                text = text[:MAX_RESULT_CHARS] + f"\n…[truncated at {MAX_RESULT_CHARS} chars]"
+            if len(text) > self.max_result_chars:
+                text = (text[:self.max_result_chars]
+                        + f"\n…[truncated at {self.max_result_chars} chars]")
             # T-327j — attach a tool's COVERAGE statement, when it registers one.
             # Registry-driven (a separate `coverage` map), so the dispatcher stays generic
             # and no tool is special-cased here. This is how `query_prices` tells the
