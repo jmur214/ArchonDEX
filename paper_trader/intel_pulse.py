@@ -100,6 +100,11 @@ class IntelPulseResult:
         e = self.event.get("status", "skip")
         nw = ("A" if self.note_written else "") + ("G" if self.agentic_note_written else "")
         nw = f" notes={nw}" if nw else ""
+        # T-442: an input the model was told is broken is said HERE too, not only to the model
+        bad = {**(self.agentic.get("inputs_degraded") or {}),
+               **(self.analyst.get("inputs_degraded") or {})}
+        nw += (" inputs_degraded=" + ",".join(f"{k}:{v}" for k, v in sorted(bad.items()))
+               if bad else "")
         agn = self.agentic.get("n_tool_calls")
         agn = f"(tools={agn})" if agn else ""
         key = "" if self.model_available else " (no key → clean skips)"
@@ -190,6 +195,17 @@ def _atomic_write_json(path: Path, obj: Any) -> None:
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(json.dumps(obj, indent=2, default=str))
     tmp.replace(path)
+
+
+def _degraded_inputs(raw_path: Optional[str]) -> Dict[str, str]:
+    """The bundle sections an analyst arm was told are broken, from its archived raw reply.
+    No archive (the call never happened) is {}; one that cannot be read says so."""
+    if not raw_path:
+        return {}
+    try:
+        return dict(json.loads(Path(raw_path).read_text())["input_sections_degraded"])
+    except Exception as exc:   # noqa: BLE001 — report-only, never raise
+        return {"raw_archive": f"unreadable:{type(exc).__name__}"}
 
 
 def _watchdog_bundle(root: Path, as_of: str) -> Dict[str, Any]:
@@ -332,7 +348,8 @@ def run_intel_pulse(as_of, *, portfolios: Dict[str, Dict[str, float]],
                 # shared governor cap (`llm.max_output_tokens`).
                 max_output_tokens=_arm_cap(settings, CONSTRAINED_CAP_TIER))
             res.analyst = {"status": r.status,
-                           "firewall_rejections": r.firewall_rejections}
+                           "firewall_rejections": r.firewall_rejections,
+                           "inputs_degraded": _degraded_inputs(r.raw_path)}
             if r.note is not None:
                 as_of_s = str(r.note.get("as_of", as_of))
                 # T-348: the name comes from the ONE declaration the
@@ -383,7 +400,8 @@ def run_intel_pulse(as_of, *, portfolios: Dict[str, Dict[str, float]],
                 # deliberately matched on output budget.
                 max_output_tokens=_arm_cap(settings, AGENTIC_CAP_TIER))
             res.agentic = {"status": ar.status, "n_tool_calls": ar.n_tool_calls,
-                           "firewall_rejections": ar.firewall_rejections}
+                           "firewall_rejections": ar.firewall_rejections,
+                           "inputs_degraded": _degraded_inputs(ar.raw_path)}
             if ar.note is not None:
                 as_of_s = str(ar.note.get("as_of", as_of))
                 ap = ANALYST_NOTE_AGENTIC.path_for(base, as_of_s)

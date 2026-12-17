@@ -159,7 +159,7 @@ def test_bundle_carries_market_tape_and_bumps_bundle_version():
     rows = [{"created_at": "2026-08-24T13:00:00Z", "headline": "x", "symbols": ["SPY"]}]
     b = build_bundle("2026-08-25", portfolios={"sleeve": {"SPY": 0.6}},
                      load_panel=_lp(rows))
-    assert b["bundle_version"] == "analyst_input/v2"
+    assert b["bundle_version"] == "analyst_input/v3"     # T-442
     assert b["market_tape"]["degraded"] is False
     assert [i["headline"] for i in b["market_tape"]["items"]] == ["x"]
     # the ticker-scoped news section and its coverage block are untouched

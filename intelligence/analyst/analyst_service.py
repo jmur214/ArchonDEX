@@ -27,7 +27,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
-from intelligence.analyst.context_builder import build_bundle, bundle_sha256, canonical_json
+from intelligence.analyst.context_builder import (
+    build_bundle, bundle_sha256, canonical_json, degraded_sections)
 from intelligence.analyst.cost_governor import CostGovernor
 from intelligence.analyst.note_schema import validate_note
 
@@ -221,6 +222,8 @@ def run_daily_note(as_of, *, portfolios, allowlist, prompt_path,
          # as max_tokens unless it is 0; see _arm_output_cap) — read beside
          # stop_reason, it says which cap a "max_tokens" stop hit
          "max_output_tokens": cap,
+         "input_bundle_version": bundle.get("bundle_version"),
+         "input_sections_degraded": degraded_sections(bundle),
          "input_bundle_sha256": bundle_sha256(bundle)}, default=str))
 
     # record spend regardless of validity (the call happened)

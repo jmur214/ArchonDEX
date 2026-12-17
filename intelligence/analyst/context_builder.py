@@ -30,6 +30,7 @@ from typing import Any, Dict, List, Optional
 ROOT = Path(__file__).resolve().parents[2]
 EVENTS_PARQUET = ROOT / "data" / "research" / "special_situations" / "events.parquet"
 PRED_LOG = ROOT / "data" / "intel" / "analyst_predictions.jsonl"
+NEWS_MAX_AGE_DAYS = 14   # an older item is history, not "the day's news" (T-442)
 
 # Keys that must NEVER appear in the bundle (redaction allowlist-by-denial).
 _SECRET_KEY_RE = re.compile(
@@ -67,10 +68,29 @@ def _portfolio_section(portfolios: Dict[str, Dict[str, float]]) -> Dict[str, Any
     return clean
 
 
+def _newest_per_symbol(items: List[Dict[str, Any]], cap: int) -> List[Dict[str, Any]]:
+    """The newest ``cap`` items for EACH symbol, returned oldest-first. ``items`` is sorted
+    ascending. Per symbol, so one heavily covered ticker cannot crowd out the others."""
+    seen: Dict[str, int] = {}
+    kept: List[Dict[str, Any]] = []
+    for it in reversed(items):
+        if any(seen.get(s, 0) < cap for s in it["symbols"]):
+            kept.append(it)
+            for s in it["symbols"]:
+                seen[s] = seen.get(s, 0) + 1
+    return kept[::-1]
+
+
 def _news_section(as_of: dt.date, symbols: List[str],
                   load_panel=None, max_per_symbol: int = 8) -> Dict[str, Any]:
-    """PIT news for the symbols. created_at < as_of only. Fail-open."""
+    """PIT news for the symbols: the newest ``max_per_symbol`` each, created_at < as_of and at
+    most NEWS_MAX_AGE_DAYS old. Fail-open.
+
+    T-442: a panel read back from parquet holds ``symbols`` as a numpy ARRAY. `row.get("symbols")
+    or ...` raises on an array of two or more, so this section was `news_error:ValueError` on every
+    cloud run from the first; behind that, the cap kept the OLDEST matches on file."""
     try:
+        from intelligence.analyst.agentic_readers import _symbols_of   # one reader of the cell
         if load_panel is None:
             from intelligence.news_panel import load_panel as _lp
             load_panel = _lp
@@ -78,23 +98,27 @@ def _news_section(as_of: dt.date, symbols: List[str],
         if df is None or len(df) == 0:
             return {"items": [], "degraded": True, "reason": "empty_panel"}
         want = {s.upper() for s in symbols}
+        oldest = (as_of - dt.timedelta(days=NEWS_MAX_AGE_DAYS)).isoformat()
+        n_older, newest_match = 0, None
         items: List[Dict[str, Any]] = []
         for _, row in df.iterrows():
-            syms = row.get("symbols") or row.get("tickers") or []
-            if isinstance(syms, str):
-                syms = [syms]
-            hit = want & {str(x).upper() for x in syms}
+            hit = want & (_symbols_of(row.get("symbols")) or _symbols_of(row.get("tickers")))
             if not hit:
                 continue
+            created = str(row.get("created_at"))[:19]
+            newest_match = max(newest_match or created, created)
+            if created[:10] < oldest:
+                n_older += 1
+                continue
             items.append({
-                "created_at": str(row.get("created_at"))[:19],
+                "created_at": created,
                 "symbols": sorted(hit),
                 "headline": str(row.get("headline", ""))[:300],
-                "summary": str(row.get("content", row.get("summary", "")))[:1200],
+                "summary": str(row.get("content") or row.get("summary") or "")[:1200],
             })
-        # deterministic order + per-symbol cap via a stable sort
+        # deterministic order, then the NEWEST under the cap (`load_panel` returns months)
         items.sort(key=lambda x: (x["created_at"], x["headline"]))
-        capped = items[: max_per_symbol * max(1, len(want))]
+        capped = _newest_per_symbol(items, max_per_symbol)
         # T-331b — SEPARATE "the tape is broken" from "your universe isn't covered".
         # The panel can be perfectly healthy while THIS analyst's slice is near-empty:
         # its universe is a 3-ETF sleeve and the news tape is company-tagged (AGG has
@@ -116,6 +140,9 @@ def _news_section(as_of: dt.date, symbols: List[str],
                     "symbols_with_news": covered,
                     "symbols_with_zero_coverage": sorted(want - set(covered)),
                     "matched_items": len(items),
+                    "max_age_days": NEWS_MAX_AGE_DAYS,
+                    "matched_items_too_old": n_older,
+                    "newest_match_created_at": newest_match,
                     "thin_coverage": len(items) == 0,
                     "note": ("the PANEL is healthy; a short/empty item list here means the "
                              "news tape does not cover THESE symbols (ETFs are barely "
@@ -230,9 +257,11 @@ def build_bundle(as_of, *, portfolios: Optional[Dict[str, Dict[str, float]]] = N
 
     bundle = {
         # v2 = T-331bc input repair: + market_tape (ticker-agnostic broad slice).
-        # No other section changed; the version exists so a bundle either side of
-        # the boundary is identifiable from its own bytes.
-        "bundle_version": "analyst_input/v2",
+        # v3 = T-442: the `news` section works (v2's raised on every cloud run) and is
+        # the newest items, at most NEWS_MAX_AGE_DAYS old. No other section changed; the
+        # version exists so a bundle either side of the boundary is identifiable from its
+        # own bytes.
+        "bundle_version": "analyst_input/v3",
         "as_of": as_of.isoformat(),
         "event_state": event_state,               # context only (T-291/T-233)
         "portfolios": _portfolio_section(portfolios),
@@ -243,6 +272,14 @@ def build_bundle(as_of, *, portfolios: Optional[Dict[str, Dict[str, float]]] = N
         "open_predictions": _open_predictions_section(as_of),
     }
     return _scrub(bundle)          # final belt-and-braces secret scrub
+
+
+def degraded_sections(bundle: Dict[str, Any]) -> Dict[str, str]:
+    """{section: reason} for every bundle section that says it is broken. Archived with the raw
+    reply and printed by the daily run: the news section said so for four months, only to the
+    model (T-442)."""
+    return {k: str(v.get("reason") or "unspecified") for k, v in sorted(bundle.items())
+            if isinstance(v, dict) and v.get("degraded")}
 
 
 def canonical_json(bundle: Dict[str, Any]) -> str:
