@@ -370,6 +370,7 @@ class Account:
 
 
 _AFFECTS_ACCOUNT = "What that account collects, scores and trades."
+_FOUND_IT = " found it "             # a reader's routine finding, not what went wrong
 _TAIL_BLOCKS = ("altdata", "news", "econ_health", "source_register")
 _FULL_BLOCKS = ("clock_census", "channel_liveness")
 
@@ -544,7 +545,7 @@ class _Account:
             m = re.search(r"\(\w+: ((?:FAILED|PARTIAL).*)\)$", rest)
             reader = head.split(" -> ")[-1]
             self.dark(feed, f"the cloud's pull reported {m[1]}" if m else
-                      (f"{READERS.get(reader, reader)} found it {rest}" if " -> " in head
+                      (f"{READERS.get(reader, reader)}{_FOUND_IT}{rest}" if " -> " in head
                        else rest))
             return
         main, _, detail = rest.partition("; ")
@@ -578,8 +579,8 @@ def judge_heartbeat(acct: Account, hb: Mapping[str, Any], clock: Clock) -> tuple
 # one list
 # --------------------------------------------------------------------------------------
 def merge(faults: Iterable[Fault]) -> list[Fault]:
-    """One fault per id. The first reading's words stand; a later one adds its own only when
-    they differ, and its source."""
+    """One fault per id. A later reading adds its own words only when they differ, and its
+    source."""
     out: dict[str, Fault] = {}
     for f in faults:
         have = out.get(f.id)
@@ -589,7 +590,7 @@ def merge(faults: Iterable[Fault]) -> list[Fault]:
         have.sources |= f.sources
         have.days |= f.days
         have.since = min((d for d in (have.since, f.since) if d), default=None)
-        if f.what != have.what and f.what not in have.also and len(have.also) < 2:
+        if f.what != have.what and f.what not in have.also:
             have.also.append(f.what)
     return list(out.values())
 
@@ -609,8 +610,16 @@ def fold_consequences(faults: list[Fault], n_accounts: int) -> list[Fault]:
         why = cause.get(f.topic.removeprefix("reader:")) if f.topic.startswith("reader:") else None
         if why is not None:
             why.sources |= f.sources
-            if len(why.also) < 2:
-                why.also.append(f.what)
+            why.also.append(f.what)
         elif not (f.id == "dark:archive_run" and nobody_ran):
             out.append(f)
+    for f in out:
+        _cause_first(f)
     return out
+
+
+def _cause_first(f: Fault, keep: int = 3) -> None:
+    """A feed with several readers has a line from each that merely "found it" old or missing.
+    What failed is said first, and the rest is cut, never the other way round."""
+    said = sorted([f.what, *f.also], key=lambda line: _FOUND_IT in line)
+    f.what, f.also = said[0], said[1:keep + 1]

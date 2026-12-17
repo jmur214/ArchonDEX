@@ -442,7 +442,10 @@ def test_a_failed_8k_pull_is_the_8k_feed_going_dark_whoever_complains(world, tmp
     seen = fw.look(fw.Remote(world.reader(), lambda s: None), world.now, {}, {})
     assert [f.id for f in seen.faults] == ["dark:edgar_8k"]
     fault = seen.faults[0]
-    assert any("event interpreter degraded" in a for a in fault.also), fault.also
+    # the feed has several readers: what failed comes first, however many "found it" missing
+    assert "FAILED (no usable EDGAR daily index in 5d)" in fault.what, fault.what
+    assert "event interpreter degraded" in fault.also[0], fault.also
+    assert len(fault.also) == 3 and all(" found it " in a for a in fault.also[1:])
     assert "event desk" in fault.affects
 
 

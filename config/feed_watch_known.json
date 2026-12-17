@@ -6,9 +6,10 @@
     "run:account-2:halted",
     "run:account-2:reconcile",
     "run:account-2:unexplained-position",
-    "run:account-2:frozen:MTUM"
+    "run:account-2:frozen:MTUM",
+    "econ:account-2:no_trade"
    ],
-   "reason": "Account 2 has been halted on purpose since the MTUM 4-for-1 split of 2026-11-05 was never applied to its ledger. Its reset is prepared and on hold for the owner. Only these four statements about it are silenced: a missed run, an unfinished run, a new frozen ticker or any information fault on account 2 is still reported.",
+   "reason": "Account 2 has been halted on purpose since the MTUM 4-for-1 split of 2026-11-05 was never applied to its ledger. Its reset is prepared and on hold for the owner. It places no orders while it is halted, so its no-trades alarm trips too (it can do so from T-448 on). Only these five statements about it are silenced: a missed run, an unfinished run, a new frozen ticker or any information fault on account 2 is still reported.",
    "declared": "2026-12-15",
    "expires": "2027-01-29"
   },

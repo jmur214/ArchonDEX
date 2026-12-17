@@ -1161,7 +1161,7 @@
 - **Function `unreadable()`**: A feed whose file is there but whose dates cannot be read, or whose file is gone.
 - **Function `clean()`**: One line of provider or program text, safe to email: no addresses, no user paths, no
 - **Function `judge_heartbeat()`**: (faults, current). ``current`` is False when the account did not run on the last due
-- **Function `merge()`**: One fault per id. The first reading's words stand; a later one adds its own only when
+- **Function `merge()`**: One fault per id. A later reading adds its own words only when they differ, and its
 - **Function `fold_consequences()`**: A reader that failed while a source it reads is dark is part of that source's fault.
 
 ### `fetch_8k_edgar_t137.py`
