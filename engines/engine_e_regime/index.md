@@ -94,6 +94,7 @@ All tunable parameters in `config/regime_settings.json`.
   - `def __init__()`
   - `def fit()`: Fit Gaussian HMM on a feature DataFrame.
   - `def predict_proba_at()`: Posterior P(state | features at row) — temporally smoothed.
+  - `def input_gap()`: Why `predict_proba_at`'s answer does NOT rest on x_row's own features; None if it does.
   - `def predict_proba_sequence()`: Posterior P(state | x_{1..T}) for a full feature sequence.
   - `def score()`: Log-likelihood of X_df under the fitted model.
   - `def confidence_from_proba()`: Map a posterior dict to a [0, 1] confidence scalar.

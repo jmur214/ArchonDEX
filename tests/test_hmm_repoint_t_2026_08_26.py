@@ -61,14 +61,11 @@ def test_production_config_points_at_the_validated_model():
 
 # ---- FINDING 1: the HMM is structurally blind before ~2020-05 ---------------
 
-def test_missing_feature_yields_a_uniform_posterior_that_does_NOT_announce_itself():
-    """`[NN-FAIL-CLOSED]` defect, pinned. A NaN in any of the 7 features makes
-    predict_proba_at return a UNIFORM posterior — indistinguishable from genuine
-    maximum uncertainty. Nothing sets degraded=True and the backtest census does
-    not count it (census counts macro_regime, not the HMM).
-
-    This test documents CURRENT behavior. When the fail-closed fix lands, this
-    test SHOULD fail — that is the point; update it then.
+def test_missing_feature_yields_a_uniform_posterior__and_input_gap_says_so():
+    """A NaN in any of the 7 features makes predict_proba_at return a UNIFORM posterior,
+    indistinguishable on its own from genuine maximum uncertainty. Until T-449 nothing
+    said so; `input_gap` now names the missing feature, the detector publishes it as
+    `degraded`, and the census counts the bars (tests/test_hmm_input_gap_t449.py).
     """
     import pandas as pd
     from engines.engine_e_regime.hmm_classifier import HMMRegimeClassifier
@@ -78,6 +75,7 @@ def test_missing_feature_yields_a_uniform_posterior_that_does_NOT_announce_itsel
     proba = clf.predict_proba_at(row)
     assert pytest.approx(1 / 3, abs=1e-9) == proba["crisis"]
     assert len(set(round(v, 12) for v in proba.values())) == 1, "uniform == 'no information'"
+    assert row.index[2] in clf.input_gap(row) and "uniform" in clf.input_gap(row)
 
 
 def test_the_truncated_TLT_source_is_the_cause_and_deep_history_exists_on_disk():
