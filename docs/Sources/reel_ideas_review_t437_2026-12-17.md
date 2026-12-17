@@ -14,7 +14,7 @@ follow-ups: T-438 (name-blind check of the event desk: closed unrun), T-439 (the
 
 The user collected 235 Instagram reels about trading and AI trading machines and had them summarised (187 with trading content, 1,386 idea entries; 48 with none). On 2026-12-17 the director read the summary and checked each idea against this project's ledger, state docs and code, and checked the outside facts in §3 and §4 on the web.
 
-**Most of the ideas have already been tested here and failed, or cannot be held in the Roth (no shorts, no futures, options at Level 2 only).** Nothing in the pile is a large new source of return. The chat reply named four items worth doing. Writing this record closed the first one on the project's own evidence (§2 X7), so **three remained**. All three were worked on 2026-12-16 and none spent a trial:
+**Most of the ideas have already been tested here and failed, or cannot be held in the Roth (no shorts, no futures, options at Level 2 only).** Nothing in the pile is a large new source of return. The chat reply named four items worth doing. Writing this record closed the first one (§3 item 1), so **three remained**. All three were worked on 2026-12-16 and none spent a trial:
 
 | # | Item | What it is | Cost | Ledger row |
 |---|---|---|---|---|
@@ -127,7 +127,7 @@ The text below already carries these corrections.
 
 ### Item 3 (T-440): the option-implied move as the event desk's yardstick
 
-- **The idea.** The T-416 archive stores daily option snapshots (implied volatility, greeks, bid/ask) for 49 symbols. From it, the market's expected move around a filing can be read for free. The question: does the desk's materiality score rank the realised |move| better than the straddle-implied move does? If not, the desk adds nothing the options market does not already price.
+- **The idea.** The T-416 archive stores daily option snapshots (implied volatility, greeks, bid/ask) for 49 symbols. From it, the market's expected move around a filing can be read for free. The question: does the desk's materiality score rank the realised |move| better than the straddle-implied move does? If not, the desk may add nothing the options market does not already price. The test as fixed asks the milder and more useful question: does the score add anything once the implied move is known?
 - **Related but different.** T-413 (E-1) used the implied move to *trade* earnings straddles and was closed unrun on power. T-424 tested forecasts with and without a data source and was closed unrun on power. T-410's census lists implied moves as a display-only "screen" input. None evaluates the event desk against the implied move.
 - **The overlap is good.** The desk reads point-in-time S&P 500 members only (§2.2 Y1), and all 45 archived single names are members. Since 2026-12-02 it made 165 calls over 6 run days: 11 on archived names, 10 of them with usable option prices captured *before* the filing.
 - **Rate and power.** The 2023–2025 filing record gives about 453 separate company-days a year on these names. At the project's bar, an added partial rank correlation of 0.15 needs about 1.5 years, 0.10 about 3.4, and 0.05 about 13.5.
@@ -197,7 +197,7 @@ The reply did not discuss every recurring theme in the source. These are named h
 
 ## 7. Claims register (for the independent review)
 
-The claims keep their first wording; the last column is the settled verdict (the reviewer's, accepted or overruled on evidence; Y-numbers point to §2.2).  Each claim has a check a reviewer can run. "Repo" means the repository at the commit that adds this file.
+The claims keep their first wording; the last column is the settled verdict (the reviewer's, accepted or overruled on evidence; Y-numbers point to §2.2). Each claim has a check a reviewer can run. "Repo" means the repository at the commit that adds this file.
 
 | ID | Claim as first written | How to check | Settled 2026-12-16 |
 |---|---|---|---|

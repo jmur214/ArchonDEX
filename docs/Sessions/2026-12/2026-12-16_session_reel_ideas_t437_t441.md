@@ -24,9 +24,15 @@
 - **A calendar date is a poor key for accounting periods.** The fiscal quarter is unique; the period-end date is not.
 - **Read the paper, not the reel.** The paper behind reel #63 says the opposite of what the reel claims.
 - An options capture from the filing date already knows the news. Use the last close before the filing.
+- **T-442, found on the way.** The AI analyst's ticker news has crashed on every cloud run. The August repair had a
+  pre-stated pass mark that would have shown it; nobody read it. Fix on branch `t442-analyst-news`, not deployed.
 
 ## Pick up next time
 
+- **User decision:** deploy T-442 or not. It is a cohort boundary for the analyst comparison.
+- **Unmerged cloud branch `claude/laughing-mendel-0imj5d`** (19 commits, 2026-12-07): a commissioned audit, a paper
+  stock-picking desk built but not deployed, and a "bet track" proposal that waits for the user's ruling. None of it is
+  in the ledger.
 - **User decision:** approve the T-439 fix or not. If yes, build it on a branch and apply it inside the next re-pin.
 - **2026-12-17, 10:27 CT:** read the first run of `paper-sha-8de0febe`. If clean, switch on the dark-feed alert (T-433)
   with one DRILL email. Check that the 03:00 nightly's `substrate_verify` reads PASS again.
