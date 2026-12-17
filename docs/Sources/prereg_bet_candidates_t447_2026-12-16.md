@@ -218,8 +218,8 @@ anything, which is why this is a bet question.
 ## 13. If a class other than INELIGIBLE comes back
 
 The card still needs rule items 1, 3, 4 and 5. One number to weigh first: at 12 %/yr tracking error, an arm with **no** edge
-falls 10 points behind at some time in its first year with a probability of about 40 %, and one with a true edge of 1 %/yr
-about 38 %. The stop will mostly measure noise, and so will a 12-month review.
+falls 10 points behind at some time in its first year with a probability of 35 to 40 %, and a true edge of 1 %/yr lowers
+that by only about 2 points. The stop will mostly measure noise, and so will a 12-month review.
 
 ## 14. How to freeze and run
 
