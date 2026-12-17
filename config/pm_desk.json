@@ -11,11 +11,11 @@
   "extra": ["SPY", "QQQ", "IWM", "EFA", "EEM", "AGG", "TLT", "IEF", "SHY", "GLD", "XLK", "XLF", "XLE", "XLV", "XLI", "XLY", "XLP", "XLU", "XLB", "XLRE", "XLC"]
  },
  "budget": {
-  "_doc": "The desk's OWN monthly budget and spend ledger, separate from the $30 the analyst, watchdog and event desk share (config/llm_settings.json `llm.monthly_budget_usd`), so this desk cannot starve them and they cannot starve it. The shared `llm.kill_switch` stops this desk too. Fail-closed: a call whose projected cost would breach the budget is refused. Projected costs are deliberately high; the real cost of each call is what gets recorded.",
+  "_doc": "The desk's OWN monthly budget and spend ledger, separate from the $30 the analyst, watchdog and event desk share (config/llm_settings.json `llm.monthly_budget_usd`), so this desk cannot starve them and they cannot starve it. The shared `llm.kill_switch` stops this desk too. Fail-closed: a call whose booked ceiling (see `_doc_max_cost`) would breach the budget is refused. The projected cost is what is booked for a request that was sent and never answered, which may have been billed.",
   "monthly_budget_usd": 30.0,
   "ledger_rel": "data/intel/pm_desk/spend.jsonl",
   "projected_cost_usd": {"weekly_review": 2.5, "daily_check": 0.75},
-  "_doc_max_cost": "The ceiling on ONE call's own spend. The projection above is only what the governor checks before the call; this is what bounds the call while it runs: past it, every further tool request is answered 'answer now', and at most three more turns are allowed.",
+  "_doc_max_cost": "The ceiling on ONE call's own spend. This bounds the call while it runs: past it, every further tool request is answered 'answer now', and past 1.5 times it no further request is sent. So the most one call can cost is 1.5 times the ceiling plus its last turn. That 1.5 times is what is booked on the ledger BEFORE the call and what the monthly budget is checked against; the difference is given back after it.",
   "max_cost_usd": {"weekly_review": 6.0, "daily_check": 2.0}
  },
  "limits": {
@@ -30,11 +30,13 @@
   "max_attempts_per_as_of": 2
  },
  "forward_run": {
-  "_doc": "T-450: the desk's slot in account 1's daily run (paper_trader/pm_desk_step.py), used only when `enabled` is true. The stops and reads are the ones in docs/Sources/prereg_pm_desk_scorecard_2026-12-07.md, evaluated by paper_trader/forward_limits.py from the record itself.",
+  "_doc": "T-450: the desk's slot in account 1's daily run (paper_trader/pm_desk_step.py), used only when `enabled` is true. The stops and reads are the ones in docs/Sources/prereg_pm_desk_scorecard_2026-12-07.md, evaluated by paper_trader/forward_limits.py from the record itself. `drawdown_reviews` takes the date of each written review of a pause; the desk starts again the session after it.",
   "_doc_latest_start_s": "No paid call starts once the run is this old (seconds): the job is killed at 1800, and a weekly review may need 600 plus 180 for its answer.",
-  "latest_start_s": 780,
+  "latest_start_s": 700,
   "max_days": 365,
-  "stops": {"trail_points_month_end": 15, "trail_after_days": 91, "peak_drawdown": 0.25, "drawdown_reviewed": null},
+  "_doc_settled": "A held name whose prices have ended halts the desk until a person writes here what one share became: {\"XYZ\": {\"date\": \"2027-03-01\", \"price\": 41.5}}. From that date the record carries it at that price, and the next call must sell it.",
+  "settled": {},
+  "stops": {"trail_points_month_end": 15, "trail_after_months": 3, "peak_drawdown": 0.25, "drawdown_reviews": []},
   "voided_window": 30,
   "voided_share": 0.2,
   "_doc_reads": "A read whose day has come is reported on every run until `done` names its write-up.",

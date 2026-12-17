@@ -1,12 +1,15 @@
 """tests/test_pm_desk_step_t450.py — the PM desk's slot in account 1's run (T-450).
 
 What these lock:
-  switch      shipped off; off means no price fetch, no model call, no file, no alarm
+  switch      shipped off; off means no file loaded, no price fetch, no model call, no alarm
+  files       the desk's own files load completely and fit together, or nothing is done
   limits      the scorecard's own stop rules, judged from the record's rows; once reached,
               always reached; the shipped numbers are the ones the scorecard states
   time        the call cannot outlive the job it runs in
-  step        one priced panel, one paid call, the control starts with the desk, one row a
-              day; a book that cannot be built writes NO row; a stopped desk spends nothing
+  money       the most a call can cost is on the books, and saved, before it is made
+  step        one complete panel; the day is valued and judged BEFORE a call; the control
+              starts with the desk; one row a session, gaps filled; a book that cannot be
+              valued writes NO row; a stop is final only when a second day confirms it
   main()      the real daily run, off and on: the trading verdict does not move either way
 """
 import datetime as dt
@@ -26,13 +29,14 @@ from intelligence.rule_book import rule_book as rb
 from paper_trader import forward_limits as fl
 from paper_trader import pm_desk_step as step
 from paper_trader.clock_census import ADVANCED, MISS, NOT_DUE, _pm_desk_rolled
+from paper_trader.cloud_state import DURABLE_DIRS, DURABLE_PATHS, PM_DESK_STATE
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_pm_desk as d                                      # noqa: E402
 
 REPO = Path(__file__).resolve().parents[1]
-RULES = {"trail_points_month_end": 15, "trail_after_days": 91, "peak_drawdown": 0.25,
-         "drawdown_reviewed": None}
+RULES = {"trail_points_month_end": 15, "trail_after_months": 3, "peak_drawdown": 0.25,
+         "drawdown_reviews": []}
 
 
 # ── the stop rules ─────────────────────────────────────────────────────────────
@@ -50,11 +54,23 @@ def test_a_test_with_no_rows_has_not_started_and_may_spend():
 def test_the_month_end_limit_waits_for_the_third_month_and_for_the_month_to_end():
     early = _rows(("2027-01-04", 1.0, 1.0), ("2027-01-29", 0.80, 1.0), ("2027-02-01", 0.99, 1.0))
     assert fl.judge(early, RULES, today="2027-02-02").state == fl.RUNNING
-    rows = _rows(("2027-01-04", 1.0, 1.0), ("2027-04-30", 0.84, 1.0))
-    assert fl.judge(rows, RULES, today="2027-05-03").state == fl.RUNNING     # April not over yet
+    rows = _rows(("2027-01-04", 1.0, 1.0), ("2027-04-29", 0.84, 1.0))        # written 04-30
+    assert fl.judge(rows, RULES, today="2027-04-30").state == fl.RUNNING     # April not over yet
+    rows[1].update(as_of="2027-04-30", date="2027-05-03")                    # now it is
+    assert fl.judge(rows, RULES, today="2027-05-03").since == "2027-04-30"
     rows += _rows(("2027-05-03", 0.99, 1.0))                                 # it recovers, too late
     v = fl.judge(rows, RULES, today="2027-05-04")
     assert (v.state, v.since, v.may_spend) == (fl.STOPPED, "2027-04-30", False)
+
+
+def test_after_month_three_means_three_calendar_months():
+    """Started 01-30: month 3 is over on 04-30, 90 days later. Started 11-30: on 02-28."""
+    for start, end, nxt in (("2027-01-29", "2027-04-30", "2027-05-03"),
+                            ("2026-11-30", "2027-02-28", "2027-03-01")):
+        rows = _rows((start, 1.0, 1.0), (end, 0.84, 1.0), (nxt, 0.9, 1.0))
+        assert fl.judge(rows, RULES, today="2027-05-10").since == end
+    rows = _rows(("2027-02-01", 1.0, 1.0), ("2027-04-30", 0.80, 1.0), ("2027-05-03", 0.9, 1.0))
+    assert fl.judge(rows, RULES, today="2027-05-10").state == fl.RUNNING
 
 
 def test_a_bad_day_inside_a_month_is_not_a_month_end():
@@ -82,8 +98,21 @@ def test_a_fall_from_the_peak_pauses_until_a_person_reviews_it():
                  ("2027-01-13", 1.39, 1.3))
     v = fl.judge(rows, RULES, today="2027-01-14")
     assert (v.state, v.since, v.may_spend) == (fl.PAUSED, "2027-01-12", False)
-    seen = {**RULES, "drawdown_reviewed": "2027-01-13"}
+    seen = {**RULES, "drawdown_reviews": ["2027-01-13"]}
+    assert fl.judge(rows, seen, today="2027-01-13").state == fl.PAUSED      # reviewed that day
     assert fl.judge(rows, seen, today="2027-01-14").may_spend
+    assert fl.pauses(rows, RULES) == [("2027-01-12", None)]
+    assert fl.pauses(rows, seen) == [("2027-01-12", "2027-01-13")]
+
+
+def test_a_review_starts_the_peak_again_and_a_second_fall_pauses_again():
+    rows = _rows(("2027-01-04", 2.0, 1.0), ("2027-01-05", 1.4, 1.0), ("2027-01-06", 1.3, 1.0),
+                 ("2027-01-07", 1.25, 1.0), ("2027-01-08", 0.97, 1.0))
+    rules = {**RULES, "drawdown_reviews": ["2027-01-06"]}
+    assert fl.pauses(rows[:4], rules) == [("2027-01-05", "2027-01-06")]     # 1.25 of 1.30
+    assert fl.pauses(rows, rules) == [("2027-01-05", "2027-01-06"), ("2027-01-08", None)]
+    # a review written before the fall lifts nothing
+    assert fl.pauses(rows, {**RULES, "drawdown_reviews": ["2027-01-04"]}) == [("2027-01-05", None)]
 
 
 def test_the_window_ends_and_a_stop_outranks_the_end():
@@ -105,8 +134,13 @@ def test_a_read_is_reported_from_its_day_until_it_is_written_up():
 
 def test_the_voided_share_needs_a_full_window():
     rows = _rows(*[(str(x.date()), 1.0, 1.0) for x in pd.bdate_range("2027-01-04", periods=30)])
-    for r in rows[:7]:
-        r["call"] = "invalid:not_json"
+    tried = ("invalid:not_json", "error:KeyError", "skipped:model_call_error:PMCallError",
+             "skipped:refusal", "skipped:loop_exhausted", "skipped:attempts_exhausted(2)",
+             "invalid:x")
+    for r, call in zip(rows, tried):
+        r["call"] = call
+    for r, call in zip(rows[7:], ("skipped:late", "skipped:budget", "none:no_run")):
+        r["call"] = call                                     # not asked is not voided
     assert fl.voided_share(rows[:29], 30) is None
     assert fl.voided_share(rows, 30) == pytest.approx(7 / 30)
 
@@ -119,7 +153,8 @@ def test_the_shipped_switch_is_off_and_its_numbers_are_the_scorecards():
     assert "falls more than 25 % from its own peak" in card and run["stops"]["peak_drawdown"] == 0.25
     assert ("After month 3, the book trails SPY by more than 15 points since its start at any "
             "month-end: stop." in card)
-    assert run["stops"]["trail_points_month_end"] == 15 and run["stops"]["trail_after_days"] == 91
+    assert run["stops"]["trail_points_month_end"] == 15 and run["stops"]["trail_after_months"] == 3
+    assert run["settled"] == {} and run["stops"]["drawdown_reviews"] == []
     assert "More than 20 % of calls voided over any 30 sessions" in card
     assert (run["voided_share"], run["voided_window"]) == (0.2, 30)
     assert [r["after_days"] for r in run["reads"]] == [28, 91, 182, 365]
@@ -205,19 +240,50 @@ def _book(*syms, w=0.2):
     return d._final(d._reply([d._pos(s, w) for s in syms]))
 
 
+class _Cloud:
+    """Stands in for CloudState: what it was asked, and what was on disk when it saved."""
+
+    def __init__(self, root, lost=(), not_saved=()):
+        self.root, self.lost, self.not_saved, self.saves = root, list(lost), list(not_saved), []
+
+    def pull_set(self, rels):
+        self.pulled = list(rels)
+        return self.lost
+
+    def push_set(self, rels):
+        raw = sorted((self.root / "data/intel/pm_desk/raw").glob("*.json"))
+        self.saves.append([json.loads(p.read_text())["stopped"] for p in raw])
+        return self.not_saved
+
+
 def _day(root, now=MON, replies=None, closes=None, **kw):
     """One day. ``replies`` default: the model answers at once, and once more when it is sent
     back for names it has not read up on."""
-    sess = d.FakeSession([_book("S39", "S38"), _book("S39", "S38")] if replies is None else replies)
-    pushes = []
+    sess = replies if hasattr(replies, "post") else d.FakeSession(
+        [_book("S39", "S38"), _book("S39", "S38")] if replies is None else replies)
+    cloud = kw.pop("cloud", None) or _Cloud(root)
     got = step.run_step(root, now=now, closes=_upto(closes or _prices(), now),
-                        universe=NAMES + ["SPY"], session=sess, out=lambda *_: None,
-                        push=kw.pop("push", lambda: pushes.append(1) or True), **kw)
-    return got, sess, pushes
+                        universe=kw.pop("universe", NAMES + ["SPY"]), session=sess,
+                        out=lambda *_: None, cloud=cloud, **kw)
+    return got, sess, cloud
+
+
+def _record(root):
+    return json.loads((root / step.RECORD_REL).read_text())
 
 
 def _rec(root):
-    return json.loads((root / step.RECORD_REL).read_text())["days"]
+    return _record(root)["days"]
+
+
+def _edit(root, change):
+    rec = _record(root)
+    change(rec)
+    (root / step.RECORD_REL).write_text(json.dumps(rec))
+
+
+def _later(n):
+    return MON + dt.timedelta(days=n)
 
 
 def test_off_means_nothing_is_fetched_called_or_written(root):
@@ -226,13 +292,13 @@ def test_off_means_nothing_is_fetched_called_or_written(root):
     class Boom:
         def __getattr__(self, name):
             raise AssertionError(f"the step touched the broker: {name}")
-    assert step.run_step(root, now=MON, client=Boom()) == {"status": "off", "problems": []}
+    assert step.run_step(root, now=MON, client=Boom(), cloud=Boom()) == {"status": "off", "problems": []}
     assert not (root / "data").exists()
     assert _pm_desk_rolled(root, "2026-11-30").status == NOT_DUE
 
 
 def test_the_first_day_files_both_books_for_the_same_session_and_writes_one_row(root):
-    got, sess, pushes = _day(root)
+    got, sess, cloud = _day(root)
     assert got["status"] == fl.RUNNING and got["call"] == "ok" and got["cost_usd"] > 0
     desk, bad = pm_service.load_calls(str(root / "data/intel/pm_desk/calls"))
     rule, bad2 = pm_service.load_calls(str(root / "data/intel/rule_book/calls"))
@@ -241,7 +307,11 @@ def test_the_first_day_files_both_books_for_the_same_session_and_writes_one_row(
     assert "SPY" not in {p["symbol"] for p in rule[0]["positions"]}
     row, = _rec(root)
     assert (row["date"], row["as_of"], row["book"], row["bench"]) == ("2026-11-30", "2026-11-27", 1, 1)
-    assert len(pushes) == 2                                  # the paid call, then the row
+    assert got["problems"] == ["desk tools with no data: "
+                               "['filings', 'fundamentals', 'news']"]
+    assert (row["n_calls"], row["n_rule_calls"], row["spent"]) == (1, 1, got["cost_usd"])
+    # saved with the attempt on the books BEFORE the model was asked, after it, and at the end
+    assert cloud.saves == [["started"], ["end_turn"], ["end_turn"]]
     assert _pm_desk_rolled(root, "2026-11-30").status == ADVANCED
     assert _pm_desk_rolled(root, "2026-12-01").status == MISS
 
@@ -249,7 +319,7 @@ def test_the_first_day_files_both_books_for_the_same_session_and_writes_one_row(
 def test_the_next_days_add_one_row_each_and_match_a_replay_by_hand(root):
     closes = _prices()
     _day(root)
-    for n, now in enumerate((MON + dt.timedelta(days=1), MON + dt.timedelta(days=2)), 2):
+    for n, now in enumerate((_later(1), _later(2)), 2):
         got, sess, _ = _day(root, now=now)
         assert got["n_days"] == n and got["call"] == "ok" and got["mode"] == "daily_check"
         assert max(sess.timeouts) <= 300 + TIME_GRACE_S      # the daily limit reached the call
@@ -285,71 +355,401 @@ def test_a_voided_first_call_writes_no_row_and_no_control(root):
 
 def test_a_voided_later_call_still_writes_the_days_row(root):
     _day(root)
-    got, _, _ = _day(root, now=MON + dt.timedelta(days=1), replies=[d._final("hm"), d._final("hm")])
+    got, _, _ = _day(root, now=_later(1), replies=[d._final("hm"), d._final("hm")])
     assert got["call"].startswith("invalid") and got["n_days"] == 2
 
 
-def test_a_held_name_with_no_prices_writes_no_row(root):
+# ── the desk's own files ───────────────────────────────────────────────────────
+def test_files_that_could_not_be_loaded_stop_everything(root):
+    """A partial copy reads as "never happened": a record started over, a call paid twice."""
+    got, sess, cloud = _day(root, replies=[], cloud=_Cloud(root, lost=["data/intel/pm_desk/calls/"]))
+    assert got["status"] == "error:state_not_loaded" and "no call made" in got["problems"][0]
+    assert cloud.pulled == PM_DESK_STATE and cloud.saves == [] and sess.bodies == []
+    assert not (root / step.RECORD_REL).exists()
+
+
+def _lose(root, what):
+    if what == "a desk call":
+        (root / "data/intel/pm_desk/calls/call_2026-11-30.json").rename(root / "gone.json")
+    elif what == "the control's call":
+        (root / "data/intel/rule_book/calls/call_2026-11-27.json").rename(root / "gone.json")
+    elif what == "the ledger":
+        (root / "data/intel/pm_desk/spend.jsonl").rename(root / "gone.jsonl")
+    elif what == "the record":
+        (root / step.RECORD_REL).rename(root / "gone.json")
+    else:
+        (root / "data/intel/pm_desk/calls/call_2026-11-30.json").write_text('{"cut sh')
+
+
+@pytest.mark.parametrize("what, said", [
+    ("a desk call", "desk calls: 1 found, 2"), ("the control's call", "rule book calls: 0 found, 1"),
+    ("the ledger", "dollars on the spend ledger: 0 found"), ("the record", "the record is gone"),
+    ("half a file", "unreadable call file")])
+def test_files_that_do_not_fit_together_stop_everything(root, what, said):
     _day(root)
-    closes = {k: v for k, v in _prices().items() if k != "S39"}
-    with pytest.raises(ValueError, match="S39"):
-        _day(root, now=MON + dt.timedelta(days=1), closes=closes, replies=[])
+    _day(root, now=_later(1))
+    _lose(root, what)
+    got, sess, cloud = _day(root, now=_later(2), replies=[])
+    assert got["status"] == "error:state_incomplete" and said in got["problems"][0]
+    assert sess.bodies == [] and cloud.saves == []
+    assert _pm_desk_rolled(root, "2026-12-02").status == MISS
+
+
+def test_a_damaged_record_is_never_started_over(root):
+    (root / step.RECORD_REL).parent.mkdir(parents=True)
+    (root / step.RECORD_REL).write_text('{"days": "gone"}')
+    with pytest.raises(ValueError, match="pm_desk_record"):
+        _day(root, replies=[])
+    assert (root / step.RECORD_REL).read_text() == '{"days": "gone"}'
+    assert _pm_desk_rolled(root, "2026-11-30").status == MISS
+
+
+def test_a_run_killed_after_its_first_call_goes_on_from_that_call(root):
+    _day(root)
+    (root / step.RECORD_REL).rename(root / "gone.json")      # one call, no row yet: no loss
+    got, _, _ = _day(root, now=_later(1))
+    assert got["n_days"] == 2 and [r["as_of"] for r in _rec(root)] == ["2026-11-27", "2026-11-30"]
+
+
+def test_the_desks_files_are_its_own_and_are_all_there():
+    """Not in the lists every account syncs: a failure here must not fail another account."""
+    desk, rule = (json.loads((REPO / f"config/{n}.json").read_text()) for n in ("pm_desk", "rule_book"))
+    assert set(PM_DESK_STATE) == {
+        desk["paths"]["calls_dir"] + "/", desk["paths"]["raw_dir"] + "/",
+        rule["paths"]["calls_dir"] + "/", desk["budget"]["ledger_rel"], step.RECORD_REL}
+    assert PM_DESK_STATE[-1] == step.RECORD_REL              # never claims an unsaved call
+    assert not [x for x in DURABLE_PATHS + DURABLE_DIRS if "pm_desk" in x or "rule_book" in x]
+
+
+def test_the_set_is_saved_in_order_up_to_a_failure_and_loaded_whole(tmp_path):
+    import subprocess
+
+    import test_t412_review_locks_2026_11_24 as r
+    a, b = tmp_path / "a", tmp_path / "b"
+    for rel in ("raw/x.json", "spend.jsonl", "rec.json"):
+        (a / rel).parent.mkdir(parents=True, exist_ok=True)
+        (a / rel).write_text(rel)
+    rels = ["raw/", "calls/", "spend.jsonl", "rec.json"]
+    up = r.SimCloud(tmp_path / "s3", a)
+    assert up.push_set(rels) == []                           # calls/ does not exist here: fine
+    down = r.SimCloud(tmp_path / "s3", b)
+    assert down.pull_set(rels) == []
+    assert [(b / x).read_text() for x in ("raw/x.json", "spend.jsonl", "rec.json")] == [
+        "raw/x.json", "spend.jsonl", "rec.json"]
+    assert r.SimCloud(tmp_path / "empty", tmp_path / "c").pull_set(rels) == []      # a first run
+
+    def refuse(word, err):
+        def aws(self, *args, timeout_s=None):
+            bad = any(word in str(x) for x in args)
+            self.ops.append(args[2])
+            return subprocess.CompletedProcess(args, 1 if bad else 0, "", err if bad else "")
+        return type("Refusing", (r.SimCloud,), {"_aws": aws})
+    c = refuse("spend", "An error occurred (AccessDenied)")(tmp_path / "s3", a)
+    assert c.push_set(rels) == ["spend.jsonl", "rec.json"]   # the record was not sent ahead
+    assert len(c.ops) == 2
+    c = refuse("spend", "Could not connect to the endpoint URL")(tmp_path / "s3", b)
+    assert c.pull_set(rels) == ["spend.jsonl"]
+    c = refuse("raw", "An error occurred (404) when calling HeadObject: Not Found")(tmp_path / "s3", b)
+    assert c.pull_set(rels) == ["raw/"]                      # a directory is never "not found"
+    c = refuse("spend", "An error occurred (404) when calling HeadObject: Not Found")(tmp_path / "s3", b)
+    assert c.pull_set(rels) == []
+
+
+# ── one complete panel ─────────────────────────────────────────────────────────
+def _shift(closes, names, days=1):
+    return {k: (v.iloc[:-days] if k in names else v) for k, v in closes.items()}
+
+
+def test_a_panel_that_is_not_complete_through_the_last_session_spends_nothing(root):
+    _day(root)
+    now = _later(1)
+    full = _upto(_prices(), now)
+    for closes, said in (
+            ({k: v for k, v in full.items() if k != "SPY"}, "SPY close is missing"),
+            (_shift(full, list(full)), "SPY close is 2026-11-27, not 2026-11-30"),
+            (_shift(full, NAMES[:3]), "only 38 of 41 names")):
+        got, sess, _ = _day(root, now=now, closes=closes, replies=[])
+        assert got["status"] == "error:prices" and said in got["problems"][0] and sess.bodies == []
     assert len(_rec(root)) == 1 and _pm_desk_rolled(root, "2026-12-01").status == MISS
+    got, _, _ = _day(root, now=now, closes=_shift(full, NAMES[:2]))          # 39 of 41
+    assert got["call"] == "ok"
 
 
-def test_a_broken_price_fetch_spends_nothing(root):
-    closes = {k: v for k, v in _prices().items() if k not in NAMES[:5]}
-    got, sess, _ = _day(root, closes=closes, replies=[])
-    assert got["status"] == "error:prices" and sess.bodies == [] and got["problems"]
+def test_a_holiday_is_not_a_missing_session():
+    assert step.session_before("2026-11-27") == "2026-11-25"                 # Thanksgiving
+    assert step.session_before("2026-11-30") == "2026-11-27"
 
 
-def test_a_late_run_makes_no_call_and_still_keeps_the_record(root):
+@pytest.mark.parametrize("gone", ["every price", "the last price"])
+def test_a_held_name_without_a_price_waits_for_a_person_and_can_be_settled(root, gone):
     _day(root)
-    got, sess, _ = _day(root, now=MON + dt.timedelta(days=1), replies=[], elapsed_s=781)
+    now, full = _later(2), _prices()
+    _day(root, now=_later(1))
+    closes = _upto(full, now)
+    if gone == "every price":
+        closes.pop("S39")
+    else:
+        closes = _shift(closes, ["S39"])
+    got, sess, _ = _day(root, now=now, closes=closes, replies=[])
+    assert got["status"].startswith("error:") and "S39" in got["problems"][0] and sess.bodies == []
+    assert len(_rec(root)) == 2 and _pm_desk_rolled(root, "2026-12-02").status == MISS
+    if gone == "every price":
+        return
+    cfg = json.loads((root / "config/pm_desk.json").read_text())
+    worth = round(2 * float(closes["S39"].iloc[-1]), 4)
+    cfg["forward_run"]["settled"] = {"S39": {"date": "2026-12-01", "price": worth}}
+    _config(root, **cfg)
+    got, _, _ = _day(root, now=now, closes=closes, replies=[_book("S38"), _book("S38")])
+    assert got["status"] == fl.RUNNING and got["book"] == pytest.approx(1.2, abs=0.01)
+    got, _, _ = _day(root, now=_later(3), closes=_shift(_upto(full, _later(3)), ["S39"], 2))
+    call = json.loads((root / "data/intel/pm_desk/calls/call_2026-12-02.json").read_text())
+    assert {p["symbol"] for p in call["positions"]} == {"S38"}               # cannot be bought
+
+
+def test_an_unadjusted_split_waits_one_day_and_a_real_move_does_not(root):
+    _day(root)
+    _day(root, now=_later(1))
+    for factor, status in ((0.5, "error:split_suspected"), (10.0, "error:split_suspected"),
+                           (0.6, fl.RUNNING)):
+        closes = _prices()
+        closes["S38"] = closes["S38"].copy()
+        closes["S38"]["2026-12-01":] *= factor
+        got, sess, _ = _day(root, now=_later(2), closes=closes,
+                            replies=None if status == fl.RUNNING else [])
+        assert got["status"] == status, got["problems"]
+
+
+def test_the_real_fetch_asks_for_every_name_the_record_needs(root, monkeypatch):
+    """No panel handed in, as in the daily run: the universe, every called name of both books
+    and SPY, closes before today only, back past the first call."""
+    from scripts import run_pm_desk as desk
+    _day(root)
+    asked = {}
+
+    def fetch(client, symbols, *, before, lookback_days):
+        asked.update(client=client, symbols=symbols, before=before, days=lookback_days)
+        return {k: v for k, v in _upto(_prices(), _later(400)).items()
+                if v.index[-1] < pd.Timestamp(before) or True}
+    monkeypatch.setattr(desk, "fetch_panel", lambda *a, **k: _upto(fetch(*a, **k), _later(1)))
+    monkeypatch.setattr(desk, "resolve_universe", lambda cfg, r, day: NAMES[:30] + ["SPY"])
+    monkeypatch.setattr("scripts.run_rule_book.PANEL_DAYS", 10)
+    got = step.run_step(root, now=_later(1), client="the broker", session=d.FakeSession([]),
+                        elapsed=lambda: 9999, out=lambda *_: None)
+    assert got["n_days"] == 2 and asked["client"] == "the broker" and asked["before"] == "2026-12-01"
+    assert {"S39", "S38", "SPY"} <= set(asked["symbols"]) and len(asked["symbols"]) > 31
+    assert asked["days"] >= 400
+    monkeypatch.setattr("scripts.run_rule_book.PANEL_DAYS", 999)
+    step.run_step(root, now=_later(1), session=d.FakeSession([]), elapsed=lambda: 9999,
+                  out=lambda *_: None)
+    assert asked["days"] == 999
+
+
+# ── money ──────────────────────────────────────────────────────────────────────
+def _ledger(root):
+    p = root / "data/intel/pm_desk/spend.jsonl"
+    return [json.loads(x)["cost_usd"] for x in p.read_text().splitlines()] if p.exists() else []
+
+
+def test_a_call_that_cannot_be_saved_first_is_not_made(root):
+    got, sess, _ = _day(root, replies=[], cloud=_Cloud(root, not_saved=["x"]))
+    assert sess.bodies == [] and got["call"] == "skipped:cannot_save_before_paying"
+    assert _ledger(root) == [9.0, -9.0] and "NOT saved" in got["problems"][-1]
+    got, sess, _ = _day(root)                                # nothing was paid: it may try again
+    assert got["call"] == "ok"
+    raw = [json.loads(p.read_text()) for p in sorted((root / "data/intel/pm_desk/raw").glob("*"))]
+    assert sorted((r["attempt"], r["stopped"]) for r in raw) == [(1, "not_saved"), (2, "end_turn")]
+
+
+def test_a_run_killed_during_the_call_leaves_the_attempt_and_its_ceiling_on_the_books(root):
+    class Kill(BaseException):
+        pass
+
+    class Dies:
+        def post(self, *a, **k):
+            raise Kill
+    for n in (1, 2):
+        with pytest.raises(Kill):
+            _day(root, replies=Dies())
+        assert _ledger(root) == [9.0] * n
+    got, sess, _ = _day(root, replies=[])                    # two attempts that may have been paid
+    assert sess.bodies == [] and got["call"] == "skipped:attempts_exhausted(2)"
+
+
+def test_a_request_that_was_sent_and_never_answered_is_booked(root):
+    import requests
+
+    class NoAnswer:
+        def post(self, *a, **k):
+            raise requests.exceptions.ReadTimeout()
+
+    class NoLine:
+        def post(self, *a, **k):
+            raise requests.exceptions.ConnectionError()
+    got, _, _ = _day(root, replies=NoAnswer())
+    assert got["call"] == "skipped:model_call_error:PMCallError" and got["cost_usd"] == 2.5
+    assert sum(_ledger(root)) == pytest.approx(2.5)
+    assert pm_service.paid_attempts(str(root / "data/intel/pm_desk/raw"), "2026-11-27") == 1
+
+
+def test_the_months_budget_is_checked_against_the_most_a_call_can_cost(root):
+    p = root / "data/intel/pm_desk/spend.jsonl"
+    p.parent.mkdir(parents=True)
+    p.write_text(json.dumps({"ts": "2026-11-05T14:00:00+00:00", "month": "2026-11",
+                             "cost_usd": 21.5}) + "\n")
+    got, sess, _ = _day(root, replies=[])                    # 21.5 + 9 is over 30; + 2.5 is not
+    assert sess.bodies == [] and got["call"].startswith("skipped:") and "budget" in got["call"]
+
+
+def test_no_call_is_made_once_it_could_know_what_the_book_will_pay(root):
+    """The book buys at today's close. After 12:30 in New York a call may have seen it."""
+    _day(root)
+    late = _later(1).replace(hour=17, minute=30)             # 12:30 EST
+    got, sess, _ = _day(root, now=late, replies=[])
+    assert sess.bodies == [] and got["call"] == "skipped:too_late_for_todays_close"
+    assert got["n_days"] == 2
+    got, _, _ = _day(root, now=late - dt.timedelta(minutes=1))
+    assert got["call"] == "ok" and _rec(root)[-1]["call"] == "ok"
+
+
+def test_the_clock_is_read_again_after_the_prices_are_in(root, monkeypatch):
+    from scripts import run_pm_desk as desk
+    _day(root)
+    age = {"s": 650.0}
+
+    def slow(*a, **k):
+        age["s"] += 51
+        return _upto(_prices(), _later(1))
+    monkeypatch.setattr(desk, "fetch_panel", slow)
+    sess = d.FakeSession([])
+    got = step.run_step(root, now=_later(1), universe=NAMES + ["SPY"], session=sess,
+                        elapsed=lambda: age["s"], out=lambda *_: None)
     assert sess.bodies == [] and got["call"] == "skipped:late" and got["n_days"] == 2
-    assert any("781s old" in p for p in got["problems"])
+    assert any("701s old" in p for p in got["problems"])
 
 
-def _plant(root, *points):
-    (root / step.RECORD_REL).parent.mkdir(parents=True, exist_ok=True)
-    (root / step.RECORD_REL).write_text(json.dumps({"_schema": step.SCHEMA, "days": _rows(*points)}))
+# ── the limits, on the day and after ───────────────────────────────────────────
+def _rules(root, **stops):
+    cfg = json.loads((root / "config/pm_desk.json").read_text())
+    cfg["forward_run"]["stops"] = stops
+    _config(root, **cfg)
 
 
-def test_a_stopped_desk_fetches_nothing_spends_nothing_and_says_so(root):
-    _plant(root, ("2026-06-01", 1.0, 1.0), ("2026-10-30", 0.8, 1.0), ("2026-11-27", 0.99, 1.0))
-    got, sess, _ = _day(root, replies=[])
-    assert got["status"] == fl.STOPPED and sess.bodies == [] and "write it up" in got["problems"][0]
-    assert len(_rec(root)) == 3 and _pm_desk_rolled(root, "2026-11-30").status == NOT_DUE
+def _crash(day="2026-12-01", factor=0.4):
+    closes = _prices()
+    for s in ("S39", "S38"):
+        closes[s] = closes[s].copy()
+        closes[s][day:] *= factor
+    return closes
 
 
-def test_a_paused_desk_makes_no_call_but_its_record_goes_on(root):
+def test_a_limit_is_judged_with_today_in_it_before_any_money_is_spent(root):
+    _rules(root, trail_points=10)
     _day(root)
-    rec = json.loads((root / step.RECORD_REL).read_text())
-    rec["days"] = _rows(("2026-11-25", 1.5, 1.0), ("2026-11-26", 1.0, 1.0)) + rec["days"]
-    (root / step.RECORD_REL).write_text(json.dumps(rec))
-    got, sess, _ = _day(root, now=MON + dt.timedelta(days=1), replies=[])
-    assert sess.bodies == [] and got["call"] == "skipped:paused" and got["n_days"] == 4
+    _day(root, now=_later(1))
+    got, sess, _ = _day(root, now=_later(2), closes=_crash(), replies=[])
+    assert got["status"] == fl.STOPPED and sess.bodies == [] and got["call"] == "skipped:stopped"
+    assert any("to be confirmed" in p for p in got["problems"]) and "closed" not in _record(root)
+    # the next day's prices agree: now it is final, and nothing is fetched or paid again
+    got, sess, _ = _day(root, now=_later(3), closes=_crash(), replies=[])
+    assert got["status"] == fl.STOPPED and _record(root)["closed"]["since"] == "2026-12-01"
+    assert sess.bodies == [] and got["n_days"] == 4
+    got = step.run_step(root, now=_later(4), client=None, out=lambda *_: None)
+    assert got["status"] == fl.STOPPED and "write it up" in got["problems"][0]
+    assert len(_rec(root)) == 4 and _pm_desk_rolled(root, "2026-12-04").status == NOT_DUE
 
 
-def test_the_day_a_limit_is_reached_is_said_the_same_day(root):
-    _plant(root, ("2026-06-01", 1.0, 1.0), ("2026-10-30", 0.8, 1.0))     # October not over yet
-    got, _, _ = _day(root)
-    assert got["call"] == "ok" and got["status"] == fl.STOPPED
-    assert any("now stopped: 20.0 points behind" in p for p in got["problems"])
+def test_a_stop_that_the_next_days_prices_do_not_confirm_is_not_a_stop(root):
+    _rules(root, trail_points=10)
+    _day(root)
+    _day(root, now=_later(1))
+    got, _, _ = _day(root, now=_later(2), closes=_crash(), replies=[])
+    assert got["status"] == fl.STOPPED
+    got, _, _ = _day(root, now=_later(3))                    # the source corrected itself
+    assert got["status"] == fl.RUNNING and got["call"] == "ok" and "closed" not in _record(root)
+    assert any("a past value changed: book on 2026-12-01" in p for p in got["problems"])
+    row = _rec(root)[2]
+    assert row["book_first"] < 0.8 and row["book"] == pytest.approx(1, abs=0.02)
+
+
+def test_a_paused_desk_buys_nothing_until_the_session_after_the_review(root):
+    _rules(root, peak_drawdown=0.2)
+    _day(root, replies=[_book("S39", "S38", "S37"), _book("S39", "S38", "S37")])
+    _day(root, now=_later(1), replies=[_book("S39", "S38", "S01"), _book("S39", "S38", "S01")])
+    _day(root, now=_later(2), closes=_crash("2026-12-02"))    # files a call on 12-01's close
+    for n in (3, 4):
+        got, sess, _ = _day(root, now=_later(n), closes=_crash("2026-12-02"), replies=[])
+        assert got["status"] == fl.PAUSED and got["call"] == "skipped:paused" and sess.bodies == []
+    held = _rec(root)[-1]["n_open"]
+    _rules(root, peak_drawdown=0.2, drawdown_reviews=["2026-12-04"])
+    got, sess, _ = _day(root, now=_later(4), closes=_crash("2026-12-02"), replies=[])
+    assert got["status"] == fl.PAUSED and _rec(root)[-1]["n_open"] == held     # the review's day
+    got, sess, _ = _day(root, now=_later(7), closes=_crash("2026-12-02"),
+                        replies=[_book("S01"), _book("S01")])
+    assert got["status"] == fl.RUNNING and got["call"] == "ok" and got["n_days"] == 6
+
+
+def test_a_pause_that_begins_in_a_session_without_a_run_stops_what_came_after_it(root):
+    """12-02 crashes while the machine is down. The filled-in rows hold the pause, so the
+    call in force may not re-balance into the fall on 12-03."""
+    _rules(root, peak_drawdown=0.2)
+    _day(root)
+    _day(root, now=_later(1))
+    closes = _crash("2026-12-01", 0.4)
+    got, sess, _ = _day(root, now=_later(4), closes=closes, replies=[])
+    rows = _rec(root)
+    assert [r["call"] for r in rows[2:]] == [step.NO_RUN, step.NO_RUN, "skipped:paused"]
+    assert [r.get("filled") for r in rows[2:]] == [True, True, None]
+    assert any("2 session(s) without a run" in p for p in got["problems"])
+    from intelligence.pm_desk import pm_book
+    calls, _ = pm_service.load_calls(str(root / "data/intel/pm_desk/calls"))
+    by_hand = pm_book.replay(calls, closes, upto="2026-12-03", halted=fl.pauses(rows, {
+        "peak_drawdown": 0.2}))
+    assert fl.pauses(rows, {"peak_drawdown": 0.2}) == [("2026-12-01", None)]
+    assert rows[-1]["book"] == pytest.approx(float(by_hand.nav.iloc[-1]), abs=1e-6)
+
+
+def test_the_window_ends_the_desk(root):
+    cfg = json.loads((root / "config/pm_desk.json").read_text())
+    cfg["forward_run"].update(max_days=5, reads=[{"id": "last", "after_days": 5, "done": None}])
+    _config(root, **cfg)
+    _day(root)
+    got, sess, _ = _day(root, now=_later(2), replies=[])     # day 5 since 11-27
+    assert got["status"] == fl.ENDED and sess.bodies == [] and got["n_days"] == 3
+    assert _record(root)["closed"]["state"] == fl.ENDED
+    got, _, _ = _day(root, now=_later(3), replies=[])
+    assert got["status"] == fl.ENDED and any("the last read is due" in p for p in got["problems"])
+    assert _pm_desk_rolled(root, "2026-12-03").status == NOT_DUE
+
+
+@pytest.mark.parametrize("sym, w", [("ZZZ", 0.1), ("S01", 0.21)])
+def test_a_filed_call_that_breaks_the_mandate_stops_the_desk(root, monkeypatch, sym, w):
+    from scripts import run_pm_desk as desk
+    _day(root)
+
+    def bad(r, **kw):
+        old = json.loads((root / "data/intel/pm_desk/calls/call_2026-11-27.json").read_text())
+        old.update(as_of="2026-11-30")
+        old["positions"][0].update(symbol=sym, target_weight=w)
+        (root / "data/intel/pm_desk/calls/call_2026-11-30.json").write_text(json.dumps(old))
+        return {"status": "ok", "cost_usd": 0.1, "mode": "daily_check"}
+    monkeypatch.setattr(desk, "run", bad)
+    got, _, _ = _day(root, now=_later(1))
+    assert got["status"] == fl.STOPPED and any("breaks the mandate" in p for p in got["problems"])
+    assert _record(root)["closed"]["since"] == "2026-11-30"
 
 
 def test_a_read_that_is_due_and_too_many_voided_calls_are_reported(root):
-    days = [(str(x.date()), 1.0, 1.0) for x in pd.bdate_range("2026-10-01", "2026-11-25")]
-    _plant(root, *days)
-    rec = json.loads((root / step.RECORD_REL).read_text())
-    for r in rec["days"][-10:]:
-        r["call"] = "invalid:not_json"
-    (root / step.RECORD_REL).write_text(json.dumps(rec))
-    got, _, _ = _day(root)
+    cfg = json.loads((root / "config/pm_desk.json").read_text())
+    cfg["forward_run"].update(voided_window=3, reads=[{"id": "4-week", "after_days": 4, "done": None}])
+    _config(root, **cfg)
+    _day(root)
+    for n in (1, 2):
+        got, _, _ = _day(root, now=_later(n), replies=[d._final("hm"), d._final("hm")])
+    assert any("67% of the last 3 sessions' calls were voided" in p for p in got["problems"])
     assert any("4-week read is due" in p for p in got["problems"])
-    assert any("33% of the last 30 calls were voided" in p for p in got["problems"])
 
 
+# ── the record ─────────────────────────────────────────────────────────────────
 def test_the_control_holds_stocks_only_and_never_resizes_between_its_calls(root):
     """Its own two settings (rule_book.BAND, MAX_CALL_AGE_DAYS) reach the replay: a name that
     triples is left alone, where the desk's settings would trim it the next day."""
@@ -357,48 +757,27 @@ def test_the_control_holds_stocks_only_and_never_resizes_between_its_calls(root)
     closes["GLD"] = d._series(100.0, 0.004, DAYS)             # the best score by far, and a fund
     closes["S39"] = closes["S39"].copy()
     closes["S39"]["2026-12-03":] *= 3
-    closes["S39"]["2026-12-08":] *= 1.5
-    sess = d.FakeSession([_book("S01"), _book("S01")])
-    kw = dict(universe=NAMES + ["SPY", "GLD"], out=lambda *_: None)
-    step.run_step(root, now=MON, closes=_upto(closes, MON), session=sess, **kw)
+    closes["S39"]["2026-12-08":] *= 1.3
+    uni = NAMES + ["SPY", "GLD"]
+    _day(root, closes=closes, universe=uni, replies=[_book("S01"), _book("S01")])
     rule, _ = pm_service.load_calls(str(root / "data/intel/rule_book/calls"))
     held = [p["symbol"] for p in rule[0]["positions"]]
     assert "S39" in held and "GLD" not in held and "SPY" not in held
-    now = MON + dt.timedelta(days=9)                          # 12-09, before December's own call counts
-    step.run_step(root, now=now, closes=_upto(closes, now), session=d.FakeSession([]),
-                  elapsed_s=9999, **kw)
+    _day(root, now=_later(9), closes=closes, universe=uni, replies=[],       # 12-09, before
+         elapsed=lambda: 9999)                                               # December's own call
     w = rule[0]["positions"][0]["target_weight"]
     buy, end = "2026-11-30", "2026-12-08"
     grown = sum(w * closes[s][end] / closes[s][buy] for s in held) + 1 - w * len(held)
-    assert _rec(root)[-1]["rule_book"] == pytest.approx(grown * (1 - w * len(held) * 5 / 1e4), abs=2e-4)
+    rows = _rec(root)
+    assert rows[-1]["rule_book"] == pytest.approx(grown * (1 - w * len(held) * 5 / 1e4), abs=2e-4)
+    assert all("rule_book" in r for r in rows) and len(rows) == 8            # the gap is filled
 
 
-def test_everything_the_step_writes_outlives_the_container():
-    from paper_trader.cloud_state import DURABLE_DIRS, DURABLE_PATHS
-    desk, rule = (json.loads((REPO / f"config/{n}.json").read_text()) for n in ("pm_desk", "rule_book"))
-    assert {desk["paths"]["calls_dir"], desk["paths"]["raw_dir"],
-            rule["paths"]["calls_dir"]} <= set(DURABLE_DIRS)
-    assert {desk["budget"]["ledger_rel"], step.RECORD_REL} <= set(DURABLE_PATHS)
-
-
-def test_a_past_value_that_changes_is_reported(root):
+def test_a_failed_save_is_reported(root):
     _day(root)
-    _day(root, now=MON + dt.timedelta(days=1))
-    closes = _prices()
-    closes["S39"] = closes["S39"].copy()
-    closes["S39"]["2026-12-01":] *= 2                       # 2 for 1, never adjusted back
-    got, _, _ = _day(root, now=MON + dt.timedelta(days=2))
-    assert not any("past price changed" in p for p in got["problems"])
-    rec = json.loads((root / step.RECORD_REL).read_text())
-    rec["days"][1]["book"] += 0.01
-    (root / step.RECORD_REL).write_text(json.dumps(rec))
-    got, _, _ = _day(root, now=MON + dt.timedelta(days=3))
-    assert any("2026-11-30" in p and "past price changed" in p for p in got["problems"])
-
-
-def test_a_failed_save_is_reported_for_the_call_and_for_the_row(root):
-    got, _, _ = _day(root, push=lambda: False)
-    assert sum("NOT saved" in p for p in got["problems"]) == 2
+    got, _, _ = _day(root, now=_later(1), elapsed=lambda: 9999, replies=[],
+                     cloud=_Cloud(root, not_saved=["x"]))
+    assert got["n_days"] == 2 and "NOT saved" in got["problems"][-1]
 
 
 def test_a_control_that_breaks_does_not_cost_the_desk_its_row(root, monkeypatch):
@@ -412,26 +791,46 @@ def test_a_control_that_breaks_does_not_cost_the_desk_its_row(root, monkeypatch)
     assert any("cannot be compared" in p for p in got["problems"])
 
 
-def test_a_damaged_record_is_never_started_over(root):
-    (root / step.RECORD_REL).parent.mkdir(parents=True)
-    (root / step.RECORD_REL).write_text('{"days": "gone"}')
-    with pytest.raises(ValueError, match="pm_desk_record"):
-        _day(root, replies=[])
-    assert (root / step.RECORD_REL).read_text() == '{"days": "gone"}'
-    assert _pm_desk_rolled(root, "2026-11-30").status == MISS
+def test_a_desk_call_that_raises_still_leaves_the_days_row_saved(root, monkeypatch):
+    from scripts import run_pm_desk as desk
+    _day(root)
+
+    def boom(*a, **k):
+        raise RuntimeError("no settings")
+    monkeypatch.setattr(desk, "run", boom)
+    got, _, cloud = _day(root, now=_later(1))
+    assert got["call"] == "error:RuntimeError" and got["n_days"] == 2 and len(cloud.saves) == 1
+    assert fl.voided(_rec(root)[-1]["call"])
 
 
 def test_the_record_only_moves_forward():
-    rec = {"days": [{"date": "2027-01-05"}]}
+    rows = [{"date": "2027-01-06", "as_of": "2027-01-05"}]
     with pytest.raises(ValueError, match="older"):
-        step.append_row(rec, {"date": "2027-01-04"})
+        step.add_rows(rows, {"book": {}}, {"date": "2027-01-05", "as_of": "2027-01-04", "n_calls": 1,
+                                           "n_rule_calls": 1, "spent": 0.0})
+
+
+def test_a_record_is_never_left_half_written(root, monkeypatch):
+    _day(root)
+    before = (root / step.RECORD_REL).read_text()
+    real = Path.write_text
+
+    def cut(self, text, *a, **k):
+        if "pm_desk_record" in self.name:
+            real(self, text[:40])
+            raise OSError("disk full")
+        return real(self, text, *a, **k)
+    monkeypatch.setattr(Path, "write_text", cut)
+    with pytest.raises(OSError):
+        _day(root, now=_later(1), replies=[])
+    assert (root / step.RECORD_REL).read_text() == before
 
 
 # ── the real daily run ─────────────────────────────────────────────────────────
-def _daily_run(tmp_path, patch=None):
+def _daily_run(tmp_path, patch=None, **kw):
     import test_information_reaches_desks_t412 as h
     import test_t412_review_locks_2026_11_24 as r
-    return r._main(tmp_path, patch=patch, day=h.DAY1)
+    return r._main(tmp_path, patch=patch, day=h.DAY1, **kw)
 
 
 def test_the_daily_run_is_unchanged_while_the_desk_is_off(tmp_path):
@@ -440,9 +839,10 @@ def test_the_daily_run_is_unchanged_while_the_desk_is_off(tmp_path):
     assert "13. PM-DESK  off" in got["out"]
     assert "pm_desk" not in (got["hb"].get("streams") or {})
     assert not any("pm_desk" in p for p in got["hb"]["source_register"]["problems"])
+    assert not [o for o in got["cloud"].ops if "pm_desk" in o or "rule_book" in o]
 
 
-def test_the_daily_run_hands_the_desk_its_clock_and_its_push_and_records_the_answer(tmp_path):
+def test_the_daily_run_hands_the_desk_its_clock_and_its_store_and_records_the_answer(tmp_path):
     seen = {}
 
     def patch(mp):
@@ -452,12 +852,31 @@ def test_the_daily_run_hands_the_desk_its_clock_and_its_push_and_records_the_ans
         mp.setattr(step, "run_step", fake)
     got = _daily_run(tmp_path, patch)
     assert got["rc"] == 0, got["err"][-1500:]
-    assert 0 <= seen["elapsed_s"] < 600 and callable(seen["push"]) and seen["client"] is not None
+    t = seen["elapsed"]()
+    assert 0 <= t < 600 and seen["elapsed"]() > t and seen["client"] is not None
+    assert seen["cloud"] is got["cloud"] and callable(seen["cloud"].pull_set)
     assert got["hb"]["streams"]["pm_desk"]["cost_usd"] == 0.5
     assert "pm_desk: look here" in got["hb"]["source_register"]["problems"]
     # after the verdict is sealed and the news is in, before the census reads the record
     order = [got["out"].index(s) for s in ("5. STATE", "8. NEWS", "13. PM-DESK", "9. CENSUS")]
     assert order == sorted(order)
+
+
+def test_a_dry_run_never_reaches_the_desk(tmp_path):
+    """The call is real money; a rehearsal of the trading day must not make it."""
+    def patch(mp):
+        mp.setattr(step, "run_step", lambda *a, **k: pytest.fail("a dry run called the desk"))
+    got = _daily_run(tmp_path, patch, armed=False)
+    assert got["raised"] is None and "PM-DESK" not in got["out"] + got["err"]
+
+
+def test_only_account_1_has_a_desk():
+    """The other accounts run the same file with another --strategy."""
+    src = (REPO / "scripts/run_paper_cloud_day.py").read_text()
+    at = src.index("from paper_trader.pm_desk_step import run_step")
+    gate = src[:at].rstrip().splitlines()[-2:]
+    assert gate[0].strip() == 'if args.strategy == "trend_sleeve" and not args.dry_run:'
+    assert gate[1].strip() == "try:" and src.count("pm_desk_step") == 1
 
 
 def test_a_desk_that_raises_does_not_touch_the_trading_verdict(tmp_path):

@@ -27,7 +27,8 @@ What differs, and why:
     billed, and a second one would pay for the hop twice;
   * the loop has a COST ceiling as well as a tool-call cap (``max_cost_usd``). The
     governor only checks a projection before the call; this is what bounds the call
-    itself. Past the ceiling every further tool request is answered "answer now".
+    itself. Past the ceiling every further tool request is answered "answer now", and past
+    ``HARD_COST`` times the ceiling no further request is sent at all.
 
 Fail-LOUD: a missing key raises ``RuntimeError``; a failed request raises
 ``PMCallError``, which CARRIES what the earlier hops already cost so the service can
@@ -47,21 +48,25 @@ from intelligence.analyst.anthropic_adapter import (
 CAP_MESSAGE = ("Tool-call budget reached; this call was not run. Write your final "
                "portfolio JSON now with what you have.")
 TIME_GRACE_S = 180.0   # after the time limit: what is left for the model to write its answer
+HARD_COST = 1.5    # x max_cost_usd: no request is sent past this, answer or not
 EXTRA_HOPS = 3     # hops allowed after a cap (and for pause_turn) before giving up
 RETRY_STATUS = (429, 500, 502, 503, 504, 529)
 RETRY_WAITS = (5.0, 20.0)      # seconds before the first and second retry of one hop
 
 
 class PMCallError(RuntimeError):
-    """A request failed. ``usage`` is what the hops before it had already been billed."""
+    """A request failed. ``usage`` is what the hops before it had already been billed;
+    ``maybe_billed`` says the failed request itself may have been billed too (it was sent and
+    no readable answer came back), which nothing here can price."""
 
     def __init__(self, message: str, *, usage: Dict[str, Any], n_tool_calls: int,
-                 n_hops: int, model_id_served: str):
+                 n_hops: int, model_id_served: str, maybe_billed: bool = False):
         super().__init__(message)
         self.usage = dict(usage)
         self.n_tool_calls = n_tool_calls
         self.n_hops = n_hops
         self.model_id_served = model_id_served
+        self.maybe_billed = maybe_billed
 
 
 def make_pm_call(tier_name: str = "pm", *, settings: Dict[str, Any] | None = None,
@@ -124,9 +129,9 @@ def make_pm_call(tier_name: str = "pm", *, settings: Dict[str, Any] | None = Non
             return min(float(timeout),
                        float(max_seconds) + TIME_GRACE_S - (now() - began))
 
-        def fail(message: str) -> PMCallError:
-            return PMCallError(message, usage=agg, n_tool_calls=n_tool_calls,
-                               n_hops=hop, model_id_served=served)
+        def fail(message: str, maybe_billed: bool = False) -> PMCallError:
+            return PMCallError(message, usage=agg, n_tool_calls=n_tool_calls, n_hops=hop,
+                               model_id_served=served, maybe_billed=maybe_billed)
 
         def send(body: Dict[str, Any]):
             for wait in (*RETRY_WAITS, None):
@@ -139,7 +144,7 @@ def make_pm_call(tier_name: str = "pm", *, settings: Dict[str, Any] | None = Non
                     if wait is None:
                         raise fail(f"anthropic connection failed: {type(e).__name__}") from e
                 except requests.exceptions.RequestException as e:   # read timeout: no retry
-                    raise fail(f"anthropic request failed: {type(e).__name__}") from e
+                    raise fail(f"anthropic request failed: {type(e).__name__}", True) from e
                 else:
                     if resp.status_code == 200:
                         return resp
@@ -148,6 +153,9 @@ def make_pm_call(tier_name: str = "pm", *, settings: Dict[str, Any] | None = Non
                 (sleep or time.sleep)(wait)
 
         for hop in range(1, int(max_calls) + EXTRA_HOPS + 2):
+            if max_cost_usd is not None and agg["cost_usd"] >= HARD_COST * float(max_cost_usd):
+                stopped = "loop_exhausted"
+                break
             body: Dict[str, Any] = {
                 "model": tier["model_id"],
                 "max_tokens": int(max_output_tokens or tier.get("max_output_tokens", 8000)),
@@ -164,7 +172,7 @@ def make_pm_call(tier_name: str = "pm", *, settings: Dict[str, Any] | None = Non
             except ValueError as e:                # a 200 whose body is not JSON
                 if first is not None:
                     break
-                raise fail("anthropic 200 with an unreadable body") from e
+                raise fail("anthropic 200 with an unreadable body", True) from e
             except PMCallError:
                 if first is not None:              # a paid answer is in hand: keep it
                     break

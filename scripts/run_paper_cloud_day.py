@@ -2154,13 +2154,14 @@ def main(argv=None, *, now=None, client=None, cloud=None, root=None,
 
     # --- T-450 PM DESK (switched off in config/pm_desk.json). Here because it can take ten
     # minutes and spends money: the trading day is saved and its verdict sealed above, and
-    # today's news is on disk. Replay record only, no orders; report-only, fail-open. The
-    # census below reads the row it writes, and the tail push saves everything again. ---- #
-    if args.strategy == "trend_sleeve":
+    # today's news is on disk. Replay record only, no orders; report-only, fail-open. It
+    # loads and saves its own files (cloud_state.PM_DESK_STATE), only when switched on. The
+    # census below reads the row it writes. Never in a dry run: the call is real money. -- #
+    if args.strategy == "trend_sleeve" and not args.dry_run:
         try:
             from paper_trader.pm_desk_step import run_step, step_line
-            _pd = run_step(root, now=now, client=client, push=cloud.push,
-                           elapsed_s=time.monotonic() - began)
+            _pd = run_step(root, now=now, client=client, cloud=cloud,
+                           elapsed=lambda: time.monotonic() - began)
             print(f"13. PM-DESK  {step_line(_pd)}")
             if _pd["status"] != "off":
                 hb.record_stream("pm_desk", _pd)

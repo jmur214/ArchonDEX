@@ -8,26 +8,33 @@ the record's own rows, so the code and not a person decides that a limit was rea
 
 Pure functions of (rows, rules, today): no clock, no network, no file.
 
-ROWS are the record, oldest first: ``{"date", "as_of", "book", "bench"}``, where ``book``
-and ``bench`` are values that both start at 1. They are append-only, so a limit that was
-reached stays reached even when the book later recovers.
+ROWS are the record, oldest first, one per trading session: ``{"date", "as_of", "book",
+"bench"}``. ``as_of`` is the session the values belong to, ``date`` the day the row was
+written, and ``book`` and ``bench`` both start at 1. A limit that was reached stays reached
+even when the book later recovers.
 
 RULES (any may be absent):
   * ``trail_points``           stop the first time the book is this many points behind;
   * ``trail_points_month_end`` stop when it is MORE than this many points behind at a month's
-                               last row, once ``trail_after_days`` have passed;
+                               last session, from ``trail_after_months`` after the start;
   * ``peak_drawdown``          pause when the book is more than this share below its own
-                               peak, until a person writes ``drawdown_reviewed`` (a date).
+                               peak, until a date in ``drawdown_reviews`` (a person's). The
+                               peak is then counted afresh from the review.
 """
 from __future__ import annotations
 
+import calendar
 import datetime as _dt
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 NOT_STARTED, RUNNING, PAUSED, STOPPED, ENDED = (
     "not_started", "running", "paused", "stopped", "ended")
 _EPS = 1e-9
+# a call that was paid for, or tried, and filed nothing. Not here: a day the desk was not
+# asked (late, paused, budget, already filed, no run).
+_VOIDED = ("invalid", "error:", "skipped:refusal", "skipped:loop_exhausted",
+           "skipped:model_call_error", "skipped:attempts_exhausted")
 
 
 @dataclass(frozen=True)
@@ -47,14 +54,47 @@ def behind(row: Dict[str, Any]) -> float:
     return 100.0 * (float(row["bench"]) - float(row["book"]))
 
 
-def _days(a: str, b: str) -> int:
-    return (_dt.date.fromisoformat(str(b)[:10]) - _dt.date.fromisoformat(str(a)[:10])).days
+def _date(day: Any) -> _dt.date:
+    return _dt.date.fromisoformat(str(day)[:10])
+
+
+def _add_months(day: str, n: int) -> str:
+    """The same day ``n`` months later, or that month's last day when it has no such day."""
+    d = _date(day)
+    y, m = divmod(d.year * 12 + d.month - 1 + int(n), 12)
+    return str(_dt.date(y, m + 1, min(d.day, calendar.monthrange(y, m + 1)[1])))
 
 
 def month_end_rows(rows: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """The last row of every month that is over: a month counts as over once a later row
-    belongs to the next one. The current month is never judged early."""
-    return [a for a, b in zip(rows, rows[1:]) if str(a["as_of"])[:7] != str(b["as_of"])[:7]]
+    """The last row of every month that is over. A month is over once a row was WRITTEN in a
+    later one: the current month is never judged early, and a finished one never late."""
+    seen = [str(r.get("date") or r["as_of"])[:7] for r in rows[-1:]]
+    nexts = [str(r["as_of"])[:7] for r in rows[1:]] + seen
+    return [r for r, after in zip(rows, nexts) if str(r["as_of"])[:7] < after]
+
+
+def pauses(rows: Sequence[Dict[str, Any]], rules: Dict[str, Any]
+           ) -> List[Tuple[str, Optional[str]]]:
+    """[(the session the limit was passed, the review date that lifted it or None)]."""
+    limit = rules.get("peak_drawdown")
+    if limit is None:
+        return []
+    reviews = sorted(str(d)[:10] for d in rules.get("drawdown_reviews") or [])
+    out: List[Tuple[str, Optional[str]]] = []
+    peak, until = 0.0, ""
+    for r in rows:
+        day, book = str(r["as_of"])[:10], float(r["book"])
+        if day <= until:                 # still paused; the last value before it resumes
+            peak = book                  # is where the new peak starts
+            continue
+        peak = max(peak, book)
+        if peak > 0 and 1.0 - book / peak > float(limit) + _EPS:
+            end = next((d for d in reviews if d >= day), None)
+            out.append((day, end))
+            if end is None:
+                break
+            peak, until = book, end
+    return out
 
 
 def judge(rows: Sequence[Dict[str, Any]], rules: Dict[str, Any], *, today: str,
@@ -73,29 +113,24 @@ def judge(rows: Sequence[Dict[str, Any]], rules: Dict[str, Any], *, today: str,
                                           f"(limit {limit})", str(hit["as_of"])[:10]))
     limit = rules.get("trail_points_month_end")
     if limit is not None:
-        after = int(rules.get("trail_after_days", 0))
+        first = _add_months(start, int(rules.get("trail_after_months", 0)))
         hit = next((r for r in month_end_rows(rows)
-                    if _days(start, r["as_of"]) > after and behind(r) > float(limit) + _EPS),
+                    if str(r["as_of"])[:10] >= first and behind(r) > float(limit) + _EPS),
                    None)
         if hit:
             stops.append(Verdict(STOPPED, f"{behind(hit):.1f} points behind its benchmark at a "
                                           f"month's end (limit {limit})", str(hit["as_of"])[:10]))
     if stops:
         return min(stops, key=lambda v: v.since or "")
-    if max_days is not None and _days(start, today) >= int(max_days):
+    if max_days is not None and (_date(today) - _date(start)).days >= int(max_days):
         return Verdict(ENDED, f"the {max_days}-day window that began {start} is over; "
                               f"what happens next is a person's decision", str(today)[:10])
-    limit = rules.get("peak_drawdown")
-    if limit is not None:
-        reviewed = str(rules.get("drawdown_reviewed") or "")[:10]
-        peak = 0.0
-        for r in rows:
-            peak = max(peak, float(r["book"]))
-            fall = 1.0 - float(r["book"]) / peak if peak > 0 else 0.0
-            if fall > float(limit) + _EPS and str(r["as_of"])[:10] > reviewed:
-                return Verdict(PAUSED, f"{fall:.0%} below its own peak (limit "
-                                       f"{float(limit):.0%}); no new calls until a person "
-                                       f"reviews it", str(r["as_of"])[:10])
+    open_pause = [since for since, until in pauses(rows, rules)
+                  if until is None or until >= str(today)[:10]]
+    if open_pause:
+        return Verdict(PAUSED, f"more than {float(rules['peak_drawdown']):.0%} below its own "
+                               f"peak; no new calls and no purchases until a person reviews it",
+                       open_pause[0])
     return Verdict(RUNNING, f"running since {start}", start)
 
 
@@ -104,15 +139,20 @@ def reads_due(rows: Sequence[Dict[str, Any]], reads: Sequence[Dict[str, Any]], *
     """The scheduled reads whose date has come and that name no write-up in ``done``."""
     if not rows:
         return []
-    age = _days(str(rows[0]["as_of"]), today)
+    age = (_date(today) - _date(rows[0]["as_of"])).days
     return [f"the {r['id']} read is due (day {r['after_days']}, now day {age}) and no write-up "
             f"is recorded" for r in reads if age >= int(r["after_days"]) and not r.get("done")]
 
 
+def voided(call: Any) -> bool:
+    """Was this call tried and did it file nothing?"""
+    return str(call or "").startswith(_VOIDED)
+
+
 def voided_share(rows: Sequence[Dict[str, Any]], window: int) -> Optional[float]:
-    """Of the last ``window`` rows, the share whose call was made and filed nothing. None
-    until the window is full."""
+    """Of the last ``window`` sessions, the share whose call was voided. None until the
+    window is full."""
     last = list(rows)[-int(window):]
     if len(last) < int(window):
         return None
-    return sum(1 for r in last if str(r.get("call", "")).startswith("invalid")) / len(last)
+    return sum(voided(r.get("call")) for r in last) / len(last)

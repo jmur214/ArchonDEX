@@ -683,24 +683,22 @@ def _pm_desk_rolled(root: Path, as_of: str) -> ClockResult:
 
     The step writes a row only when the desk's book could be built, so a missing row is a
     real miss. NOT_DUE in two stated cases: the desk is switched off (a declared state, read
-    from the same switch the step reads; an unreadable one is a MISS), or the record's own
-    rows say its rules have stopped it."""
-    from paper_trader import forward_limits as fl
+    from the same switch the step reads; an unreadable one is a MISS), or the record is
+    closed (its own rules stopped it, or its window is over)."""
     from paper_trader.pm_desk_step import CONFIG_REL, RECORD_REL, load_record
     name = "pm_desk_rolled"
     try:
         cfg = json.loads((root / CONFIG_REL).read_text())
         if cfg.get("enabled") is not True:
             return ClockResult(name, NOT_DUE, "the desk is switched off")
-        run_cfg, rows = cfg["forward_run"], load_record(root)["days"]
-        if rows and rows[-1]["date"] == as_of:
-            return ClockResult(name, ADVANCED, f"last={as_of}")
-        v = fl.judge(rows, run_cfg["stops"], today=as_of, max_days=run_cfg["max_days"])
+        rec = load_record(root)
+        over, last = rec.get("closed"), rec["days"][-1]["date"] if rec["days"] else None
+        if over:
+            return ClockResult(name, NOT_DUE, f"the desk has {over['state']}: {over['why']}")
     except Exception as exc:
         return ClockResult(name, MISS, f"unreadable: {type(exc).__name__}: {str(exc)[:80]}")
-    if v.state in (fl.STOPPED, fl.ENDED):
-        return ClockResult(name, NOT_DUE, f"the desk has {v.state}: {v.why}")
-    last = rows[-1]["date"] if rows else None
+    if last == as_of:
+        return ClockResult(name, ADVANCED, f"last={as_of}")
     return ClockResult(name, MISS, f"{RECORD_REL} last={last} != as_of={as_of} (did not roll)")
 
 

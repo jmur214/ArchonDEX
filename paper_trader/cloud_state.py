@@ -186,10 +186,6 @@ DURABLE_PATHS: List[str] = [
     "data/state/book_momentum_satellite.json",
     "docs/State/performance_digest.md",
     "docs/State/advisor_surface.md",
-    # T-450: the PM desk's record and its own spend ledger. Without the ledger the desk's
-    # monthly budget would start again every run. Neither file exists while it is off.
-    "data/state/pm_desk_record.json",
-    "data/intel/pm_desk/spend.jsonl",
 ]
 
 # T-310: whole-directory durable state (per-day files with dynamic names, so they
@@ -209,12 +205,18 @@ DURABLE_DIRS: List[str] = [
     # raw was ephemeral, leaving us blind to why (it was a token-truncated reply).
     # Small (a few KB per call/day); rides the whole-dir sync.
     "data/intel/llm_raw",
-    # T-450: the PM desk's filed calls and the rule book's. The record is REPLAYED from them
-    # every day, so losing one file changes every later value. The raw replies are beside
-    # them: their count is what stops the desk paying twice for one date.
-    "data/intel/pm_desk/calls",
-    "data/intel/pm_desk/raw",
-    "data/intel/rule_book/calls",
+]
+
+# T-450: what the PM desk must not lose. NOT in the lists above: only account 1 runs the desk,
+# and only when it is switched on, so no other run should sync these or fail because of them.
+# The desk's step loads and saves them itself (``pull_set`` / ``push_set``). In THIS order:
+# the record goes last, so a saved record never claims a call that was not saved.
+PM_DESK_STATE: List[str] = [
+    "data/intel/pm_desk/raw/",         # one file per paid attempt: stops it paying twice
+    "data/intel/pm_desk/calls/",       # the record is REPLAYED from these
+    "data/intel/rule_book/calls/",     # its control, the same way
+    "data/intel/pm_desk/spend.jsonl",  # without it the month's budget would start again
+    "data/state/pm_desk_record.json",
 ]
 
 CW_NAMESPACE = "ArchonDEX/PaperLoop"
@@ -293,6 +295,13 @@ def _is_denial(stderr: str) -> bool:
     s = (stderr or "").lower()
     return ("accessdenied" in s or "access denied" in s
             or "forbidden" in s or "(403)" in s)
+
+
+def _is_missing_key(stderr: Optional[str]) -> bool:
+    """Positively a key that does not exist (a first run). Anything else that fails is a
+    failure to load, never "there is nothing there"."""
+    s = (stderr or "").lower()
+    return "(404)" in s or "nosuchkey" in s or "not found" in s or "does not exist" in s
 
 
 class CloudState:
@@ -399,6 +408,41 @@ class CloudState:
                 print(f"   PUSH-FAIL {rel}/: {err[-1][:160] if err else 'unknown error'}",
                       file=sys.stderr)
         return ok
+
+    # --- T-450: one caller's own files, loaded and saved by itself --------- #
+    def pull_set(self, rels: Iterable[str]) -> List[str]:
+        """S3 → local for exactly these (a name ending in "/" is a directory). Returns what
+        could NOT be loaded; a file that does not exist yet is not a failure. The caller must
+        not go on from a partial copy: what is missing reads as "never happened"."""
+        return self._sync_set(rels, down=True)
+
+    def push_set(self, rels: Iterable[str]) -> List[str]:
+        """Local → S3, in the order given, stopping at the first failure. Returns what was
+        NOT saved: [] means everything was."""
+        return self._sync_set(rels, down=False)
+
+    def _sync_set(self, rels: Iterable[str], *, down: bool) -> List[str]:
+        rels = list(rels)
+        if not self.cfg.enabled:
+            return []
+        failed: List[str] = []
+        for i, rel in enumerate(rels):
+            local, is_dir = self.root / rel, rel.endswith("/")
+            if not down and not local.exists():
+                continue
+            (local if is_dir else local.parent).mkdir(parents=True, exist_ok=True)
+            here, there = str(local), f"{self.cfg.s3_root}/{rel.rstrip('/')}"
+            r = self._aws("s3", "sync" if is_dir else "cp", *((there, here) if down else (here, there)),
+                          "--no-progress", timeout_s=60.0)
+            if r.returncode == 0 or (down and not is_dir and _is_missing_key(r.stderr)):
+                continue
+            err = (r.stderr or "").strip().splitlines()
+            print(f"   {'PULL' if down else 'PUSH'}-FAIL {rel}: "
+                  f"{err[-1][:160] if err else 'unknown error'}", file=sys.stderr)
+            if not down:
+                return rels[i:]
+            failed.append(rel)
+        return failed
 
     # --- T-329: the CROSS-ACCOUNT, READ-ONLY note pull -------------------- #
     def pull_readonly_from(self, source_prefix: str,
