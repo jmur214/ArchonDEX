@@ -270,7 +270,9 @@ class HMMRegimeClassifier:
 
         Returns:
             {state_label: probability} dict summing to ~1.0.
-            Returns uniform distribution if all features NaN.
+            When x_row itself is incomplete the answer does not rest on that bar: it is the
+            posterior of the last complete bar in the window, or uniform when there is no usable
+            window. `input_gap` says which; a caller must publish it (T-449).
         """
         if not self._is_fitted:
             raise RuntimeError("HMMRegimeClassifier not fitted/loaded")
@@ -315,6 +317,29 @@ class HMMRegimeClassifier:
             self._state_label_for_idx[i]: float(proba[i])
             for i in range(self.n_states)
         }
+
+    def input_gap(
+        self,
+        x_row: pd.Series,
+        history_panel: Optional[pd.DataFrame] = None,
+        history_window: int = 60,
+    ) -> Optional[str]:
+        """Why `predict_proba_at`'s answer does NOT rest on x_row's own features; None if it does.
+
+        Same arguments, same window rule. The posterior alone cannot show this: a uniform one
+        looks like genuine uncertainty, an old bar's one looks like today's.
+        """
+        vals = pd.to_numeric(x_row.reindex(self.feature_names), errors="coerce").to_numpy(dtype=float)
+        bad = [c for c, ok in zip(self.feature_names, np.isfinite(vals)) if not ok]
+        if not bad:
+            return None
+        why = f"missing {', '.join(bad)}"
+        if history_panel is not None and not history_panel.empty and x_row.name is not None:
+            window = history_panel.loc[:pd.Timestamp(x_row.name)][list(self.feature_names)]
+            window = window.dropna().tail(history_window)
+            if len(window) >= 5:
+                return f"{why}; the posterior is that of {pd.Timestamp(window.index[-1]).date()}"
+        return f"{why}; the posterior is uniform (no information)"
 
     def predict_proba_sequence(
         self, X_df: pd.DataFrame
