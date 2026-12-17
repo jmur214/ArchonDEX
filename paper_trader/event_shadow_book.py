@@ -30,12 +30,31 @@ whose source does not exist yet ships DORMANT-but-armed and wakes when the feed 
 FAIL-CLOSED on measurement: an unparseable horizon, a missing price, or a firewall
 violation PARKS the call with a logged reason — it never guesses a holding window and
 never fabricates a fill. Report-only: zero effect on orders, ever.
+
+ONE COMPANY, ONE POSITION (T-451). The interpreter makes one call per ITEM of a filing, and
+the desk opened one position per call: on 2026-12-04 one takeover 8-K became five short
+positions in TECH, 95 % of the book in one name against the 20 % stated above, and they
+used up the gross limit that other companies' calls were then rejected for. Now the calls
+on one company in one session are one trade: the most material call, or none when they
+disagree on direction; and the name limit counts what is already open. In the scores the
+old duplicates count once (``trades``). Nothing in the frozen construction is changed: this
+is the limit it always stated. Duplicated rows already in the book stay in it.
+
+SHARES THAT STOPPED TRADING (T-436). ``closes`` must hold only prices that stand for today
+(``report_prices.fresh_prices``), so a company whose last price is weeks old has none and its
+call parks. A position opened while the shares still traded, whose company was then taken
+over (its own 8-K says so: ``eightk_feed.delisted_by``), closes at its last real trade, which
+is what the holder got. Each row records the bar it was priced on (``entry_bar`` /
+``exit_bar``). Before this, seven of the desk's first eight closed positions were opened at
+the last prices of two companies already delisted; ``_set_aside_dead_entries`` moves such rows
+to ``void`` with the filing that proves it: kept, and in no count.
 """
 from __future__ import annotations
 
 import json
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass
+from datetime import date as _date
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -193,16 +212,48 @@ class EventShadowBook:
         return sorted(s for s in syms if s)
 
     # ---------- the desk ----------
+    def _set_aside_dead_entries(self, st: Dict[str, Any], delistings: Dict[str, Any]) -> int:
+        """Move to ``void`` every row opened after its company's own 8-K said the shares were
+        gone. Only rows with no ``entry_bar`` are looked at: they were written before prices
+        had to be fresh. A later row was filled on a price of its own day, so a filing under
+        its ticker is another company's (a reorganised holding company keeps the ticker)."""
+        from intelligence.event_call.eightk_feed import delisted_by
+        moved = 0
+        for pile in ("open", "closed"):
+            kept = []
+            for row in st[pile]:
+                gone = (None if row.get("entry_bar") else
+                        delisted_by(delistings, row["symbol"], row["entry_date"]))
+                if gone is None or gone.filing_date >= row["entry_date"]:
+                    kept.append(row)
+                    continue
+                st.setdefault("void", []).append({**row, "void": "delisted",
+                                                  "void_evidence": str(gone), "was": pile})
+                moved += 1
+            st[pile] = kept
+        return moved
+
     def record(self, trade_date: str, *, closes: Optional[Dict[str, float]] = None,
-               calls: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
+               calls: Optional[List[Dict[str, Any]]] = None,
+               bars: Optional[Dict[str, str]] = None,
+               final: Optional[Dict[str, float]] = None,
+               delistings: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """One session: mark open positions, close those at horizon, open new qualifying
         calls (filled at TODAY's close = t+1 vs the call's as_of). Idempotent per date.
-        REPORT-ONLY."""
+        REPORT-ONLY.
+
+        ``closes`` are today's prices. ``bars`` gives the date each symbol's newest price is
+        from, ``final`` that newest price however old (read only for a company whose shares
+        are gone), ``delistings`` the evidence (``eightk_feed.load_delistings``)."""
         st = self._state()
         if any(d.get("date") == trade_date for d in st["days"]):
             return self._summary(st)                     # idempotent
-        closes = closes or {}
+        closes, bars, final = closes or {}, bars or {}, final or {}
+        delistings = delistings or {}
         reasons: List[str] = []
+        voided = self._set_aside_dead_entries(st, delistings) if delistings else 0
+        if voided:
+            reasons.append(f"{voided} position(s) set aside: opened after the shares were gone")
 
         # 1) CLOSE positions whose horizon elapsed today
         still_open, closed_today = [], 0
@@ -210,6 +261,8 @@ class EventShadowBook:
             pos["held"] = int(pos.get("held", 0)) + 1
             px = closes.get(pos["symbol"])
             if pos["held"] >= int(pos["horizon_days"]):
+                if px is None:
+                    px = self._final_trade(pos, trade_date, final, delistings)
                 if px is None:
                     reasons.append(f"{pos['symbol']}: no close at horizon → held (degraded)")
                     still_open.append(pos)
@@ -223,7 +276,9 @@ class EventShadowBook:
                     **{k: pos[k] for k in ("symbol", "event_type", "direction", "materiality",
                                            "weight", "sign", "as_of", "entry_date",
                                            "horizon_days")},
-                    "exit_date": trade_date, "exit_px": round(float(px), 4),
+                    "entry_bar": pos.get("entry_bar"),
+                    "exit_date": trade_date, "exit_bar": bars.get(pos["symbol"]),
+                    "exit_px": round(float(px), 4),
                     "gross_ret": round(gross, 6), "net_ret": round(net, 6),
                     "twin_ret": (round(twin_ret, 6) if twin_ret is not None else None),
                     "excess_vs_twin": (round(net - twin_ret, 6) if twin_ret is not None else None),
@@ -238,9 +293,11 @@ class EventShadowBook:
             calls, src_reason = self._load_calls(_prev_session_key(trade_date, st))
             if src_reason not in ("ok",):
                 reasons.append(src_reason)
+        calls, folded = one_call_per_company(calls or [], trade_date)
+        reasons += folded
         opened = 0
         gross_now = sum(abs(p["weight"]) for p in st["open"])
-        for c in (calls or []):
+        for c in calls:
             sym = str(c.get("symbol", "")).upper()
             direction = str(c.get("direction", "")).lower()
             mat = float(c.get("materiality", 0.0) or 0.0)
@@ -250,11 +307,7 @@ class EventShadowBook:
             if mat < MATERIALITY_FLOOR:
                 reasons.append(f"{sym}: materiality {mat:.2f} < floor {MATERIALITY_FLOOR}")
                 continue
-            hz = None
-            for p in (c.get("predictions") or []):
-                hz = parse_horizon_days(p.get("horizon", ""), str(c.get("as_of", trade_date))[:10])
-                if hz:
-                    break
+            hz = _horizon_of(c, trade_date)
             if not hz:
                 reasons.append(f"{sym}: horizon unparseable → PARKED (never guessed)")
                 continue
@@ -263,8 +316,9 @@ class EventShadowBook:
                 reasons.append(f"{sym}: no close → parked (no fabricated fill)")
                 continue
             w = round(MAX_WEIGHT * min(1.0, mat), 4)
-            if w > MAX_WEIGHT + 1e-9:
-                reasons.append(f"{sym}: weight {w} exceeds cap → REJECTED")
+            name_now = sum(p["weight"] for p in st["open"] if p["symbol"] == sym)
+            if name_now + w > MAX_WEIGHT + 1e-9:
+                reasons.append(f"{sym}: {name_now + w:.2f} in one name > {MAX_WEIGHT} → REJECTED")
                 continue
             if gross_now + w > MAX_GROSS + 1e-9:
                 reasons.append(f"{sym}: gross {gross_now + w:.2f} > {MAX_GROSS} → REJECTED")
@@ -274,6 +328,7 @@ class EventShadowBook:
                 "direction": direction, "materiality": round(mat, 3), "weight": w,
                 "sign": 1 if direction == "bullish" else -1,
                 "as_of": str(c.get("as_of", ""))[:10], "entry_date": trade_date,
+                "entry_bar": bars.get(sym),
                 "entry_px": round(float(px), 4),
                 "twin_entry_px": (round(float(closes[TWIN_TICKER]), 4)
                                   if closes.get(TWIN_TICKER) else None),
@@ -287,11 +342,25 @@ class EventShadowBook:
         self._write(st)
         return self._summary(st)
 
+    @staticmethod
+    def _final_trade(pos: Dict[str, Any], trade_date: str, final: Dict[str, float],
+                     delistings: Dict[str, Any]) -> Optional[float]:
+        """The last real trade of a company taken over while the position was open, or None
+        when no filing explains the missing price (it is then held, degraded)."""
+        if not delistings or pos["symbol"] not in final:
+            return None
+        from intelligence.event_call.eightk_feed import delisted_by
+        gone = delisted_by(delistings, pos["symbol"], trade_date)
+        return final[pos["symbol"]] if gone and gone.filing_date >= pos["entry_date"] else None
+
     # ---------- reporting ----------
     def _summary(self, st: Dict[str, Any]) -> Dict[str, Any]:
-        cl = st["closed"]
+        cl = trades(st["closed"])
         s: Dict[str, Any] = {"desk": self.cfg.name, "n_days": len(st["days"]),
-                             "n_open": len(st["open"]), "n_closed": len(cl), "armed": True}
+                             "n_open": len(st["open"]), "n_closed": len(st["closed"]),
+                             "n_trades": len(cl), "armed": True}
+        if st.get("void"):
+            s["n_void"] = len(st["void"])
         if cl:
             nets = [c["net_ret"] for c in cl]
             ex = [c["excess_vs_twin"] for c in cl if c.get("excess_vs_twin") is not None]
@@ -302,10 +371,16 @@ class EventShadowBook:
         return s
 
     def promotion_gates(self, n_boot: int = 1000) -> Dict[str, Any]:
-        """REPORT-ONLY status against D's T-304 bar (SHARED standard, not a new one)."""
-        import numpy as np
+        """REPORT-ONLY status against D's T-304 bar (SHARED standard, not a new one).
+
+        T-451, before any event type had 30 trades: the bar says block bootstrap and this
+        resampled single trades, as if five trades entered on one day were five independent
+        results. The bound is now the forecast record's own (``eval_harness._note_date_bound``,
+        T-426): entry DATES are resampled, in blocks as long as the longest holding period, and
+        there is no bound, so no pass, until the dates hold eight such blocks."""
+        from intelligence.analyst.eval_harness import _note_date_bound
         st = self._state()
-        cl = [c for c in st["closed"] if c.get("excess_vs_twin") is not None]
+        cl = [c for c in trades(st["closed"]) if c.get("excess_vs_twin") is not None]
         out: Dict[str, Any] = {
             "desk": self.cfg.name, "n_closed_scored": len(cl),
             "standard": "D/T-304 bar #1 (≥30 per event_type) + bar #3 (block-bootstrap "
@@ -313,26 +388,84 @@ class EventShadowBook:
             "thresholds": {"min_closed_per_type": GATE_MIN_CLOSED_PER_TYPE,
                            "require_ci_low_gt_0": GATE_REQUIRE_CI_LOW_GT_0},
             "per_event_type": {}}
-        by: Dict[str, List[float]] = {}
+        by: Dict[str, List[Dict[str, Any]]] = {}
         for c in cl:
-            by.setdefault(str(c.get("event_type", "unknown")), []).append(float(c["excess_vs_twin"]))
+            by.setdefault(str(c.get("event_type", "unknown")), []).append(c)
         any_pass = False
-        for et, xs in sorted(by.items()):
-            a = np.asarray(xs, dtype=float)
-            row: Dict[str, Any] = {"n": len(a), "mean_excess": round(float(a.mean()), 5)}
-            if len(a) >= GATE_MIN_CLOSED_PER_TYPE:
-                rng = np.random.default_rng(0)
-                boots = [float(rng.choice(a, size=len(a), replace=True).mean())
-                         for _ in range(n_boot)]
-                lo = float(np.percentile(boots, 2.5))
-                row["ci_low"] = round(lo, 5)
-                row["status"] = "PASS" if lo > 0 else "FAIL"
-                any_pass = any_pass or lo > 0
+        for et, rows in sorted(by.items()):
+            xs = [float(c["excess_vs_twin"]) for c in rows]
+            row: Dict[str, Any] = {"n": len(xs), "mean_excess": round(sum(xs) / len(xs), 5)}
+            if len(xs) < GATE_MIN_CLOSED_PER_TYPE:
+                row["status"] = f"accruing ({len(xs)}/{GATE_MIN_CLOSED_PER_TYPE})"
             else:
-                row["status"] = f"accruing ({len(a)}/{GATE_MIN_CLOSED_PER_TYPE})"
+                b = _note_date_bound(xs, [_date.fromisoformat(c["entry_date"]) for c in rows],
+                                     [_date.fromisoformat(c["exit_date"]) for c in rows],
+                                     n_iter=n_boot)
+                if b.ci_low is None:
+                    row["status"] = f"accruing ({b.none_reason})"
+                else:
+                    row["ci_low"] = round(b.ci_low, 5)
+                    row["status"] = "PASS" if b.ci_low > 0 else "FAIL"
+                    any_pass = any_pass or b.ci_low > 0
             out["per_event_type"][et] = row
         out["promote_to_paper_leg"] = bool(any_pass)
         return out
+
+
+def _horizon_of(call: Dict[str, Any], trade_date: str) -> Optional[int]:
+    """The first holding period the call states that can be read, or None (never guessed)."""
+    for p in call.get("predictions") or []:
+        hz = parse_horizon_days(p.get("horizon", ""), str(call.get("as_of", trade_date))[:10])
+        if hz:
+            return hz
+    return None
+
+
+def one_call_per_company(calls: List[Dict[str, Any]], trade_date: str
+                         ) -> Tuple[List[Dict[str, Any]], List[str]]:
+    """The session's calls with each company's tradable ones reduced to a single call, and
+    why. Kept: the most material call with a readable horizon (the first of equals). Dropped
+    entirely when the calls on one company point both ways. Calls that could not open a
+    position anyway pass through untouched, so ``record`` still logs its own reason."""
+    def tradable(c: Dict[str, Any]) -> bool:
+        return (str(c.get("direction", "")).lower() in ("bullish", "bearish")
+                and float(c.get("materiality", 0.0) or 0.0) >= MATERIALITY_FLOOR
+                and _horizon_of(c, trade_date) is not None)
+
+    groups: Dict[str, List[Dict[str, Any]]] = {}
+    for c in calls:
+        if tradable(c):
+            groups.setdefault(str(c.get("symbol", "")).upper(), []).append(c)
+    reasons: List[str] = []
+    keep: Dict[str, Optional[Dict[str, Any]]] = {}
+    for sym, group in groups.items():
+        if len({str(c["direction"]).lower() for c in group}) > 1:
+            keep[sym] = None
+            reasons.append(f"{sym}: {len(group)} calls disagree on direction → PARKED")
+            continue
+        keep[sym] = max(group, key=lambda c: float(c["materiality"]))
+        if len(group) > 1:
+            reasons.append(f"{sym}: {len(group)} calls on one company → one position")
+    return [c for c in calls
+            if not tradable(c) or keep[str(c.get("symbol", "")).upper()] is c], reasons
+
+
+def trades(closed: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Closed rows as independent trades: rows opened for one company in one session, on one
+    side, are one trade at their average result, under the type of the most material one. Only
+    rows written before T-451 can share a key."""
+    groups: Dict[Tuple[Any, ...], List[Dict[str, Any]]] = {}
+    for c in closed:
+        groups.setdefault((c.get("symbol"), c.get("entry_date"), c.get("sign")), []).append(c)
+    out: List[Dict[str, Any]] = []
+    for rows in groups.values():
+        one = dict(max(rows, key=lambda c: float(c.get("materiality") or 0.0)))
+        one["exit_date"] = max(str(c.get("exit_date")) for c in rows)
+        for k in ("gross_ret", "net_ret", "twin_ret", "excess_vs_twin"):
+            xs = [float(c[k]) for c in rows if c.get(k) is not None]
+            one[k] = sum(xs) / len(xs) if xs else None
+        out.append(one)
+    return out
 
 
 def _as_call(rec: Dict[str, Any]) -> Dict[str, Any]:

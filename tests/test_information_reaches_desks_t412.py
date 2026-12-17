@@ -319,6 +319,7 @@ def _seed_root(root: Path) -> None:
     (root / "config").mkdir(parents=True, exist_ok=True)
     shutil.copy(CHECKOUT / "config/substantially_identical.json",
                 root / "config/substantially_identical.json")
+    shutil.copy(CHECKOUT / "config/pm_desk.json", root / "config/pm_desk.json")   # its switch
     (root / "config/llm_settings.json").write_text(json.dumps(
         {"llm": {"kill_switch": False, "trading_kill_switch": False,
                  "monthly_budget_usd": 30.0, "max_output_tokens": 1500}}))

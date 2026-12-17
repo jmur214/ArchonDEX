@@ -797,3 +797,39 @@ counterfactual is no note at all — but the coverage of the constrained arm ste
 days, so the boundary is stamped by the director in `config/information_cohorts.json` at the
 first-artifact read (the first run on the T-430 image, read from the recorded cap). This entry
 does not edit that file.
+
+## `analyst_input/v3` — the analyst's ticker news works for the first time (2026-12-16, T-442; built, NOT deployed)
+
+**No prompt changes.** The input bundle changes: `news` now holds the newest items per symbol, at most
+14 days old. Both analyst arms read it, so the first run on an image that carries this is an
+information-cohort boundary, to be stamped in `config/information_cohorts.json` at the first-artifact read.
+
+**What was wrong.** `_news_section` did `row.get("symbols") or ...`. A panel read back from parquet holds
+`symbols` as a numpy array, and that expression raises on two or more names. The section was therefore
+`degraded: news_error:ValueError` on every cloud run that loaded a month with such an article. Behind that
+error the cap kept the OLDEST matches on file (found first by the 2026-12-03 audit on branch
+`claude/laughing-mendel-0imj5d`, commit `2c1ab0bb`, whose per-symbol rule this reuses). The tests built
+panels from Python lists, where the expression is harmless.
+
+**This corrects two earlier entries.** T-331b and the `daily/v4` entry above concluded that neither the
+analyst nor the panel was wrong and that the slice was merely thin. The section was crashing. And v4's own
+pre-stated outcome measures 1 and 2 (complaints about degraded news fall to about zero, "if not, v4 has
+failed; escalate") were **never read**: 95 of the constrained arm's 95 notes, 2026-07-27 to 2026-12-16,
+report degraded news.
+
+**The supplier also changed.** Alpaca's news moved from Benzinga (last article 2026-11-16 14:47 UTC) to
+Fiscal.ai (first 2026-10-21). Fiscal.ai names one company per article, and no SPY, AGG or GLD in 9,937
+articles. So **today the repaired section is correctly EMPTY**: "healthy, nothing for these symbols, last
+match 2026-11-16". `market_tape` still works, and is now almost all single-company items such as price-target changes.
+
+**Pre-stated outcome measure** (before any v3 bundle exists):
+1. `input_sections_degraded` in both raw files has no `news` key on the first run, and the INTEL line shows none.
+2. Over the first 10 notes, the constrained arm's degraded-news complaints fall from 10 of 10 to at most 2.
+   Read it on the tenth note. If it fails, escalate.
+3. The prediction count and the anchor questions do not change.
+
+**New, so this cannot hide again.** Each arm's raw file records the bundle version and every section that was
+broken, and the daily INTEL line prints them (`inputs_degraded=...`). `special_situations` will be listed
+every day, because its watcher has been dead since 2026-07-02.
+
+**Revert ID:** revert the T-442 commit; `bundle_version` returns to `analyst_input/v2`.

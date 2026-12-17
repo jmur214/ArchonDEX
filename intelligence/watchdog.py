@@ -69,27 +69,41 @@ def validate_report(payload: dict) -> "tuple[Optional[WatchdogReport], Optional[
 
 
 # ── deterministic, secret-free input bundle ────────────────────────────────────
+#: What the reader of the bundle must know to judge it. T-448: without these it reported its
+#: own unsupplied sections, and a running total beside a daily count, as faults of the day.
+BUNDLE_NOTES = (
+    "Only the sections this run supplies are here. A section that is not here was not "
+    "supplied to you: that is how you are wired, never an anomaly of the day.",
+    "`last_run.fills` is the RUNNING TOTAL since the account began; `last_run.submitted` is "
+    "today's count. A total above zero on a day with no order is normal.",
+    "An empty corporate-action event list is a normal week.",
+)
+
+
 def build_watchdog_bundle(
     as_of: str,
     *,
     pulse_today: Optional[Dict[str, Any]] = None,      # {account: pulse-log dict}
     pulse_yesterday: Optional[Dict[str, Any]] = None,
     heartbeats: Optional[Dict[str, Any]] = None,       # altdata / news / econ-health blocks
+    heartbeats_previous: Optional[Dict[str, Any]] = None,   # the previous run's, same blocks
     census: Optional[Dict[str, Any]] = None,
     exec_gate_samples: Optional[List[Dict[str, Any]]] = None,
     tracker_headlines: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Assemble the watchdog's input bundle. TODAY paired with YESTERDAY and the
     per-account siblings side-by-side so the model can compare. `_scrub`'d (secret-free,
-    belt-and-braces) and canonical → a stable SHA-256."""
-    bundle = {
-        "as_of": as_of,
-        "pulse": {"today": pulse_today or {}, "yesterday": pulse_yesterday or {}},
-        "heartbeats": heartbeats or {},
-        "census": census or {},
-        "exec_gate_samples": exec_gate_samples or [],
-        "tracker_headlines": tracker_headlines or {},
-    }
+    belt-and-braces) and canonical → a stable SHA-256.
+
+    T-448: a section nobody supplied is LEFT OUT. Five of the six were sent as ``{}`` on every
+    cloud run, and the watchdog spent most of its warnings, on at least 89 of 100 days,
+    reporting them."""
+    pulse = {k: v for k, v in (("today", pulse_today), ("yesterday", pulse_yesterday)) if v}
+    sections = {"pulse": pulse, "heartbeats": heartbeats,
+                "heartbeats_previous_run": heartbeats_previous, "census": census,
+                "exec_gate_samples": exec_gate_samples, "tracker_headlines": tracker_headlines}
+    bundle: Dict[str, Any] = {"as_of": as_of, "notes": list(BUNDLE_NOTES),
+                              **{k: v for k, v in sections.items() if v}}
     return _scrub(bundle)          # final secret scrub — mirrors the analyst bundle
 
 

@@ -32,3 +32,4 @@
 - [FINRA short-interest files](reference_finra_short_interest_files_2026_12_15.md) — 403 AccessDenied = missing; lands the first Monday; quoted since 09-15; ticker "NA" reads as null.
 - [T-432/T-433 feed holes + the daily watch](project_t432_t433_feed_holes_and_watch_2026_12_15.md) — calendars per feed, stable fault ids, state only after publish; laptop keeps the old puller on purpose.
 - [Prove no model input changed](feedback_prove_no_model_input_changed_2026_12_15.md) — audit hook + both-trees prompt diff + canary; exit-code-only locks can be vacuous; docs can pin a defect.
+- [T-436 void forecasts](project_t436_void_forecasts_2026_12_15.md) — `is_closed` not `resolvable`; prices before evidence; desk matches CIK; a rightful skip is not `n_skipped`; rehearse the next run.

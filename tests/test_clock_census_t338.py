@@ -18,7 +18,7 @@ sys.path.insert(0, str(ROOT))
 
 from paper_trader.clock_census import (  # noqa: E402
     ADVANCED, EXEMPT, MISS, NOT_DUE, REGISTRY, census_line, run_census)
-from paper_trader.cloud_state import DURABLE_DIRS, DURABLE_PATHS  # noqa: E402
+from paper_trader.cloud_state import DURABLE_DIRS, DURABLE_PATHS, PM_DESK_STATE  # noqa: E402
 
 AS_OF = "2026-08-06"
 
@@ -35,7 +35,8 @@ def test_every_durable_path_is_registered_or_explicitly_exempted():
     """The B pattern: a new durable artifact must either be censused or exempted WITH A
     REASON. This test is the thing that stops a future clock from being added silently."""
     covered = {c for clock in REGISTRY for c in clock.covers}
-    unclassified = [p for p in DURABLE_PATHS if p not in covered and p not in EXEMPT]
+    saved = DURABLE_PATHS + [p.rstrip("/") for p in PM_DESK_STATE]       # T-450: the desk's own
+    unclassified = [p for p in saved if p not in covered and p not in EXEMPT]
     assert not unclassified, (
         "Unclassified durable artifacts — register a clock or add an EXEMPT reason:\n  "
         + "\n  ".join(unclassified))

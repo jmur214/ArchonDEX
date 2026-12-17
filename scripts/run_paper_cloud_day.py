@@ -35,8 +35,11 @@ Run (locally, against the paper account, durable state in S3):
 from __future__ import annotations
 
 import argparse
+import json
+import math
 import os
 import sys
+import time
 from pathlib import Path
 
 from paper_trader import (
@@ -107,6 +110,35 @@ class _FailClosed(Exception):
     def __init__(self, code: int, msg: str):
         super().__init__(msg)
         self.code, self.msg = code, msg
+
+
+def _account_value_or_halt(client) -> float:
+    """The account value every order is sized from. [NN-FAIL-CLOSED], T-445: a value that is
+    missing, zero, negative or not a number HALTS the run (exit 71). The broker client reads a
+    missing value as 0.0, and every target sized on 0 is 0 shares, so each constructor answered
+    it by selling the whole book with nothing marked degraded."""
+    raw = client.get_account().get("equity")
+    try:
+        equity = float(raw)
+    except (TypeError, ValueError):
+        equity = math.nan
+    if not math.isfinite(equity) or equity <= 0.0:
+        raise _FailClosed(71, f"the broker's account value is unusable ({raw!r}); sizing on it "
+                              f"would sell every holding")
+    return equity
+
+
+def _account_value_after_orders(client, before: float) -> float:
+    """The value the trackers record. An unusable second read is announced and replaced by
+    ``before``, which this run read and checked just ahead of its orders. Recorded as it comes
+    it would be a 100% loss; raised, it would skip the rest of account 1's day, since the shadow
+    books and the analyst's note share the tracker's try."""
+    try:
+        return _account_value_or_halt(client)
+    except _FailClosed:
+        print(f"   TRACK warn: the account value was unusable after the orders; recording "
+              f"${before:,.2f}, read before them")
+        return before
 
 
 # T-412: the EARLY alt-data pull's bound per directory. It fetches only the handful of
@@ -239,7 +271,7 @@ def _run_family_strategy(*, constructor, fetch_universe, tracking_universe,
              or (_pd.Timestamp(today) - closes[t].index[-1]).days > 5]
     if stale:
         raise _FailClosed(68, f"price data missing/stale for {stale}")
-    equity = float(client.get_account().get("equity", 0.0))
+    equity = _account_value_or_halt(client)
     sizing_equity = min(equity, cap) if cap else equity
     # 2026-11-10 corporate-action gate. A confirmed split the broker has not
     # applied yet is sized in the POST-split share basis the (vendor-adjusted)
@@ -559,6 +591,7 @@ def main(argv=None, *, now=None, client=None, cloud=None, root=None,
                     help="cap the $ the sleeve sizes to (cautious FIRST armed run); "
                          "unset = full account equity (the real validation)")
     args = ap.parse_args(argv)
+    began = time.monotonic()
 
     if client is None and not (os.getenv("ALPACA_API_KEY") and os.getenv("ALPACA_SECRET_KEY")):
         print("FATAL: no Alpaca creds in env (expected from Secrets Manager).",
@@ -597,6 +630,12 @@ def main(argv=None, *, now=None, client=None, cloud=None, root=None,
     # take the module default — identical in production, where root IS the repo
     # root, but it meant an injected root could not fully redirect the run's state.)
     hb = PaperHeartbeat(root=str(root))
+    # T-448: the previous run's status file, as pulled, before this run replaces it. The ops
+    # watchdog compares today with it. Absent or unreadable = no comparison today.
+    try:
+        prev_heartbeat = json.loads(hb.status_path.read_text())
+    except (OSError, ValueError):
+        prev_heartbeat = None
 
     # Non-trading day: skip cleanly. Still emit a 'happened' pulse so the
     # silent-stop alarm sees the schedule fired (the calendar — not a dead
@@ -924,7 +963,12 @@ def main(argv=None, *, now=None, client=None, cloud=None, root=None,
                   f"{stale} — refusing to trade a stale signal.", file=sys.stderr)
             cloud.emit_metrics(happened=True, canonical=False); cloud.push()
             return 68
-        equity = float(client.get_account().get("equity", broker_cash))
+        try:
+            equity = _account_value_or_halt(client)
+        except _FailClosed as fc:
+            print(f"FATAL: [NN-FAIL-CLOSED] sleeve {fc.msg} — refusing to trade.", file=sys.stderr)
+            cloud.emit_metrics(happened=True, canonical=False); cloud.push()
+            return fc.code
         sizing_equity = min(equity, args.sleeve_notional_cap) if args.sleeve_notional_cap else equity
         if args.sleeve_notional_cap:
             print(f"   SLEEVE     notional cap ${args.sleeve_notional_cap:,.0f} "
@@ -1243,7 +1287,7 @@ def main(argv=None, *, now=None, client=None, cloud=None, root=None,
     if args.strategy == "trend_sleeve" and sleeve_closes:
         try:
             from paper_trader.sleeve_tracker import SleeveTracker
-            equity = float(client.get_account().get("equity", broker_cash))
+            equity = _account_value_after_orders(client, equity)
             did_rebalance = bool(plan.orders)
             # order-state errors this cycle: any un-clean reconcile + a halt.
             order_errs = ((summary.reconcile_total_cycles
@@ -1389,12 +1433,21 @@ def main(argv=None, *, now=None, client=None, cloud=None, root=None,
             # The gate is D's OWN T-304 bar #5, so the desk record and the Brier record
             # share one standard. Report-only; fail-closed parking, never a fake fill. --- #
             try:
+                from intelligence.analyst.eval_harness import last_completed_session
+                from intelligence.event_call.eightk_feed import (FORWARD_PANEL_REL,
+                                                                 delisted_by, load_delistings)
                 from paper_trader.event_shadow_book import EVENT_DESK, EventShadowBook
-                from paper_trader.report_prices import fetch_closes, last_prices
+                from paper_trader.report_prices import (fetch_closes, fresh_prices, last_bars,
+                                                        last_prices)
                 # ANALYST_DESK retired T-355: its feed never existed and the agentic
                 # arm's output is weights, not calls — it is booked by LlmShadowBook
                 # below instead. One desk on this machinery now.
                 register.read(_sr.EVENT_DESK)
+                try:
+                    _gone = load_delistings(root / FORWARD_PANEL_REL)
+                except Exception as exc:       # no evidence today: nothing closes or voids on it
+                    _gone = {}
+                    print(f"   EVENT-DESK no delisting evidence: {type(exc).__name__}")
                 for _cfg in (EVENT_DESK,):
                     _bk = EventShadowBook(cfg=_cfg, root=str(root))
                     _calls, _why = _bk._load_calls(str(today))
@@ -1406,15 +1459,24 @@ def main(argv=None, *, now=None, client=None, cloud=None, root=None,
                                    | {str(c.get("symbol", "")).upper() for c in _calls})
                     # one bad symbol must not park every other call (report_prices)
                     _got = fetch_closes(client, _syms, lookback_days=10)
-                    _px = last_prices(_got)
+                    # T-436: only a price from the last completed session or later stands
+                    # for today; an older one is a company that stopped trading.
+                    _px = fresh_prices(_got, since=last_completed_session(str(today)).date())
                     if _got.dropped:
                         print(f"   EVENT-DESK no price for {_got.dropped}")
+                        # a takeover's missing price is explained by its own filing
+                        _odd = {k: v for k, v in _got.dropped.items()
+                                if not delisted_by(_gone, k, str(today))}
                         register.outcome(_sr.EVENT_DESK, {"unpriced": _got.dropped}, problem=(
-                            f"no price for {len(_got.dropped)} of {len(_syms)} symbol(s): "
-                            f"{_got.dropped}"))
-                    _es = _bk.record(str(today), closes=_px, calls=_calls or None)
+                            f"no price for {len(_odd)} of {len(_syms)} symbol(s): "
+                            f"{_odd}") if _odd else None)
+                    _es = _bk.record(str(today), closes=_px, calls=_calls or None,
+                                     bars=last_bars(_got), final=last_prices(_got),
+                                     delistings=_gone)
                     print(f"   EVENT-DESK[{_cfg.name}] days={_es.get('n_days')} "
                           f"open={_es.get('n_open')} closed={_es.get('n_closed')}"
+                          + (f" void={_es['n_void']}" if _es.get("n_void") else "")
+                          + f" trades={_es.get('n_trades')}"
                           + (f" mean_excess_vs_twin={_es.get('mean_excess_vs_twin')}"
                              if _es.get('mean_excess_vs_twin') is not None else "")
                           + " (report-only T-322; gate = D/T-304 bar)")
@@ -1578,7 +1640,7 @@ def main(argv=None, *, now=None, client=None, cloud=None, root=None,
                                  detail=f"raised {type(exc).__name__}")
             try:
                 from paper_trader.intel_pulse import run_intel_pulse
-                _eq = float(client.get_account().get("equity", broker_cash)) or 1.0
+                _eq = equity      # the value this run checked before sizing (T-445)
                 _held_w = {t: round(broker_positions.get(t, 0) * sleeve_closes[t] / _eq, 4)
                            for t in sleeve_closes} if sleeve_closes else {}
                 register.read(_sr.INTEL_PULSE)
@@ -1588,7 +1650,10 @@ def main(argv=None, *, now=None, client=None, cloud=None, root=None,
                     now_iso=now_et().isoformat(),
                     # the last completed session, from this run's own price series: the
                     # event interpreter's window must reach back to it across a holiday
-                    prev_session=str(latest_bar_date) if latest_bar_date else None)
+                    prev_session=str(latest_bar_date) if latest_bar_date else None,
+                    # T-448: the closes this run traded on (completed sessions, already in
+                    # memory) answer the agentic arm's price questions. No extra request.
+                    live_closes=eval_price_series, prev_heartbeat=prev_heartbeat)
                 print(f"   INTEL      {_ip.summary_line()}")
                 # T-412: the event interpreter's view of its feed, on the record.
                 # T-419: with the causes of its invalid and refused calls (counts by
@@ -1598,6 +1663,13 @@ def main(argv=None, *, now=None, client=None, cloud=None, root=None,
                 register.outcome(_sr.INTEL_PULSE, {"event": {
                     k: _ev.get(k) for k in _sr.EVENT_OUTCOME_KEYS}},
                     problem=_sr.event_interpreter_problems(_ev))
+                # T-448: what the agentic arm's tools answered. A tool that should always
+                # have an answer and gave none to any question is a fault in its feed.
+                from paper_trader.intel_pulse import tool_answer_problems
+                _ta = (_ip.agentic or {}).get("tool_answers") or {}
+                print(f"   AGENT-TOOLS {_ta or 'no tool calls'}")
+                register.outcome(_sr.INTEL_PULSE, {"agentic_tools": _ta},
+                                 problem=tool_answer_problems(_ta))
             except Exception as exc:
                 print(f"   INTEL warn: {type(exc).__name__} (non-fatal, report-only)")
                 register.raised(_sr.INTEL_PULSE, exc)
@@ -1780,7 +1852,7 @@ def main(argv=None, *, now=None, client=None, cloud=None, root=None,
         # T-288 fleet Accounts 2/3 forward tracker + report-only execution gates
         # (shared helper; per-strategy tracker file; robo benchmark = SPY/AGG/GLD).
         try:
-            equity = float(client.get_account().get("equity", broker_cash))
+            equity = _account_value_after_orders(client, equity)
             robo_closes = {t: sleeve_closes[t] for t in ("SPY", "AGG", "GLD")
                            if t in sleeve_closes}
             tsum = _record_family_tracker(
@@ -2080,6 +2152,25 @@ def main(argv=None, *, now=None, client=None, cloud=None, root=None,
                             "reason": f"news append raised: {type(exc).__name__}"})
         except Exception:
             pass
+
+    # --- T-450 PM DESK (switched off in config/pm_desk.json). Here because it can take ten
+    # minutes and spends money: the trading day is saved and its verdict sealed above, and
+    # today's news is on disk. Replay record only, no orders; report-only, fail-open. It
+    # loads and saves its own files (cloud_state.PM_DESK_STATE), only when switched on. The
+    # census below reads the row it writes. Never in a dry run: the call is real money. -- #
+    if args.strategy == "trend_sleeve" and not args.dry_run:
+        try:
+            from paper_trader.pm_desk_step import run_step, step_line
+            _pd = run_step(root, now=now, client=client, cloud=cloud,
+                           elapsed=lambda: time.monotonic() - began)
+            print(f"13. PM-DESK  {step_line(_pd)}")
+            if _pd["status"] != "off":
+                hb.record_stream("pm_desk", _pd)
+                register.outcome("pm_desk", {"status": _pd["status"]}, problem=_pd["problems"])
+        except Exception as exc:   # noqa: BLE001 — report-only, never the trading verdict
+            print(f"13. PM-DESK  WARN raised {type(exc).__name__}: {str(exc)[:160]} (non-fatal)",
+                  file=sys.stderr)
+            register.raised("pm_desk", exc)
 
     # --- T-338 CLOCK CENSUS + T-342 CHANNEL LIVENESS — at the TRUE tail (T-329d3).
     # The census asserts every forward-accruing record ACTUALLY ADVANCED today,

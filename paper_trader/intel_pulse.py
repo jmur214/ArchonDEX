@@ -23,7 +23,7 @@ import json
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 # where C's shadow book + A's eval harness both read notes from
 from paper_trader.artifact_paths import ANALYST_NOTE, ANALYST_NOTE_AGENTIC
@@ -100,6 +100,11 @@ class IntelPulseResult:
         e = self.event.get("status", "skip")
         nw = ("A" if self.note_written else "") + ("G" if self.agentic_note_written else "")
         nw = f" notes={nw}" if nw else ""
+        # T-442: an input the model was told is broken is said HERE too, not only to the model
+        bad = {**(self.agentic.get("inputs_degraded") or {}),
+               **(self.analyst.get("inputs_degraded") or {})}
+        nw += (" inputs_degraded=" + ",".join(f"{k}:{v}" for k, v in sorted(bad.items()))
+               if bad else "")
         agn = self.agentic.get("n_tool_calls")
         agn = f"(tools={agn})" if agn else ""
         key = "" if self.model_available else " (no key → clean skips)"
@@ -192,20 +197,39 @@ def _atomic_write_json(path: Path, obj: Any) -> None:
     tmp.replace(path)
 
 
-def _watchdog_bundle(root: Path, as_of: str) -> Dict[str, Any]:
+def _degraded_inputs(raw_path: Optional[str]) -> Dict[str, str]:
+    """The bundle sections an analyst arm was told are broken, from its archived raw reply.
+    No archive (the call never happened) is {}; one that cannot be read says so."""
+    if not raw_path:
+        return {}
+    try:
+        return dict(json.loads(Path(raw_path).read_text())["input_sections_degraded"])
+    except Exception as exc:   # noqa: BLE001 — report-only, never raise
+        return {"raw_archive": f"unreadable:{type(exc).__name__}"}
+
+
+def _watchdog_bundle(root: Path, as_of: str,
+                     prev_heartbeat: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Assemble the report-only ops bundle via A's own ``build_bundle`` (correct
     shape + secret-scrub), fed from THIS run's persisted heartbeat status
-    (last_run / altdata / news / econ_health blocks). Deliberately thin + honest:
-    it carries only what the pulse actually recorded — the watchdog is report-
-    only, so a sparse bundle simply yields fewer findings, never a false one.
-    Cross-day/sibling depth grows as more state accrues on S3."""
+    (last_run / altdata / news / econ_health blocks), and — T-448 — the PREVIOUS run's
+    values of the same blocks: the watchdog is asked to compare today with yesterday and had
+    only ever been given today. Same blocks only, because at this point of the run today's
+    file is not finished: a block that yesterday's final file has and today's does not yet
+    would read as one that vanished."""
     from intelligence.watchdog import build_watchdog_bundle
     hb_path = root / "data/state/paper_heartbeat.json"
     try:
         heartbeats = json.loads(hb_path.read_text())
     except Exception:
         heartbeats = {}
-    return build_watchdog_bundle(as_of=as_of, heartbeats=heartbeats)
+    prev = prev_heartbeat if isinstance(prev_heartbeat, dict) else {}
+    prev_date = str((prev.get("last_run") or {}).get("run_date") or "")
+    if not prev_date or prev_date >= str(as_of)[:10]:     # a second run of one day: no pair
+        prev = {}
+    return build_watchdog_bundle(
+        as_of=as_of, heartbeats=heartbeats,
+        heartbeats_previous={k: prev[k] for k in heartbeats if k in prev})
 
 
 def _broad_news_digest(root: Path, as_of: str, cap: int = SCAN_NEWS_CAP) -> list:
@@ -238,6 +262,30 @@ def _broad_news_digest(root: Path, as_of: str, cap: int = SCAN_NEWS_CAP) -> list
         return []
 
 
+#: Tools whose store always holds something for any recent window: an empty answer is a fault
+#: in what the arm was given, never a quiet day. (A quiet day is normal for news and events.)
+NEVER_EMPTY_TOOLS = ("query_prices", "query_rate_path")
+
+
+def tool_answers(trace) -> Dict[str, Dict[str, int]]:
+    """``{tool: {asked, empty}}`` from the arm's tool trace (T-448). 90 of the arm's 94 price
+    questions came back empty over 45 runs and nothing counted it."""
+    out: Dict[str, Dict[str, int]] = {}
+    for t in trace or []:
+        row = out.setdefault(str(t.get("tool")), {"asked": 0, "empty": 0})
+        row["asked"] += 1
+        row["empty"] += bool(t.get("is_error")) or not t.get("n_results")
+    return out
+
+
+def tool_answer_problems(answers) -> List[str]:
+    """Why the arm's tools did not do their job today: a tool that should always have an
+    answer gave none to ANY question. One empty answer among several is a bad question."""
+    return [f"agentic analyst: {t} answered none of its {a['asked']} question(s)"
+            for t, a in sorted((answers or {}).items())
+            if t in NEVER_EMPTY_TOOLS and a.get("asked") and a["empty"] >= a["asked"]]
+
+
 def _scan_inputs(base: Path, as_of: str) -> "tuple[list, list, dict]":
     """Assemble the MACHINE-VISIBLE context for the blind scan: broad news + recent
     events + the latest rate-path row. Events/rate reuse the PIT-guarded readers;
@@ -258,9 +306,14 @@ def _scan_inputs(base: Path, as_of: str) -> "tuple[list, list, dict]":
 def run_intel_pulse(as_of, *, portfolios: Dict[str, Dict[str, float]],
                     allowlist, root: str, now_iso: str,
                     load_panel=None, tier: str = "daily",
-                    prev_session: Optional[str] = None) -> IntelPulseResult:
+                    prev_session: Optional[str] = None,
+                    live_closes: Any = None,
+                    prev_heartbeat: Optional[Dict[str, Any]] = None) -> IntelPulseResult:
     """Run the report-only LLM steps for ``as_of``. ``prev_session`` (T-412) is the last
-    completed market session, for the event interpreter's window.
+    completed market session, for the event interpreter's window. ``live_closes`` (T-448) =
+    the daily closes the run already fetched to trade on; the agentic arm's ``query_prices``
+    answers from them. No extra market data is requested. ``prev_heartbeat`` (T-448) = the
+    previous run's status file, for the watchdog's today-against-yesterday comparison.
 
     Every STEP is fail-open: an exception inside a step becomes that step's
     ``error:<type>`` status and the next step runs. The pulse ITSELF can raise before any
@@ -332,7 +385,8 @@ def run_intel_pulse(as_of, *, portfolios: Dict[str, Dict[str, float]],
                 # shared governor cap (`llm.max_output_tokens`).
                 max_output_tokens=_arm_cap(settings, CONSTRAINED_CAP_TIER))
             res.analyst = {"status": r.status,
-                           "firewall_rejections": r.firewall_rejections}
+                           "firewall_rejections": r.firewall_rejections,
+                           "inputs_degraded": _degraded_inputs(r.raw_path)}
             if r.note is not None:
                 as_of_s = str(r.note.get("as_of", as_of))
                 # T-348: the name comes from the ONE declaration the
@@ -357,8 +411,8 @@ def run_intel_pulse(as_of, *, portfolios: Dict[str, Dict[str, float]],
             res.agentic = {"status": "skipped:no_model_adapter"}
         else:
             from intelligence.analyst.anthropic_adapter import make_agentic_call
-            tools = AgenticTools(readers=build_readers(base, as_of),
-                                 coverage=build_coverage(base, as_of))
+            tools = AgenticTools(readers=build_readers(base, as_of, live_closes),
+                                 coverage=build_coverage(base, as_of, live_closes))
             ar = run_agentic_note(
                 as_of, portfolios=portfolios, allowlist=allowlist,
                 # T-348a (A drafts, E ships): daily_agentic/v2 opens the agentic
@@ -383,7 +437,9 @@ def run_intel_pulse(as_of, *, portfolios: Dict[str, Dict[str, float]],
                 # deliberately matched on output budget.
                 max_output_tokens=_arm_cap(settings, AGENTIC_CAP_TIER))
             res.agentic = {"status": ar.status, "n_tool_calls": ar.n_tool_calls,
-                           "firewall_rejections": ar.firewall_rejections}
+                           "tool_answers": tool_answers(ar.tool_trace),
+                           "firewall_rejections": ar.firewall_rejections,
+                           "inputs_degraded": _degraded_inputs(ar.raw_path)}
             if ar.note is not None:
                 as_of_s = str(ar.note.get("as_of", as_of))
                 ap = ANALYST_NOTE_AGENTIC.path_for(base, as_of_s)
@@ -399,7 +455,7 @@ def run_intel_pulse(as_of, *, portfolios: Dict[str, Dict[str, float]],
             res.watchdog = {"status": "skipped:no_model_adapter"}
         else:
             wr = run_watchdog(
-                _watchdog_bundle(base, str(as_of)),
+                _watchdog_bundle(base, str(as_of), prev_heartbeat),
                 model_call=model_call, governor=gov,
                 prompt_path="config/prompts/watchdog/watchdog_v1.md",
                 model_id_requested=model_id, prompt_version="watchdog/v1",

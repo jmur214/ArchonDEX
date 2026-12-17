@@ -80,6 +80,43 @@ def _no_real_news_archive():
 
 
 # ---------------------------------------------------------------------------
+# Fundamentals from the real provider (T-449). THE DEFECT: outside a canonical or hermetic run a
+# fundamentals cache MISS is fetched from Yahoo and WRITTEN into the pinned cache, so any test that
+# drives a backtest could change the substrate (twice on 2026-10-22, `AAPL_fundamentals.parquet`).
+# The guard below reports such a write; this stops it. A miss gets the hermetic answer ("blocked",
+# an empty frame) unless the test put its own provider in place of `yfinance.Ticker`. It covers this
+# process only: a test that spawns repo code must set ARCHONDEX_HERMETIC itself. Prices are not
+# covered (`_fetch_yfinance`), only the per-ticker fundamentals.
+# ---------------------------------------------------------------------------
+_HERMETIC_SOURCE = Path(__file__).resolve().parent.parent / "core" / "hermetic.py"
+_FUNDAMENTALS_SITE = "data_manager.fetch_historical_fundamentals"
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _no_real_fundamentals_fetch():
+    if not _HERMETIC_SOURCE.exists():          # a planted layout holding only this conftest
+        yield
+        return
+    import functools
+    import sys
+
+    from core import hermetic
+    real = hermetic.hermetic_block
+
+    @functools.wraps(real)
+    def hermetic_block(site, *args, **kwargs):
+        if real(site, *args, **kwargs):
+            return True
+        yf = sys.modules.get("yfinance")       # the caller imported it; its own class = not replaced
+        return (site == _FUNDAMENTALS_SITE and yf is not None
+                and yf.Ticker is sys.modules["yfinance.ticker"].Ticker)
+
+    hermetic.hermetic_block = hermetic_block
+    yield
+    hermetic.hermetic_block = real
+
+
+# ---------------------------------------------------------------------------
 # Memory ceiling (2026-12-15, T-435). A test process that outgrows the machine does not fail: it
 # freezes the laptop, and every scheduled job is then missed until somebody signs in. A thread
 # samples this process's own footprint (what macOS counts against the machine, compressed and

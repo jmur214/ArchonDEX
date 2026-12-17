@@ -106,9 +106,10 @@ SOURCES: Tuple[Source, ...] = (
            strategies=(ACCOUNT_1,), date_field="observation_date", max_age_days=7,
            note="FOMC/KXFED settlement; the agentic query_rate_path tool; the scan context"),
     Source("edgar_8k_items", "data/macro_data/alt/edgar_8k_items.parquet", "parquet",
-           readers=(INTEL_PULSE,), arrives_by=(ALTDATA_PULL, EDGAR_8K_FETCH),
+           readers=(INTEL_PULSE, EVAL_HARNESS), arrives_by=(ALTDATA_PULL, EDGAR_8K_FETCH),
            strategies=(ACCOUNT_1,), date_field="filing_date", max_age_days=5,
-           note="the event interpreter's forward 8-K feed (T-412)"),
+           note="the event interpreter's forward 8-K feed (T-412); the eval harness's "
+                "evidence that a forecast's shares are gone (T-436)"),
     Source("news_panel", "data/intel/news_panel", "news_dir",
            readers=(INTEL_PULSE,), arrives_by=(NEWS_RECENT_PULL,),
            strategies=(ACCOUNT_1,), date_field="created_at", max_age_days=4,
@@ -383,6 +384,11 @@ class SourceRegister:
                        **({"outcome": self._outcomes[r]["detail"]}
                           if r in self._outcomes else {})}
                    for r in declared_readers}
+        baked: List[Dict[str, Any]] = []
+        if self.strategy == ACCOUNT_1:       # T-448: the files built into the image age too
+            from paper_trader import baked_data
+            baked, too_old = baked_data.check(self.root, _dt.date.fromisoformat(self.as_of))
+            problems = too_old + problems    # before the reads: the list is cut at 20
         problems = [f"{r}: {p}" for r, o in sorted(self._outcomes.items())
                     for p in o["problems"]] + problems      # what broke, before what was read
         unread = {sid: {"rel": rel, "present": (self.root / rel).exists(),
@@ -392,7 +398,8 @@ class SourceRegister:
                 "strategy": self.strategy, "degraded": bool(problems),
                 "n_sources": len(self.sources), "n_reads": n_reads, "n_fresh": n_fresh,
                 "problems": problems[:20], "n_problems": len(problems),
-                "readers": readers, "sources": sources, "unread_collected": unread}
+                "readers": readers, "sources": sources, "unread_collected": unread,
+                "built_in_data": baked}
 
 
 # --------------------------------------------------------------------------------------
@@ -429,7 +436,10 @@ def event_interpreter_problems(ev: Any) -> List[str]:
         if not isinstance(reasons, dict) or not reasons:
             return ""
         return "; reasons: " + ", ".join(f"{c} ×{m}" for c, m in reasons.items())
-    docs, looked = n("n_documents"), n("n_documents") - n("n_deferred")
+    # T-436: a document whose issuer's shares are gone is rightly not called. It is named in
+    # the log line and the outcome, and it is not part of what the interpreter was to do.
+    docs = n("n_documents") - n("n_issuer_delisted")
+    looked = docs - n("n_deferred")
     if docs and not n("n_ok"):
         out.append(f"event interpreter read {docs} document(s) and interpreted none "
                    f"(no body {n('n_no_body')}, invalid {n('n_invalid')}, refused "
@@ -476,7 +486,8 @@ def event_interpreter_problems(ev: Any) -> List[str]:
 # T-422: and the input version, with what reading the EX-99 exhibits came to.
 EVENT_OUTCOME_KEYS = ("status", "reason", "n_documents", "n_called", "n_ok", "n_no_body",
                       "n_invalid", "n_skipped", "n_deferred", "invalid_reasons",
-                      "skipped_reasons", "input_version", "n_exhibits_read",
+                      "skipped_reasons", "input_version", "n_issuer_delisted",
+                      "issuer_delisted", "n_exhibits_read",
                       "n_exhibits_none", "n_exhibits_partial", "n_exhibits_failed",
                       "n_exhibits_empty", "exhibit_failed_reasons", "exhibit_incomplete")
 
@@ -498,6 +509,9 @@ def event_feed_line(ev: Any) -> str:
                  f"/none:{ev.get('n_exhibits_none')}/partial:{ev.get('n_exhibits_partial')}"
                  f"/failed:{ev.get('n_exhibits_failed')}"
                  f" exhibits_empty={ev.get('n_exhibits_empty')}")
+    if ev.get("n_issuer_delisted"):              # T-436: not called, and the filing that says why
+        line += (f" issuer_delisted={ev['n_issuer_delisted']} not called "
+                 f"{ev.get('issuer_delisted')}")
     for label, key in (("invalid_reasons", "invalid_reasons"),
                        ("skipped_reasons", "skipped_reasons"),
                        ("exhibit_failed_reasons", "exhibit_failed_reasons")):

@@ -428,9 +428,9 @@ def test_the_report_cell_is_ONE_cell_and_the_ledger_keeps_every_name(tmp_path, m
     report = jn.REPORT.read_text()
     cells = _row_cells(report, "census_review")
     assert len(cells) == 3 and cells[1] == "PASS", cells
-    assert "NOT OBSERVABLE on host=laptop (22): 22 cloud-only" in cells[2], cells[2]
+    assert "NOT OBSERVABLE on host=laptop (23): 23 cloud-only" in cells[2], cells[2]
     assert f"host=laptop via {SIGNAL_DECLARED}" in cells[2], cells[2]
-    assert "analyst_note_written" not in cells[2], "the 22 names stay out of the table"
+    assert "analyst_note_written" not in cells[2], "the 23 names stay out of the table"
     assert _row_cells(report, "suite") == ["suite", "FAIL", "2 failed \\| failed=2 errors=0"]
     row = json.loads(jn.LEDGER.read_text().strip().splitlines()[-1])
     assert "analyst_note_written" in row["detail"]["census_review"]
@@ -441,7 +441,7 @@ def test_a_MISSED_clock_is_always_NAMED_even_in_the_short_cell(tmp_path):
     stale = (dt.date.today() - dt.timedelta(days=3)).isoformat()
     chk = _janitor().check_census(root=_report(tmp_path, stale))
     assert "MISSED: janitor_ran_nightly" in chk.report_detail
-    assert "22 cloud-only" in chk.report_detail
+    assert "23 cloud-only" in chk.report_detail
 
 
 @pytest.mark.parametrize("age,rc", [(0, 0), (1, 0), (2, 0), (3, 3)])

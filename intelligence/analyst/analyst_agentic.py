@@ -27,7 +27,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, List, Optional
 
-from intelligence.analyst.context_builder import build_bundle, bundle_sha256, canonical_json
+from intelligence.analyst.context_builder import (
+    build_bundle, bundle_sha256, canonical_json, degraded_sections)
 from intelligence.analyst.cost_governor import CostGovernor
 from intelligence.analyst.note_schema import validate_note
 from intelligence.analyst.analyst_service import (
@@ -109,6 +110,8 @@ def run_agentic_note(as_of, *, portfolios, allowlist, prompt_path,
          # which cap a "max_tokens" stop hit
          "max_output_tokens": _cap,
          "tool_trace": tools.trace_dicts(),
+         "input_bundle_version": bundle.get("bundle_version"),
+         "input_sections_degraded": degraded_sections(bundle),
          "input_bundle_sha256": bundle_sha256(bundle)}, default=str))
 
     usage = resp.get("usage", {}) or {}

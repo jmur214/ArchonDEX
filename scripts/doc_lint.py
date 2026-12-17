@@ -84,9 +84,11 @@ TASK_LEDGER_REQUIRED_COLUMNS = [
 # actual ledger usage (`dispatched` = sent to a worker / in flight is the term
 # the ledger uses; `in-flight` was aspirational and never used). Keep this set
 # small and unambiguous; do not invent variants like `done (prep)` — use
-# `blocked` for staged-waiting-on-a-dependency.
+# `blocked` for staged-waiting-on-a-dependency. `not_proven` (the user's ruling
+# 2026-12-16, T-444, `[NN-BET-TRACK]`): a positive point estimate whose interval
+# includes zero — a closed state, distinct from `refuted`.
 TASK_LEDGER_VALID_STATUSES = {
-    "done", "refuted", "superseded", "dispatched", "blocked",
+    "done", "refuted", "not_proven", "superseded", "dispatched", "blocked",
 }
 
 

@@ -11,7 +11,7 @@
 >   strength, tax-free, at near-zero cost.
 > - **Static leverage CLOSED with a number** (T-315: no arm CI-beats at any L; 1.25× significantly loses [WITHDRAWN 2026-11-14, T-399: that came from an annual cost charged daily; corrected, no arm CI-beats or CI-loses, and at 1.25× the sign is not established — see `CURRENT_STATE.md`];
 >   −2% ERP haircut kills all; 1929 takes 2× from $10k → $152 — "temperament survives, capital does not").
->   Gated leverage straddles at depth (T-312). **CONDITIONAL leverage is the open science**: the T-314
+>   Gated leverage straddles at depth (T-312; re-measured without its extra day of lag by T-447, 2026-12-16: the same, and behind the index since 1993). **CONDITIONAL leverage is the open science**: the T-314
 >   family (#1 vol-stress frozen; #2 rate-conditional fwd-only; #3 drawdown-conditional "lever into the
 >   crash" — pre-stated 2026-07-27, the one rule only a won't-sell holder can execute).
 > - **The defensive sleeve is a REGIME OPTION, not a default** (T-311: wins when cash pays 6%+, loses

@@ -1000,6 +1000,13 @@ aws batch submit-job --profile archondex --region us-east-1 \
 #    Do NOT run this from an agent — it is the go-live trigger.
 ```
 
+The build refuses (exit 68) when a data file it copies into the image is too old. To see the
+ages without building (T-448; rules and waivers are in `paper_trader/baked_data.py`):
+
+```bash
+python paper_trader/baked_data.py --root .
+```
+
 Verify a run: `aws batch describe-jobs --jobs <id>` (SUCCEEDED = canonical
 exit 0), CloudWatch log group `/aws/batch/job` stream prefix `paper-cloud`,
 and the durable state under `s3://archondex-results-407539788432/paper_state/`.
@@ -1298,6 +1305,41 @@ rm -f ~/Library/LaunchAgents/com.archondex.t295-population.plist
 # NOTE: the launchd job is PERMANENT (canonical ~EOD 18:30 ET local series);
 # the cloud pulse's 09:45 ET capture is a separate pre-open series on S3.
 # Do NOT retire one into the other (program-doc amendment 2026-07-08).
+```
+
+### Where four fundamentals rows are not one year (T-439, 2026-12-16)
+
+```bash
+# Read-only census of the cached SimFin panel: how often "four rows back" (asset growth) and
+# "the last four published rows" (ttm_sum) are not a year, which edges read them, and how many
+# of the asset-growth edge's picks a fiscal-quarter match would replace. Never builds, downloads
+# or writes the panel; reads no price and no return. From a worktree pass --root <main checkout>.
+python -m scripts.fundamentals_lag_census_t439 [--root TREE_WITH_DATA] [--json PATH]
+# rc 0 = counted; 2 = HALT (an input or column is missing, the lag does not reproduce the stored
+# asset_growth, or the raw files are not the ones the panel was built from).
+```
+
+### Can the damped leverage rule or the 5 % bitcoin leg be opened as a bet (T-447, 2026-12-16)
+
+```bash
+# Both need the data tree; nothing is written there. `controls` only reproduces published numbers.
+python -m scripts.t447_bet_candidates controls --data-root TREE_WITH_DATA
+# The study, once, against the frozen plan; refuses a changed plan, a missed control or a used DIR.
+python -m scripts.t447_bet_candidates run --data-root TREE_WITH_DATA --out DIR \
+  --frozen-prereg-sha256 186e877e50bfb6073f3018585cac54123fe86bdde333e789a89594ec9262c15a
+```
+
+### Event desk against the options market's expected move: the count (T-440, 2026-12-16)
+
+```bash
+# How many event-desk calls have an option price captured BEFORE the filing, the yearly rate, and
+# the years a rank-correlation test would need. Counts only: reads no realised move. Both inputs
+# are the cloud's files; the laptop keeps no current copy, so download them to a scratch directory:
+aws s3 cp --profile archondex s3://archondex-results-407539788432/paper_state/data/intel/event_calls.jsonl DIR/
+aws s3 cp --profile archondex s3://archondex-results-407539788432/altdata/data/macro_data/alt/edgar_8k_items.parquet DIR/
+python -m scripts.event_desk_options_overlap_t440 --calls DIR/event_calls.jsonl --filings DIR/edgar_8k_items.parquet [--root TREE_WITH_DATA] [--json PATH]
+# THE TEST ITSELF IS NOT THIS SCRIPT. One look, at 676 usable company-days (about mid-2028); the
+# design is fixed in docs/Measurements/2026-12/event_desk_vs_implied_move_t440_2026_12_16.md.
 ```
 
 ### FINRA short interest by settlement date (T-432, 2026-12-15)
@@ -2392,3 +2434,96 @@ python -m scripts.t409_real_money_home run --inputs <frozen-inputs-dir> --out <s
     --control-root <repo> --jst --decision-row pair --progress  # THE FULL RUN — only after the freeze; run twice, md5 must match
 python -m pytest tests/test_t409_real_money_home.py -q   # T409_CONTROL_ROOT=<repo> adds the data-backed control test
 ```
+
+## PM desk — the AI stock-picker on paper (added 2026-12-07, NOT deployed)
+
+```bash
+python -m scripts.run_pm_desk                          # DRY RUN (default): no model call, no spend
+python -m scripts.run_pm_desk --call                   # make today's call and file it (spends money)
+python -m scripts.run_pm_desk --call --mode weekly_review   # force the full review (default: auto)
+python -m scripts.run_pm_desk --report                 # the record so far, against SPY
+python -m scripts.run_pm_desk --plan --equity 100000   # the orders the latest call implies — printed, NOT sent
+python -m pytest tests/test_pm_desk.py -q              # the desk's tests (offline: fake model, synthetic prices)
+```
+
+What it is: a frontier model (`tiers.pm` in `config/llm_settings.json`) that manages a
+concentrated long-only stock book — 0–15 names from the S&P 500 plus liquid ETFs, cash allowed —
+using read-only tools (price screen and statistics, SEC XBRL fundamentals, filings, news, rates,
+its own record). Code `intelligence/pm_desk/`; config `config/pm_desk.json`; prompt
+`config/prompts/pm/pm_v1.md`; scorecard `docs/Sources/prereg_pm_desk_scorecard_2026-12-07.md`.
+
+No command here places an order. Account 1's daily run has a slot for the desk
+(`paper_trader/pm_desk_step.py`, T-450), switched OFF by `enabled` in `config/pm_desk.json`;
+see "The desk in the daily run" below. `--call` needs
+`ANTHROPIC_API_KEY`, the paper data keys (prices), and the S&P 500 membership file
+(`data/universe/sp500_membership_pit.parquet`; without it the run refuses rather than fall back
+to the ETF list). It files `data/intel/pm_desk/calls/call_<as_of>.json` (one per date, never
+overwritten — a second `--call` for the same date prints `skipped:already_filed` and spends
+nothing), the raw reply under `data/intel/pm_desk/raw/`, and the spend on the desk's own ledger
+`data/intel/pm_desk/spend.jsonl` (its own $30/month budget; the shared `llm.kill_switch` stops it
+too). Read the `PM-DESK` lines: `status=ok` filed a call; `invalid:*` and `skipped:*` filed
+nothing and say why; `rejections=` lists names the firewall dropped, with the reason.
+Turning a filed call into paper orders is `paper_trader/pm_constructor.PMConstructor`, which
+the daily run (`scripts/run_paper_cloud_day.py`) does not build — wiring it to an account is a
+deploy and needs the owner's word.
+
+```bash
+python -m scripts.run_pm_desk --as-of 2026-11-25       # DRY RUN of an earlier session (news cut at that date)
+```
+
+Refusals added after the 2026-12-07 review, each printed on a `PM-DESK` line and returned with
+exit code 1 for the `error:*` ones:
+- `error:as_of_not_a_session` — `--as-of` is a future date, a weekend or a holiday.
+- `error:backdated_call` — `--call` with an `--as-of` that is not the last completed session.
+  A paid call is always for the last completed session; an earlier date can only be dry-run.
+- `error:record_unbuildable` — a name a filed call holds has no prices, or the price panel
+  starts after the first call. No call is made on a record that would be wrong.
+- `skipped:attempts_exhausted(n)` — the date already has `limits.max_attempts_per_as_of` (2)
+  paid attempts that filed nothing. Each attempt keeps its own raw reply
+  (`pm_raw_<as_of>.json`, then `pm_raw_<as_of>.2.json`).
+- `skipped:too_late_for_todays_close` — `--call` on a weekday after 12:30 New York time. The
+  record buys at that day's close, so a later call could know it.
+One call's own spend is bounded by `budget.max_cost_usd` in `config/pm_desk.json` ($6 a weekly
+review, $2 a daily check): past it the model is told to answer with what it has, and past 1.5
+times it nothing more is sent. That 1.5 times ($9, $3) is booked on the ledger before the call
+and checked against the month; what was not spent is given back on a second line.
+
+### The desk in the daily run (T-450, switched off)
+
+The step prints one `13. PM-DESK` line and reports into the source register. Its files are its
+own (`PM_DESK_STATE` in `paper_trader/cloud_state.py`): loaded and saved by the step, only when
+the desk is on, so no other account and no trading verdict depends on them. The record is
+`data/state/pm_desk_record.json`, one row a session; the census clock is `pm_desk_rolled`.
+What a person does, all in `config/pm_desk.json` under `forward_run` (a deploy each time):
+- `stops.drawdown_reviews` — add the date of the written review to end a pause. Written in late, it
+  counts from the day the desk first sees it.
+- `settled` — `{"XYZ": {"date": "2027-03-01", "price": 41.5}}` when a holding stops trading. Until
+  then the step says `error:held_name_unpriced` every day and the desk stands still.
+- `reads[].done` — the path of the write-up, which silences that read's daily reminder.
+Other lines: `error:state_not_loaded` / `error:state_incomplete` (files missing or not fitting
+together: look in S3 before anything else), `error:prices`, `error:split_suspected` (waits one day).
+`error:run_died` as a row's call: that run was killed while the model was answering; the row's cost
+is filled in by the next run. `data/intel/pm_desk/closes.json` holds the closes of every name the
+desk ever called, for the day its price source drops one. Keep it: the record cannot be rebuilt
+without it.
+
+
+## Rule book — the PM desk's no-model control (added 2026-12-07, NOT deployed)
+
+```bash
+python -m scripts.run_rule_book                        # DRY RUN (default): print this month's 15 picks, file nothing
+python -m scripts.run_rule_book --file                 # file the call if none is filed this calendar month
+python -m scripts.run_rule_book --report               # the record so far, against SPY
+python -m scripts.run_rule_book --plan --equity 100000 # the orders the call in force implies — printed, NOT sent
+python -m scripts.run_rule_book --compare              # PM desk vs rule book vs SPY over the same window
+python -m pytest tests/test_rule_book.py -q            # its tests (offline, synthetic prices)
+```
+
+What it is: the 15 S&P 500 stocks with the highest 12-1 price momentum, equal weight, re-ranked
+once a calendar month, with no model and no spend. It exists so the PM desk's result can be read
+against a simple fixed rule as well as against SPY. Code `intelligence/rule_book/`; config
+`config/rule_book.json`; pre-registration `docs/Sources/prereg_rule_book_control_2026-12-07.md`.
+It files `data/intel/rule_book/calls/call_<as_of>.json` in the desk's own call format, so the
+desk's record and order builder read it unchanged. It needs the paper data keys (prices) and the
+S&P 500 membership file; with fewer than 200 rankable names it files nothing
+(`error:no_call`). No scheduled job runs it and no account trades it.

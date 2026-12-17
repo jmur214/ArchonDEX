@@ -23,7 +23,8 @@ from intelligence.analyst.cost_governor import CostGovernor
 from intelligence.event_call.eightk_body import (DOC_EMPTY, DOC_READ, EX_FAILED, EX_NONE,
                                                  EX_PARTIAL, EX_READ, EX_TIMED_OUT, ExhibitRead,
                                                  fetch_8k_exhibits, fetch_8k_text)
-from intelligence.event_call.eightk_feed import EventDocument, new_documents, panel_status
+from intelligence.event_call.eightk_feed import (PANEL_8K, EventDocument, delisted_by,
+                                                 load_delistings, new_documents, panel_status)
 from intelligence.event_call.event_schema import rejection_code
 from intelligence.event_call.event_service import (EVENT_CALLS_LEDGER, ModelCall,
                                                   input_version_for, load_seen,
@@ -64,6 +65,10 @@ class ForwardRunResult:
     exhibit_failed_reasons: Dict[str, int] = field(default_factory=dict)
     # the first few incomplete reads, each saying which exhibits were read and which not
     exhibit_incomplete: List[Dict[str, Any]] = field(default_factory=list)
+    # T-436: documents NOT called because the issuer's own 8-K says its shares are gone, and
+    # that filing, with how many documents it held back. Not a refusal, not a failure.
+    n_issuer_delisted: int = 0
+    issuer_delisted: Dict[str, int] = field(default_factory=dict)
 
 
 REASONS_SHOWN = 5        # causes named in a day's line; the rest are summed as "(other)"
@@ -266,7 +271,25 @@ def run_forward(as_of, *, model_call: ModelCall, governor: CostGovernor,
     T-422 — when ``prompt_version``'s input version reads the EX-99 exhibits
     (``event_service.reads_exhibits``), each 8-K document with a body also gets its filing's
     exhibits (``exhibit_fetch``, once per accession); the outcome is counted, and a document
-    whose exhibits could not be read is still called — on what was read, flagged on its row."""
+    whose exhibits could not be read is still called — on what was read, flagged on its row.
+
+    T-436 — a document whose issuer's own 8-K says its shares are gone (``delisted_by``, on
+    or before ``as_of``, same CIK) is NOT called. Every event call must carry a forecast on
+    the issuer's price (the schema's ``predictions``, at least one), and on 2026-12-03 the
+    desk made them for Bio-Techne and AES the day after both reported their takeovers
+    complete: nothing can ever settle those. A call with no forecast would need a new prompt
+    and a new schema, so the document is skipped, before any fetch or spend, and the day's
+    register names the filing and the count (``n_issuer_delisted`` / ``issuer_delisted``).
+    It is re-counted on each run while the filing is inside the window, and never enters the
+    ledger: there is no call to record.
+
+    NO NEW PROMPT OR INPUT VERSION, AND NO COHORT BOUNDARY. The desk's scored record is the
+    same with or without these calls: a return or drawdown window opens on ``as_of`` or
+    later and a price level is judged on closes after it, so once the shares are gone none
+    of them can be scored. One reader does see a difference: the agentic analyst's
+    ``query_events`` lists every call, so it stops listing calls on companies that no longer
+    trade (14 of the 137 rows written by 2026-12-15). Its channel, its tools and what each
+    row says are unchanged, which is what config/information_cohorts.json labels."""
     import time as _time
     t0 = _time.monotonic()
     as_of_s = _dt.date.fromisoformat(str(as_of)[:10]).isoformat()
@@ -298,6 +321,8 @@ def run_forward(as_of, *, model_call: ModelCall, governor: CostGovernor,
                            reads_exhibits=reads_exhibits(prompt_version))
     if feed is not None and not feed["ok"]:
         res.degraded, res.reason = True, feed["reason"]
+    docs = _without_delisted_issuers(docs, as_of_s, res,
+                                     Path(panel_path) if panel_path is not None else PANEL_8K)
     bodies: Dict[str, Optional[str]] = {}
     exhibits: Dict[str, ExhibitRead] = {}
     exhibit_causes: List[str] = []
@@ -368,6 +393,23 @@ def run_forward(as_of, *, model_call: ModelCall, governor: CostGovernor,
     return res
 
 
+def _without_delisted_issuers(docs: List[EventDocument], as_of: str, res: ForwardRunResult,
+                              panel_path: Path) -> List[EventDocument]:
+    """``docs`` less those whose issuer's shares are gone; each one held back is counted on
+    ``res`` and named in its statuses (T-436, see ``run_forward``)."""
+    delistings = load_delistings(panel_path)
+    kept: List[EventDocument] = []
+    for doc in docs:
+        gone = delisted_by(delistings, doc.symbol, as_of, cik=(doc.meta or {}).get("cik"))
+        if gone is None:
+            kept.append(doc)
+            continue
+        res.n_issuer_delisted += 1
+        res.issuer_delisted[str(gone)] = res.issuer_delisted.get(str(gone), 0) + 1
+        res.statuses.append(f"issuer_delisted:{doc.document_ref} ({gone})")
+    return kept
+
+
 def _exhibit_reason_counts(causes: List[str]) -> Dict[str, int]:
     """"failed:index_fetch_failed" ×2 → {"index_fetch_failed (failed)": 2}, ranked and
     capped like ``reason_counts``."""
@@ -411,7 +453,10 @@ def pulse_step(as_of, *, model_call: Optional[ModelCall], governor: CostGovernor
                "n_invalid": r.n_invalid, "n_no_body": r.n_no_body,
                # T-419: a count of refusals explains nothing; these say why
                "invalid_reasons": r.invalid_reasons, "skipped_reasons": r.skipped_reasons,
-               "input_version": r.input_version}
+               "input_version": r.input_version,
+               # T-436: documents not called because the issuer's shares are gone, and the
+               # filing that says so
+               "n_issuer_delisted": r.n_issuer_delisted, "issuer_delisted": r.issuer_delisted}
         if r.reads_exhibits:
             # T-422: what reading the press-release exhibits came to, by document
             out.update(n_exhibits_read=r.n_exhibits_read, n_exhibits_none=r.n_exhibits_none,
