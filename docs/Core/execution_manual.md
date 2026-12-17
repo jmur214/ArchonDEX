@@ -1319,6 +1319,16 @@ python -m scripts.fundamentals_lag_census_t439 [--root TREE_WITH_DATA] [--json P
 # asset_growth, or the raw files are not the ones the panel was built from).
 ```
 
+### Can the damped leverage rule or the 5 % bitcoin leg be opened as a bet (T-447, 2026-12-16)
+
+```bash
+# Both need the data tree; nothing is written there. `controls` only reproduces published numbers.
+python -m scripts.t447_bet_candidates controls --data-root TREE_WITH_DATA
+# The study, once, against the frozen plan; refuses a changed plan, a missed control or a used DIR.
+python -m scripts.t447_bet_candidates run --data-root TREE_WITH_DATA --out DIR \
+  --frozen-prereg-sha256 186e877e50bfb6073f3018585cac54123fe86bdde333e789a89594ec9262c15a
+```
+
 ### Event desk against the options market's expected move: the count (T-440, 2026-12-16)
 
 ```bash
