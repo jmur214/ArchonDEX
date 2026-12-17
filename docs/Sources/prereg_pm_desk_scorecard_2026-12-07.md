@@ -82,7 +82,7 @@ Amended 2026-12-07, before any call was filed (so no cohort boundary): the three
 
 Amended 2026-12-16, before any call was filed (so no cohort boundary; cohort 1 starts on the corrected tools): the free dry run on real filings showed the `fundamentals` tool presenting abandoned figures as current and mixing years in its ratios. It now shows current figures only, names what is missing, and adds trailing twelve months; so in known limit 3, fourth quarters ARE broken out (except earnings per share) and valuation uses the trailing year where the filings allow it. A company without a close on the call's own date is no longer offered and cannot be bought. Nothing in the reads, the decision table or the stop conditions changed.
 
-## The mechanics test, declared before it is made (2026-12-16, 22:15 CT)
+## The mechanics test, declared before it is made (2026-12-16, 22:08 CT)
 
 The owner approved one paid call by hand on 2026-12-16, with a $6 limit. It is a test of the machinery and is **outside the record**. Written down before the call, so that its result cannot decide how it is counted:
 
