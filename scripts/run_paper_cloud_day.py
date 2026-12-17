@@ -1472,9 +1472,9 @@ def main(argv=None, *, now=None, client=None, cloud=None, root=None,
                                      bars=last_bars(_got), final=last_prices(_got),
                                      delistings=_gone)
                     print(f"   EVENT-DESK[{_cfg.name}] days={_es.get('n_days')} "
-                          f"open={_es.get('n_open')} closed={_es.get('n_closed')} "
-                          f"trades={_es.get('n_trades')}"
+                          f"open={_es.get('n_open')} closed={_es.get('n_closed')}"
                           + (f" void={_es['n_void']}" if _es.get("n_void") else "")
+                          + f" trades={_es.get('n_trades')}"
                           + (f" mean_excess_vs_twin={_es.get('mean_excess_vs_twin')}"
                              if _es.get('mean_excess_vs_twin') is not None else "")
                           + " (report-only T-322; gate = D/T-304 bar)")
