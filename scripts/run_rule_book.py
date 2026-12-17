@@ -115,6 +115,7 @@ def report(root: Path = ROOT, *, client: Any = None, closes: Optional[Dict] = No
     if closes is None:
         closes = _panel(cfg, root, calls, [], today, client)
     upto = str(closes[cfg["benchmark"]].dropna().index[-1].date())
+    closes, _ = as_recorded(root, desk.load_config(root), closes)
     book = pm_book.replay(calls, closes, upto=upto, benchmark=cfg["benchmark"],
                           band=rb.BAND, max_age_days=rb.MAX_CALL_AGE_DAYS)
     s = book.summary()

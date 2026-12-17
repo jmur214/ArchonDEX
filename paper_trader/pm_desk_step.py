@@ -22,11 +22,13 @@ THE RECORD has one row per trading session and fails closed ([NN-FAIL-CLOSED]): 
 desk's book cannot be valued no row is written, the clock ``pm_desk_rolled`` misses that day
 and says so, and the next good day fills the gap from the same replay, marked as filled. A
 past value that computes differently later (a split the price source had not applied yet) is
-corrected in place, keeps its first value beside it, and is reported. A STOP is therefore
-final only after a second day's prices have confirmed it; nothing is spent in between.
+corrected in place, keeps its first value beside it, and is reported. So a STOP is final only
+when a LATER DAY's prices show the same one again, however long ago the session it belongs to;
+nothing is spent in between.
 """
 from __future__ import annotations
 
+import copy
 import datetime as _dt
 import json
 from pathlib import Path
@@ -36,6 +38,7 @@ from paper_trader import forward_limits as fl
 
 CONFIG_REL = "config/pm_desk.json"
 RECORD_REL = "data/state/pm_desk_record.json"
+CLOSES_REL = "data/intel/pm_desk/closes.json"
 SCHEMA = "pm_desk_record/v1"
 MIN_PRICED_SHARE = 0.95       # of the universe, at the last session; below it the fetch is broken
 MOVED_TOLERANCE = 0.003       # a past value may differ this much when it is computed again
@@ -45,6 +48,7 @@ SPLIT_RATIOS = (1.5, 2, 3, 4, 5, 6, 7, 8, 10, 12, 15, 20, 25, 30, 40, 50, 100)
 SPLIT_TOLERANCE = 0.03
 NO_RUN = "none:no_run"        # the call of a session on which the desk did not run
 NOT_ASKED = "none:not_asked"  # ...and of today's, until the call has been made
+RUN_DIED = "error:run_died"   # ...and while the model is being asked: what a killed run leaves
 _FINE = ("ok", "skipped:already_filed")
 
 
@@ -70,22 +74,33 @@ def load_record(root: Path) -> Dict[str, Any]:
     return rec
 
 
-def _save(root: Path, rec: Dict[str, Any]) -> None:
-    p = Path(root) / RECORD_REL
+def _put(p: Path, text: str) -> None:
+    """Whole or not at all: a run can be killed at any moment."""
     p.parent.mkdir(parents=True, exist_ok=True)
     tmp = p.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(rec, indent=1))
+    tmp.write_text(text)
     tmp.replace(p)
+
+
+def _save(root: Path, rec: Dict[str, Any]) -> None:
+    _put(Path(root) / RECORD_REL, json.dumps(rec, indent=1))
+
+
+def _rules(rec: Dict[str, Any], run_cfg: Dict[str, Any]) -> Dict[str, Any]:
+    """The card's stops, with the reviews the RECORD has seen and the session each counts from."""
+    seen = rec.get("reviews") or {}
+    return {**(run_cfg.get("stops") or {}), "drawdown_reviews": sorted(seen), "reviews_seen": seen}
 
 
 def as_recorded(root: Any, cfg: Dict[str, Any], closes: Dict[str, Any]
                 ) -> Tuple[Dict[str, Any], List[Tuple[str, Optional[str]]]]:
     """(closes, halted) for ``pm_book.replay`` of the DESK's calls, for every reader of the
-    record: holdings a person settled carry their last worth, and nothing is bought while the
-    record's own rules had paused it. A replay without both is not the record."""
-    run_cfg = cfg.get("forward_run") or {}
-    return (settle(closes, settled(cfg), cfg["benchmark"]),
-            fl.pauses(load_record(Path(root))["days"], run_cfg.get("stops") or {}))
+    record: a called name the price source has dropped keeps the closes the desk saw, holdings
+    a person settled carry their last worth, and nothing is bought while the record's own rules
+    had paused it. A replay without all three is not the record."""
+    rec = load_record(Path(root))
+    return (settle(known_closes(root, closes), settled(cfg), cfg["benchmark"]),
+            fl.pauses(rec["days"], _rules(rec, cfg.get("forward_run") or {})))
 
 
 def settled(cfg: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
@@ -146,14 +161,19 @@ def check_panel(closes: Dict[str, Any], universe: List[str], bench: str, today: 
     return want
 
 
-def check_held(held: List[str], closes: Dict[str, Any], upto: str) -> None:
-    """Every name the book holds must have a believable close on ``upto``, or NotToday."""
-    stopped = [s for s in held if _last_day(closes.get(s)) != upto]
-    if stopped:
+def check_held(carried: Dict[str, List[str]], closes: Dict[str, Any], *, after: str,
+               upto: str) -> None:
+    """Every name carried into a session that is new to the record (later than ``after``; the
+    newest one always) must still have had prices then, or NotToday. It was held INTO the
+    session, so one that is sold in it counts. A name that only missed a day has a later close;
+    one whose prices have ended has not, and a person settles it."""
+    ended = sorted({s for day, names in carried.items() if after < day <= upto or day == upto
+                    for s in names if _last_day(closes.get(s)) < day})
+    if ended:
         raise NotToday("error:held_name_unpriced",
-                       f"no close on {upto} for held {stopped}; if it no longer trades, a person "
+                       f"no close up to {upto} for held {ended}; if it no longer trades, a person "
                        f"writes its last worth into `forward_run.settled`")
-    for s in held:
+    for s in carried.get(upto, []):
         x = closes[s].dropna()
         if len(x) > 1 and float(x.iloc[-2]) > 0:
             move = float(x.iloc[-1]) / float(x.iloc[-2])
@@ -162,6 +182,31 @@ def check_held(held: List[str], closes: Dict[str, Any], upto: str) -> None:
                 raise NotToday("error:split_suspected",
                                f"held {s} went from {x.iloc[-2]:.2f} to {x.iloc[-1]:.2f}, which "
                                f"looks like an unadjusted split; the row waits one day")
+
+
+def known_closes(root: Any, closes: Dict[str, Any]) -> Dict[str, Any]:
+    """The panel, and for a called name the price source no longer answers for (or answers for
+    only from a later day on: a ticker given to another company) the closes this desk last saw.
+    They end there, so a holding then waits to be settled and a past one keeps its result."""
+    import pandas as pd
+    p = Path(root) / CLOSES_REL
+    out = dict(closes)
+    for sym, days in (json.loads(p.read_text()) if p.exists() else {}).items():
+        old = pd.Series(list(days.values()), index=pd.to_datetime(list(days)), dtype=float)
+        now = closes.get(sym)
+        now = now.dropna() if now is not None else old[:0]
+        if not len(now) or now.index[0] > old.index[0]:
+            out[sym] = old
+    return out
+
+
+def keep_closes(root: Path, closes: Dict[str, Any], calls: List[dict]) -> None:
+    """The closes of every called name since the first call, for ``known_closes``."""
+    first = min(str(c["as_of"]) for c in calls)
+    names = sorted({str(p["symbol"]).upper() for c in calls for p in c["positions"]})
+    kept = {s: {d: v for d, v in by_session(closes[s].dropna()).items() if d >= first}
+            for s in names if closes.get(s) is not None}
+    _put(Path(root) / CLOSES_REL, json.dumps({s: d for s, d in kept.items() if d}))
 
 
 def settle(closes: Dict[str, Any], ends: Dict[str, Dict[str, Any]], bench: str) -> Dict[str, Any]:
@@ -182,10 +227,13 @@ def by_session(series: Any) -> Dict[str, float]:
 
 def correct(rows: List[Dict[str, Any]], values: Dict[str, Dict[str, float]]) -> Optional[str]:
     """Bring recorded values in line with what the same sessions compute to today, keeping
-    the first value beside the new one. Returns what changed, or None."""
+    the first value beside the new one; a value a row never had (the control could not be
+    valued that day) is filled in and marked. Returns what changed, or None."""
     worst = (0.0, "")
     for key, now in values.items():
         for r in rows:
+            if key not in r and r["as_of"] in now:
+                r[key], r[f"{key}_filled"] = now[r["as_of"]], True
             gap = abs(now[r["as_of"]] - r[key]) if key in r and r["as_of"] in now else 0.0
             if gap > MOVED_TOLERANCE:
                 r.setdefault(f"{key}_first", r[key])
@@ -219,6 +267,12 @@ def add_rows(rows: List[Dict[str, Any]], values: Dict[str, Dict[str, float]],
 
 
 # ── one day ────────────────────────────────────────────────────────────────────
+def _acting(pauses: List[Tuple[str, Optional[str]]], upto: str) -> List[Tuple[str, Optional[str]]]:
+    """The pauses that can have changed a value by ``upto``: one found on a session acts from
+    the next."""
+    return [p for p in pauses if p[0] < upto]
+
+
 def _problems_of(st: Dict[str, Any], who: str) -> List[str]:
     return [f"{who}: {st.get('status')}"] if st.get("status") not in _FINE else []
 
@@ -259,7 +313,6 @@ def _run(root: Path, cfg: Dict[str, Any], block: Dict[str, Any], *, now, client,
     run_cfg, bench = cfg["forward_run"], cfg["benchmark"]
     utc = now.astimezone(_dt.timezone.utc) if now.tzinfo else now
     today = str(now.date())
-    stops, max_days = run_cfg["stops"], run_cfg["max_days"]
 
     # 1. the desk's own files, all of them or nothing
     lost = cloud.pull_set(PM_DESK_STATE) if cloud is not None else []
@@ -285,6 +338,9 @@ def _run(root: Path, cfg: Dict[str, Any], block: Dict[str, Any], *, now, client,
         problems += fl.reads_due(rows, run_cfg["reads"], today=today)
         return
 
+    if rows:
+        _came_of(rows[-1], desk_calls, _spent(ledger))
+
     def save() -> bool:
         return cloud is None or cloud.push_set(PM_DESK_STATE) == []
 
@@ -300,57 +356,94 @@ def _run(root: Path, cfg: Dict[str, Any], block: Dict[str, Any], *, now, client,
             lookback_days=max(rule.PANEL_DAYS,
                               desk.panel_lookback_days(desk_calls + rule_calls, today)))
     upto = check_panel(closes, universe, bench, today)
-    closes = settle(closes, ends, bench)
+    panel = known_closes(root, closes)
+    closes = settle(panel, ends, bench)
     block["as_of"] = upto
 
-    def trading(book: Any) -> List[str]:
-        return [p["symbol"] for p in book.positions if p["symbol"] not in ends]
+    def newest_with(key: str) -> str:
+        return max((r["as_of"] for r in rows if key in r), default="")
+
+    def trading(book: Any) -> Dict[str, List[str]]:
+        return {day: [s for s in names if s not in ends] for day, names in book.carried.items()}
+
+    def control() -> Dict[str, Dict[str, float]]:
+        try:
+            ctl = pm_book.replay(rule_calls, closes, upto=upto, benchmark=bench, band=rb.BAND,
+                                 max_age_days=rb.MAX_CALL_AGE_DAYS)
+            check_held(trading(ctl), closes, after=newest_with("rule_book"), upto=upto)
+        except (ValueError, NotToday) as e:
+            problems.append(f"rule book: {e}")
+            return {}
+        return ({} if ctl.nav is None else
+                {"rule_book": by_session(ctl.nav), "rule_book_bench": by_session(ctl.bench)})
 
     def write_row() -> None:
         """Value both books and write the session's row. A call dated ``upto`` starts on the
         next session, so it changes no value here."""
-        halted = fl.pauses(rows, stops)
-        try:
-            book = pm_book.replay(desk_calls, closes, upto=upto, benchmark=bench, halted=halted)
-        except ValueError as e:
-            raise NotToday("error:record_unbuildable", str(e)) from e
-        check_held(trading(book), closes, upto)
-        values = {"book": by_session(book.nav), "bench": by_session(book.bench)}
-        try:
-            ctl = pm_book.replay(rule_calls, closes, upto=upto, benchmark=bench, band=rb.BAND,
-                                 max_age_days=rb.MAX_CALL_AGE_DAYS)
-            check_held(trading(ctl), closes, upto)
-            if ctl.nav is not None:
-                values.update(rule_book=by_session(ctl.nav), rule_book_bench=by_session(ctl.bench))
-        except (ValueError, NotToday) as e:
-            problems.append(f"rule book: {e}")
-        changed = correct(rows, values)
-        filled = add_rows(rows, values, {
-            "date": today, "as_of": upto, "call": NOT_ASKED, "cost_usd": 0.0,
-            **{k: v[upto] for k, v in values.items()},
-            "n_open": len(book.positions), "cash": round(book.cash_weight, 4),
-            "n_calls": len(desk_calls), "n_rule_calls": len(rule_calls),
-            "spent": round(_spent(ledger), 6)})
+        for day in run_cfg["stops"].get("drawdown_reviews") or []:
+            if day not in rec.setdefault("reviews", {}):
+                rec["reviews"][day] = upto
+                if day < upto:
+                    problems.append(f"the review dated {day} reached the desk only now: it buys "
+                                    f"again from today's close, not from the day after {day}")
+        rules, beside = _rules(rec, run_cfg), control()
+        halted = fl.pauses(rows, rules)
+        # A value corrected or filled in just now can begin or undo a pause, and a pause changes
+        # every value after it: go round until the rows and their own pauses agree. Each pause
+        # depends only on the values before it, so one more of them is right every time.
+        for _ in range(len(rows) + 3):
+            try:
+                book = pm_book.replay(desk_calls, closes, upto=upto, benchmark=bench, halted=halted)
+            except ValueError as e:
+                raise NotToday("error:record_unbuildable", str(e)) from e
+            new = copy.deepcopy(rows)
+            values = {"book": by_session(book.nav), "bench": by_session(book.bench), **beside}
+            changed = correct(new, values)
+            filled = add_rows(new, values, {
+                "date": today, "as_of": upto, "call": NOT_ASKED, "cost_usd": 0.0,
+                **{k: v[upto] for k, v in values.items()},
+                "n_open": len(book.positions), "cash": round(book.cash_weight, 4),
+                "n_calls": len(desk_calls), "n_rule_calls": len(rule_calls),
+                "spent": round(_spent(ledger), 6)})
+            before, halted = halted, fl.pauses(new, rules)
+            if _acting(halted, upto) == _acting(before, upto):
+                break
+        else:
+            raise NotToday("error:record_unbuildable", "the rows and their pauses do not agree")
+        check_held(trading(book), closes, after=newest_with("book"), upto=upto)
+        rows[:] = new
         if changed:
             problems.append(changed)
         if filled:
             problems.append(f"{filled} session(s) without a run were filled in from the replay")
-            if any(p not in halted and p[0] < upto for p in fl.pauses(rows, stops)):
-                write_row()                 # a session filled in just now paused the desk:
-                return                      # nothing after it may trade
         _save(root, rec)
 
     # 3. today's value first, then the rules, with it in
     if desk_calls:
         write_row()
-    verdict = fl.judge(rows, stops, today=today, max_days=max_days)
-    if verdict.state == fl.ENDED or (verdict.state == fl.STOPPED and any(
-            r["as_of"] == verdict.since and r["date"] < today for r in rows)):
+    verdict = fl.judge(rows, _rules(rec, run_cfg), today=today, max_days=run_cfg["max_days"])
+    seen = rec.pop("breach", None) or {}
+    if verdict.state == fl.STOPPED:         # final when a LATER day's prices show the same stop
+        rec["breach"] = (seen if seen.get("since") == verdict.since
+                         else {"since": verdict.since, "seen": today})
+    if verdict.state == fl.ENDED or (verdict.state == fl.STOPPED and rec["breach"]["seen"] < today):
         rec["closed"] = {"state": verdict.state, "why": verdict.why, "since": verdict.since,
                          "on": today}
         _save(root, rec)
 
     # 4. the paid call
+    row_before = dict(rows[-1]) if rows else None
+
+    def before_paying() -> bool:
+        """If this run dies while the model answers, the row must say so. It is put back as it
+        was the moment the answer is in. What it cost is left to the next run (``_came_of``):
+        the ceiling on the ledger now is given back later, and a record that claimed it would
+        not fit the ledger again."""
+        if row_before is not None:
+            rows[-1] = {**row_before, "call": RUN_DIED}
+            _save(root, rec)
+        return save()
+
     age = elapsed()                                 # asked again here: the price fetch took time
     if not verdict.may_spend:
         st: Dict[str, Any] = {"status": f"skipped:{verdict.state}"}
@@ -365,21 +458,25 @@ def _run(root: Path, cfg: Dict[str, Any], block: Dict[str, Any], *, now, client,
     else:
         try:
             st = desk.run(root, make_call=True, closes=closes, universe=universe, now=utc,
-                          session=session, sec_get_json=sec_get_json, out=out, save=save)
+                          session=session, sec_get_json=sec_get_json, out=out,
+                          save=before_paying)
         except Exception as e:   # noqa: BLE001 — the day's row and the save still follow
             st = {"status": f"error:{type(e).__name__}"}
             problems.append(f"desk: raised {type(e).__name__}: {str(e)[:120]}")
         else:
             problems += _problems_of(st, "desk")
+        if row_before is not None:
+            rows[-1] = row_before
         if st.get("tools_unavailable"):
             problems.append(f"desk tools with no data: {st['tools_unavailable']}")
     block.update(call=st["status"], mode=st.get("mode"), cost_usd=st.get("cost_usd") or 0.0)
 
-    # the control: same stock list without the funds, same prices, files once a month
-    had_a_row = bool(desk_calls)
+    # the control: same stock list without the funds, same prices, files once a month. It costs
+    # nothing, so a pause of the desk does not stop it
+    had_a_row, filed_before = bool(desk_calls), {c["as_of"] for c in desk_calls}
     desk_calls, bad = pm_service.load_calls(desk_dir)
-    new = [p for c in desk_calls if c["as_of"] == upto for p in c["positions"]]
-    if desk_calls and verdict.may_spend:
+    new = [p for c in desk_calls if c["as_of"] not in filed_before for p in c["positions"]]
+    if desk_calls and not rec.get("closed"):
         funds = {str(s).upper() for s in cfg["universe"].get("extra", [])}
         try:
             rst = rule.run(root, file=True, closes=closes, now=utc, out=out,
@@ -408,6 +505,7 @@ def _run(root: Path, cfg: Dict[str, Any], block: Dict[str, Any], *, now, client,
                              "why": f"a filed call breaks the mandate (a name outside the "
                                     f"universe, a weight above the cap, or not valid): {broken}"}
             problems.append(rec["closed"]["why"])
+        keep_closes(root, panel, desk_calls + rule_calls)
         _save(root, rec)
         row = rows[-1]
         if "rule_book" not in row:
@@ -425,6 +523,15 @@ def _run(root: Path, cfg: Dict[str, Any], block: Dict[str, Any], *, now, client,
                             f"were voided; fix the cause")
     if not save():
         problems.append("the desk's files were NOT saved outside this machine")
+
+
+def _came_of(row: Dict[str, Any], calls: List[dict], spent: float) -> None:
+    """The last run died with the model's answer outstanding, or before it could save the row.
+    The other files say what came of it: what the ledger gained, and whether a call is filed."""
+    if row["call"] == RUN_DIED:
+        row.update(cost_usd=round(row["cost_usd"] + spent - row["spent"], 6), spent=round(spent, 6))
+        if any(c["as_of"] == row["as_of"] for c in calls):
+            row["call"] = "ok"
 
 
 def _note_call(row: Dict[str, Any], status: str, cost: float) -> None:

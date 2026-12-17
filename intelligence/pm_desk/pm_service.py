@@ -268,14 +268,16 @@ def _run(as_of, *, mode, data, tools, prev_call, prompt_path, pm_call, governor,
                         raw_path=raw_path, tool_trace=tools.trace_dicts(),
                         n_tool_calls=int(getattr(e, "n_tool_calls", 0) or 0), cost_usd=cost)
     usage = resp.get("usage", {}) or {}
-    cost = float(usage.get("cost_usd", 0.0) or 0.0)
+    assumed = float(projected_cost_usd) if resp.get("maybe_billed") else 0.0
+    cost = float(usage.get("cost_usd", 0.0) or 0.0) + assumed
     n_calls = int(resp.get("n_tool_calls", 0) or 0)
 
     settle(cost, {
         "response": resp.get("text", ""), "first_response": resp.get("first_text"),
         "model_id_served": resp.get("model_id_served"), "n_tool_calls": n_calls,
         "n_hops": resp.get("n_hops"), "stopped": resp.get("stopped"),
-        "stop_reason": resp.get("stop_reason"), "usage": usage, "input_bundle": bundle})
+        "stop_reason": resp.get("stop_reason"), "usage": usage, "assumed_usd": assumed,
+        "input_bundle": bundle})
 
     def done(call, status, rejections=None) -> PMResult:
         return PMResult(call, status, raw_path=raw_path, rejections=rejections or None,

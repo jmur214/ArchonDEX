@@ -19,7 +19,9 @@ RULES (any may be absent):
                                last session, from ``trail_after_months`` after the start;
   * ``peak_drawdown``          pause when the book is more than this share below its own
                                peak, until a date in ``drawdown_reviews`` (a person's). The
-                               peak is then counted afresh from the review.
+                               peak is then counted afresh from the review. A review that
+                               reached the test late counts from the session in
+                               ``reviews_seen``, never from before anyone could act on it.
 """
 from __future__ import annotations
 
@@ -75,11 +77,12 @@ def month_end_rows(rows: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
 
 def pauses(rows: Sequence[Dict[str, Any]], rules: Dict[str, Any]
            ) -> List[Tuple[str, Optional[str]]]:
-    """[(the session the limit was passed, the review date that lifted it or None)]."""
+    """[(the session the limit was passed, the last session it held for or None)]."""
     limit = rules.get("peak_drawdown")
     if limit is None:
         return []
-    reviews = sorted(str(d)[:10] for d in rules.get("drawdown_reviews") or [])
+    reviews = [str(d)[:10] for d in rules.get("drawdown_reviews") or []]
+    seen = rules.get("reviews_seen") or {}
     out: List[Tuple[str, Optional[str]]] = []
     peak, until = 0.0, ""
     for r in rows:
@@ -89,7 +92,7 @@ def pauses(rows: Sequence[Dict[str, Any]], rules: Dict[str, Any]
             continue
         peak = max(peak, book)
         if peak > 0 and 1.0 - book / peak > float(limit) + _EPS:
-            end = next((d for d in reviews if d >= day), None)
+            end = min((max(d, seen.get(d, d)) for d in reviews if d >= day), default=None)
             out.append((day, end))
             if end is None:
                 break

@@ -138,6 +138,7 @@ def test_the_record_is_the_desks_replay_and_stays_fully_invested(closes):
 def root(tmp_path):
     (tmp_path / "config").mkdir()
     shutil.copy(REPO / "config/rule_book.json", tmp_path / "config/rule_book.json")
+    shutil.copy(REPO / "config/pm_desk.json", tmp_path / "config/pm_desk.json")
     return tmp_path
 
 

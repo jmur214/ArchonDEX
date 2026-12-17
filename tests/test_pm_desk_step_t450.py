@@ -419,7 +419,8 @@ def test_the_desks_files_are_its_own_and_are_all_there():
     desk, rule = (json.loads((REPO / f"config/{n}.json").read_text()) for n in ("pm_desk", "rule_book"))
     assert set(PM_DESK_STATE) == {
         desk["paths"]["calls_dir"] + "/", desk["paths"]["raw_dir"] + "/",
-        rule["paths"]["calls_dir"] + "/", desk["budget"]["ledger_rel"], step.RECORD_REL}
+        rule["paths"]["calls_dir"] + "/", desk["budget"]["ledger_rel"], step.CLOSES_REL,
+        step.RECORD_REL}
     assert PM_DESK_STATE[-1] == step.RECORD_REL              # never claims an unsaved call
     assert not [x for x in DURABLE_PATHS + DURABLE_DIRS if "pm_desk" in x or "rule_book" in x]
 
@@ -443,6 +444,7 @@ def test_the_set_is_saved_in_order_up_to_a_failure_and_loaded_whole(tmp_path):
 
     def refuse(word, err):
         def aws(self, *args, timeout_s=None):
+            assert 0 < timeout_s <= 120                      # a hung copy must not eat the job
             bad = any(word in str(x) for x in args)
             self.ops.append(args[2])
             return subprocess.CompletedProcess(args, 1 if bad else 0, "", err if bad else "")
@@ -496,17 +498,66 @@ def test_a_held_name_without_a_price_waits_for_a_person_and_can_be_settled(root,
     got, sess, _ = _day(root, now=now, closes=closes, replies=[])
     assert got["status"].startswith("error:") and "S39" in got["problems"][0] and sess.bodies == []
     assert len(_rec(root)) == 2 and _pm_desk_rolled(root, "2026-12-02").status == MISS
-    if gone == "every price":
-        return
-    cfg = json.loads((root / "config/pm_desk.json").read_text())
-    worth = round(2 * float(closes["S39"].iloc[-1]), 4)
-    cfg["forward_run"]["settled"] = {"S39": {"date": "2026-12-01", "price": worth}}
-    _config(root, **cfg)
+    _settle(root, "S39", "2026-12-01", 2 * float(full["S39"]["2026-11-30"]))
     got, _, _ = _day(root, now=now, closes=closes, replies=[_book("S38"), _book("S38")])
     assert got["status"] == fl.RUNNING and got["book"] == pytest.approx(1.2, abs=0.01)
-    got, _, _ = _day(root, now=_later(3), closes=_shift(_upto(full, _later(3)), ["S39"], 2))
+    later = {k: v for k, v in _upto(full, _later(3)).items() if k != "S39"}
+    got, _, _ = _day(root, now=_later(3), closes=later)
     call = json.loads((root / "data/intel/pm_desk/calls/call_2026-12-02.json").read_text())
     assert {p["symbol"] for p in call["positions"]} == {"S38"}               # cannot be bought
+    got, _, _ = _day(root, now=_later(4), closes=_upto(full, _later(4)) | {"S39": later["S38"][:0]},
+                     replies=[_book("S38")])
+    assert got["book"] == pytest.approx(1.2, abs=0.01) and got["status"] == fl.RUNNING
+
+
+def test_a_sold_name_whose_ticker_is_dropped_keeps_its_result(root):
+    """Alpaca answers for the symbols of today: after a change of ticker the old one is empty,
+    or is another company's. The desk keeps the closes it saw of every name it called."""
+    closes = _prices()
+    closes["S39"] = closes["S39"].copy()
+    closes["S39"]["2026-12-01":] *= 1.1
+    _day(root, closes=closes)
+    _day(root, now=_later(1), closes=closes, replies=[_book("S38"), _book("S38")])
+    got, _, _ = _day(root, now=_later(2), closes=closes, replies=[_book("S38"), _book("S38")])
+    assert got["book"] == pytest.approx(1.02, abs=0.002)
+    for n, now in ((3, {}), (4, {"S39": d._series(900.0, 0.0, DAYS)["2026-12-02":]})):
+        left = {k: v for k, v in closes.items() if k != "S39"} | now
+        got, _, _ = _day(root, now=_later(n), closes=left, replies=[_book("S38"), _book("S38")])
+        assert got["status"] == fl.RUNNING and got["book"] == pytest.approx(1.02, abs=0.004)
+        assert not any("past value" in p for p in got["problems"])
+
+
+def test_a_call_is_judged_by_the_stock_list_it_was_filed_under(root):
+    """A name in it is settled, or leaves the index, and the day is run again."""
+    _day(root)
+    _settle(root, "S39", "2026-11-27", 89.0)
+    got, _, _ = _day(root, replies=[])
+    assert got["status"] == fl.RUNNING and "closed" not in _record(root)
+    got, _, _ = _day(root, universe=[s for s in NAMES if s != "S38"] + ["SPY"], replies=[])
+    assert got["status"] == fl.RUNNING and "closed" not in _record(root)
+
+
+def test_a_name_sold_that_day_needs_a_believable_price_too(root):
+    _day(root)
+    _day(root, now=_later(1), replies=[_book("S38"), _book("S38")])          # S39 is sold on 12-01
+    split = _prices()
+    split["S39"] = split["S39"].copy()
+    split["S39"]["2026-12-01":] *= 0.5
+    got, sess, _ = _day(root, now=_later(2), closes=split, replies=[])
+    assert got["status"] == "error:split_suspected" and sess.bodies == []
+    for n in (2, 3):                                         # ended the day before: waits for good
+        got, sess, _ = _day(root, now=_later(n), replies=[],
+                            closes={**_prices(), "S39": _prices()["S39"][:"2026-11-30"]})
+        assert got["status"] == "error:held_name_unpriced" and "S39" in got["problems"][0]
+    held = {**_prices(), "S39": _prices()["S39"].drop(pd.Timestamp("2026-12-01"))}
+    got, _, _ = _day(root, now=_later(3), closes=held)        # it only missed the day
+    assert got["status"] == fl.RUNNING and got["n_days"] == 4
+
+
+def _settle(root, sym, date, price):
+    cfg = json.loads((root / "config/pm_desk.json").read_text())
+    cfg["forward_run"]["settled"] = {sym: {"date": date, "price": price}}
+    _config(root, **cfg)
 
 
 def test_an_unadjusted_split_waits_one_day_and_a_real_move_does_not(root):
@@ -596,6 +647,70 @@ def test_a_request_that_was_sent_and_never_answered_is_booked(root):
     assert pm_service.paid_attempts(str(root / "data/intel/pm_desk/raw"), "2026-11-27") == 1
 
 
+def test_an_answer_sent_back_and_never_answered_again_is_booked_too(root):
+    """The first answer stands; the request that timed out may have been billed."""
+    import requests
+    first = d.FakeSession([_book("S39", "S38")])
+
+    class Once:
+        def post(self, *a, **k):
+            if first.bodies:
+                raise requests.exceptions.ReadTimeout()
+            return first.post(*a, **k)
+    got, _, _ = _day(root, replies=Once())
+    raw = json.loads((root / "data/intel/pm_desk/raw/pm_raw_2026-11-27.json").read_text())
+    assert got["call"] == "ok" and raw["assumed_usd"] == 2.5
+    assert got["cost_usd"] == pytest.approx(raw["usage"]["cost_usd"] + 2.5)
+    assert sum(_ledger(root)) == pytest.approx(got["cost_usd"])
+
+
+def test_a_run_killed_during_a_later_call_leaves_a_row_that_says_so(root):
+    """Without it three dead runs in a row read as three days on which nobody asked."""
+    class Dies:
+        def post(self, *a, **k):
+            raise KeyboardInterrupt
+    paid = _day(root)[0]["cost_usd"]
+    with pytest.raises(KeyboardInterrupt):
+        _day(root, now=_later(1), replies=Dies())
+    row = _rec(root)[-1]
+    assert (row["as_of"], row["call"]) == ("2026-11-30", step.RUN_DIED) and fl.voided(row["call"])
+    assert row["spent"] == pytest.approx(paid)                # only what can never be given back
+    keep = root.with_name("keep")
+    shutil.copytree(root, keep)
+    got, _, _ = _day(root, now=_later(1))                     # the same day again: it may retry
+    row = _rec(root)[-1]
+    assert got["call"] == row["call"] == "ok"
+    assert row["cost_usd"] == pytest.approx(3.0 + got["cost_usd"])
+    _day(keep, now=_later(2))                                 # or the next day: it is on the books
+    died = _rec(keep)[1]
+    assert (died["call"], died["cost_usd"]) == (step.RUN_DIED, 3.0)
+    assert died["spent"] == pytest.approx(paid + 3.0)
+    # an attempt that could not be saved first leaves the row as it was
+    _day(root, now=_later(2), replies=[], cloud=_Cloud(root, not_saved=["x"]))
+    row = _rec(root)[-1]
+    assert (row["call"], row["cost_usd"]) == ("skipped:cannot_save_before_paying", 0.0)
+
+
+def test_a_run_that_dies_between_its_last_saves_does_not_lock_the_desk(root):
+    """The call and the ledger were saved outside, the record was not: its copy there still has
+    the row from before the answer."""
+    _day(root)
+    cloud = _Cloud(root)
+    kept = {}
+
+    def push(rels):
+        kept.setdefault("record", (root / step.RECORD_REL).read_text())      # the save before paying
+        return []
+    cloud.push_set = push
+    got, _, _ = _day(root, now=_later(1), cloud=cloud)
+    assert got["call"] == "ok" and step.RUN_DIED in kept["record"]
+    (root / step.RECORD_REL).write_text(kept["record"])
+    after, _, _ = _day(root, now=_later(2))
+    row = _rec(root)[1]
+    assert after["status"] == fl.RUNNING
+    assert row["call"] == "ok" and row["cost_usd"] == pytest.approx(got["cost_usd"])
+
+
 def test_the_months_budget_is_checked_against_the_most_a_call_can_cost(root):
     p = root / "data/intel/pm_desk/spend.jsonl"
     p.parent.mkdir(parents=True)
@@ -674,6 +789,44 @@ def test_a_stop_that_the_next_days_prices_do_not_confirm_is_not_a_stop(root):
     assert any("a past value changed: book on 2026-12-01" in p for p in got["problems"])
     row = _rec(root)[2]
     assert row["book_first"] < 0.8 and row["book"] == pytest.approx(1, abs=0.02)
+
+
+def test_one_morning_of_wrong_prices_cannot_close_the_desk(root):
+    """The breach belongs to a month end that is long past, so the day its row was written says
+    nothing. What confirms it is a second morning."""
+    _rules(root, trail_points_month_end=15, trail_after_months=0)
+    good, bad = _crash("2026-10-28", 0.8), _crash("2026-10-28", 0.8)
+    for s in ("S39", "S38"):
+        bad[s]["2026-10-29":] *= 0.7
+    start = dt.datetime(2026, 10, 26, 14, 0, tzinfo=dt.timezone.utc)
+
+    def run(n, closes, **kw):
+        return _day(root, now=start + dt.timedelta(days=n), closes=closes, **kw)[0]
+    for n in (0, 1, 2, 3, 4, 7, 8):
+        assert run(n, good)["status"] == fl.RUNNING
+    got = run(9, bad, replies=[])
+    assert got["status"] == fl.STOPPED and any("to be confirmed" in p for p in got["problems"])
+    assert "closed" not in _record(root)
+    run(9, bad, replies=[])                                   # the same morning is not a second one
+    assert "closed" not in _record(root)
+    got = run(10, good, replies=[_book("S01"), _book("S01")])
+    assert got["status"] == fl.RUNNING and got["call"] == "ok" and "breach" not in _record(root)
+    run(11, bad, replies=[])
+    assert "closed" not in _record(root)                      # it starts counting again
+    got = run(14, bad, replies=[])
+    assert _record(root)["closed"]["since"] == "2026-10-30" and got["status"] == fl.STOPPED
+
+
+def test_a_fall_of_exactly_the_limit_is_not_more_than_it():
+    rows = _rows(("2027-01-04", 1.0, 1.0), ("2027-01-05", 0.75, 1.0))
+    assert fl.pauses(rows, RULES) == []
+
+
+def test_a_correction_keeps_the_first_value_of_all():
+    rows = [{"as_of": "2027-01-05", "book": 1.0}]
+    for v in (0.9, 0.8):
+        assert "past value" in step.correct(rows, {"book": {"2027-01-05": v}})
+    assert rows == [{"as_of": "2027-01-05", "book": 0.8, "book_first": 1.0}]
 
 
 def test_on_a_halted_session_nothing_trades_but_stops():
@@ -765,6 +918,78 @@ def test_a_paused_desk_buys_nothing_until_the_session_after_the_review(root):
     got, sess, _ = _day(root, now=_later(7), closes=_crash("2026-12-02"),
                         replies=[_book("S01"), _book("S01")])
     assert got["status"] == fl.RUNNING and got["call"] == "ok" and got["n_days"] == 6
+
+
+def test_a_review_that_arrives_late_does_not_trade_the_past(root):
+    """Dated 12-02, in the image on 12-07: nobody could have bought on 12-03 or 12-04, and the
+    record must not say the desk did."""
+    _rules(root, peak_drawdown=0.2)
+    closes, three = _fall_then_drift(), [_book("S39", "S38", "S37")] * 2
+    for n in (0, 1):
+        _day(root, now=_later(n), closes=closes, replies=list(three))
+    for n in (2, 3, 4):
+        assert _day(root, now=_later(n), closes=closes, replies=[])[0]["status"] == fl.PAUSED
+    before = _rec(root)
+    _rules(root, peak_drawdown=0.2, drawdown_reviews=["2026-12-02", "2026-11-30"])
+    got, _, _ = _day(root, now=_later(7), closes=closes, replies=[_book("S01")] * 2)
+    assert got["status"] == fl.RUNNING and got["call"] == "ok"
+    assert any("2026-12-02 reached the desk only now" in p for p in got["problems"])
+    rows = _rec(root)
+    assert rows[:len(before)] == before                       # nothing in the past moved
+    assert rows[-1]["book"] == pytest.approx(
+        _nav(root, closes, "2026-12-04", [("2026-12-01", None)]), abs=1e-6)
+    got, _, _ = _day(root, now=_later(8), closes=closes, replies=[_book("S01")] * 2)
+    assert got["book"] == pytest.approx(
+        _nav(root, closes, "2026-12-07", [("2026-12-01", "2026-12-04")]), abs=1e-6)
+    assert not any("only now" in p for p in got["problems"])
+
+
+def test_a_review_from_before_the_fall_does_not_lift_it_however_late_it_is_read():
+    rows = _rows(("2027-01-04", 1.0, 1.0), ("2027-01-05", 0.7, 1.0), ("2027-01-06", 0.7, 1.0))
+    late = {**RULES, "drawdown_reviews": ["2027-01-04"], "reviews_seen": {"2027-01-04": "2027-01-06"}}
+    assert fl.pauses(rows, late) == [("2027-01-05", None)]
+
+
+def test_a_pause_that_only_wrong_prices_made_is_taken_back(root):
+    """Found on a bad morning, undone the next: the sessions after it trade as if it had never
+    been, in the same run that corrects the price."""
+    _rules(root, peak_drawdown=0.2)
+    good, bad = _prices(), _crash()
+    for s in ("S37", "S36"):                                  # and prices that make trading matter
+        for c in (good, bad):
+            c[s] = c[s].copy()
+            c[s]["2026-12-02":] *= 1.6 if s == "S37" else 0.7
+            c[s]["2026-12-03":] *= 0.7 if s == "S37" else 1.3
+    _day(root, closes=good, replies=[_book("S39", "S38", "S37")] * 2)
+    _day(root, now=_later(1), closes=good, replies=[_book("S39", "S37", "S36")] * 2)
+    assert _day(root, now=_later(2), closes=bad, replies=[])[0]["status"] == fl.PAUSED
+    got, _, _ = _day(root, now=_later(4), closes=good, replies=[_book("S39")] * 2)
+    assert got["status"] == fl.RUNNING
+    assert got["book"] == pytest.approx(_nav(root, good, "2026-12-03", ()), abs=1e-6)
+
+
+def test_the_control_files_its_month_while_the_desk_is_paused(root):
+    _rules(root, peak_drawdown=0.2)
+    _day(root, replies=[_book("S39", "S38", "S37")] * 2)
+    _day(root, now=_later(1), replies=[_book("S39", "S38", "S37")] * 2)
+    got, _, _ = _day(root, now=_later(2), closes=_crash(), replies=[])
+    assert got["status"] == fl.PAUSED
+    rule, _ = pm_service.load_calls(str(root / "data/intel/rule_book/calls"))
+    assert [c["as_of"] for c in rule] == ["2026-11-27", "2026-12-01"]
+
+
+def test_a_day_the_control_could_not_be_valued_is_filled_in_later(root):
+    _day(root)
+    _day(root, now=_later(1))
+    rule, _ = pm_service.load_calls(str(root / "data/intel/rule_book/calls"))
+    other = next(p["symbol"] for p in rule[0]["positions"] if p["symbol"] not in ("S39", "S38"))
+    got, _, _ = _day(root, now=_later(2), closes=_shift(_upto(_prices(), _later(2)), [other]))
+    assert "rule_book" not in _rec(root)[-1]
+    assert any(p.startswith("rule book: no close up to 2026-12-01") for p in got["problems"])
+    _day(root, now=_later(3))
+    rows = _rec(root)
+    assert rows[2]["rule_book"] > 0 and rows[2]["rule_book_filled"] is True
+    assert rows[2]["rule_book_bench"] == rows[2]["bench"] and "rule_book_filled" not in rows[3]
 
 
 def test_a_pause_that_begins_in_a_session_without_a_run_stops_what_came_after_it(root):
@@ -886,17 +1111,21 @@ def test_the_record_only_moves_forward():
                                            "n_rule_calls": 1, "spent": 0.0})
 
 
-def test_a_record_is_never_left_half_written(root, monkeypatch):
+@pytest.mark.parametrize("which", [".json.tmp", ".json"])
+def test_a_record_is_never_left_half_written(root, monkeypatch, which):
     _day(root)
     before = (root / step.RECORD_REL).read_text()
     real = Path.write_text
 
     def cut(self, text, *a, **k):
-        if "pm_desk_record" in self.name:
+        if self.name == "pm_desk_record" + which:
             real(self, text[:40])
             raise OSError("disk full")
         return real(self, text, *a, **k)
     monkeypatch.setattr(Path, "write_text", cut)
+    if which == ".json":                                      # it is only ever moved into place
+        assert _day(root, now=_later(1))[0]["n_days"] == 2
+        return
     with pytest.raises(OSError):
         _day(root, now=_later(1), replies=[])
     assert (root / step.RECORD_REL).read_text() == before

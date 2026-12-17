@@ -158,6 +158,7 @@ class BookState:
     cash_weight: float = 1.0
     stale_call: bool = False
     n_calls: int = 0
+    carried: Dict[str, List[str]] = field(default_factory=dict)     # {session: held INTO it}
 
     def summary(self) -> Dict[str, Any]:
         """Headline numbers for the model's bundle. Plain returns only — no risk-adjusted
@@ -244,6 +245,7 @@ def replay(calls: List[Dict[str, Any]], closes: Dict[str, pd.Series], *, upto: A
         return last_close(closes.get(sym), day)
 
     for day in run:
+        state.carried[str(day.date())] = sorted(val)
         # 1. earn the session on what was held at the previous close
         for sym in list(val):
             p0, p1 = px(sym, prev), px(sym, day)

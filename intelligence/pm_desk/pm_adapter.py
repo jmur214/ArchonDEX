@@ -116,6 +116,7 @@ def make_pm_call(tier_name: str = "pm", *, settings: Dict[str, Any] | None = Non
         served, n_tool_calls, stopped, stop_reason = tier["model_id"], 0, "end_turn", None
         hop, capped_hops = 0, 0
         first: Optional[str] = None                # the answer that was sent back, if one was
+        unpriced = False                           # ...and the second request may be billed
         now = clock or time.monotonic
         began = now()
 
@@ -171,10 +172,12 @@ def make_pm_call(tier_name: str = "pm", *, settings: Dict[str, Any] | None = Non
                 data = send(body).json()
             except ValueError as e:                # a 200 whose body is not JSON
                 if first is not None:
+                    unpriced = True
                     break
                 raise fail("anthropic 200 with an unreadable body", True) from e
-            except PMCallError:
+            except PMCallError as e:
                 if first is not None:              # a paid answer is in hand: keep it
+                    unpriced = e.maybe_billed
                     break
                 raise
             u = data.get("usage", {}) or {}
@@ -236,7 +239,8 @@ def make_pm_call(tier_name: str = "pm", *, settings: Dict[str, Any] | None = Non
         if first is not None:                      # the second round gave no answer
             return {"text": first, "first_text": first, "model_id_served": served,
                     "usage": agg, "n_tool_calls": n_tool_calls,
-                    "stopped": "review_unanswered", "stop_reason": "end_turn", "n_hops": hop}
+                    "stopped": "review_unanswered", "stop_reason": "end_turn", "n_hops": hop,
+                    "maybe_billed": unpriced}
         # refusal or an exhausted loop: no answer text; the service files nothing
         return {"text": "", "model_id_served": served, "usage": agg,
                 "n_tool_calls": n_tool_calls, "stopped": stopped,

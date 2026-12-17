@@ -216,6 +216,7 @@ PM_DESK_STATE: List[str] = [
     "data/intel/pm_desk/calls/",       # the record is REPLAYED from these
     "data/intel/rule_book/calls/",     # its control, the same way
     "data/intel/pm_desk/spend.jsonl",  # without it the month's budget would start again
+    "data/intel/pm_desk/closes.json",  # a called name's prices, if the source drops its ticker
     "data/state/pm_desk_record.json",
 ]
 
