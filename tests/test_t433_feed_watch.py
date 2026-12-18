@@ -941,9 +941,23 @@ def test_a_drill_is_labelled_everywhere_and_never_touches_the_state(world, watch
 
 def test_the_state_lives_in_the_canonical_worktree_and_is_never_tracked(tmp_path):
     assert fw.state_path(None) == tmp_path / "canon" / fw.STATE_REL
+    # The rule is read from the tracked .gitignore inside a scratch repo. In a worktree whose
+    # data/ entries are symlinks (the janitor's), git refuses any path under them with exit
+    # 128, so asking ROOT itself failed the 2026-12-18 nightly suite with nothing wrong.
+    scratch = tmp_path / "ignore_check"
+    scratch.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=scratch, check=True)
+    (scratch / ".gitignore").write_bytes((ROOT / ".gitignore").read_bytes())
     for rel in (fw.STATE_REL, "data/logs/director_pass/feed_watch/message.txt"):
-        done = subprocess.run(["git", "check-ignore", "-q", rel], cwd=ROOT)
+        (scratch / rel).parent.mkdir(parents=True, exist_ok=True)
+        (scratch / rel).write_text("{}")
+        done = subprocess.run(
+            ["git", "-c", f"core.excludesFile={os.devnull}", "check-ignore", "-q", rel],
+            cwd=scratch)
         assert done.returncode == 0, f"{rel} would be tracked"
+        tracked = subprocess.run(["git", "ls-files", "--error-unmatch", rel],
+                                 cwd=ROOT, capture_output=True)
+        assert tracked.returncode != 0, f"{rel} is tracked"
 
 
 # --------------------------------------------------------------------------------------
