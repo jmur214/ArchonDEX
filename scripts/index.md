@@ -874,6 +874,11 @@
 - **Function `aws()`**: No docstring
 - **Function `check_job_role()`**: No docstring
 - **Function `check_exec_role()`**: The exec-role policy is legitimately a SUPERSET of what any one script
+- **Function `binding()`**: `<secret NAME>:<json key>:<stage>:<version>` — the valueFrom with the ARN prefix
+- **Function `template_secrets()`**: The `secrets` block the checked-in template renders for account ``key``, and any
+- **Function `live_scheduled_jobdef()`**: The LIVE revision that actually FIRES for ``key`` — the schedule's pinned target
+- **Function `compare_secrets()`**: (what, detail) findings for one account. Both directions, plus double entries.
+- **Function `check_jobdef_secrets()`**: Every ACTIVE account's firing revision binds exactly the secrets its template
 - **Function `check_schedules()`**: No docstring
 - **Function `check_scheduler_submit_policy()`**: Every EXISTING schedule's target jobdef must be covered by the scheduler
 - **Function `check_alarm_suppression()`**: T-327 ruling (2026-08-28): a disabled alarm must SAY WHY. Dormant accounts'
@@ -1795,12 +1800,15 @@
 **Module Docstring:** T-288 — provision the paper FLEET accounts 2 & 3 (offense_sso, sleeve_btc).
 - **Function `aws()`**: No docstring
 - **Function `secret_arn()`**: No docstring
+- **Function `fred_secret_arn()`**: The shared FRED secret's ARN (describe-secret; the value is never read).
 - **Function `role_arn()`**: No docstring
 - **Function `extend_exec_secret_policy()`**: Grant the exec role GetSecretValue on the account-1 secret + the new ones —
 - **Function `extend_scheduler_submit_policy()`**: Grant the SCHEDULER role batch:SubmitJob on every fleet jobdef — as a UNION
+- **Function `render_jobdef()`**: The jobdef this provisioner registers for ``acct`` — pure, no AWS call, so the
 - **Function `register_jobdef()`**: No docstring
 - **Function `create_schedule()`**: No docstring
 - **Function `create_alarms()`**: No docstring
+- **Function `exec_grant_arns()`**: Every secret the exec role must be able to read for this FLEET, by account key,
 - **Function `main()`**: No docstring
 
 ### `raw_signal_decile_b1.py`
@@ -1851,10 +1859,22 @@
 
 ### `redeploy_one_account.py`
 **Module Docstring:** Redeploy ONE paper account to a new image, touching nothing else.
+- **Function `aws_call()`**: One aws CLI call → (returncode, stdout, stderr). Never exits: the caller
 - **Function `aws()`**: No docstring
 - **Function `live_jobdef()`**: No docstring
+- **Function `jobdef_revision()`**: Exactly the revision ``name:rev`` — the one this run registered.
+- **Function `parse_add_secret()`**: ``ENV=SECRET_ID`` → (ENV, SECRET_ID). The right-hand side is never echoed in
+- **Function `secret_arn()`**: (a) The secret EXISTS: describe-secret → its ARN. Never reads the value.
+- **Function `policy_grants_secret()`**: True = an unconditional Allow of GetSecretValue on ``arn``; False = a Deny of
+- **Function `exec_role_name()`**: No docstring
+- **Function `granting_policy()`**: (b) Which LIVE inline policy on ``role`` grants GetSecretValue on ``arn``
+- **Function `plan_secret()`**: (c) The binding to APPEND, or None when the identical binding is already on
+- **Function `resolve_declared_secrets()`**: Run (a)(b)(c) for every declared secret; return the entries to APPEND.
 - **Function `clone_with_image()`**: No docstring
+- **Function `assert_declared_delta()`**: The clone must differ from LIVE in the image and in the declared secret
 - **Function `assert_image_only()`**: The clone must differ from LIVE in the image and in NOTHING else.
+- **Function `print_changes()`**: Exactly what registering ``reg`` changes against LIVE. ARNs only — a jobdef
+- **Function `verify_registered()`**: Read the REGISTERED revision back: the image, each declared binding exactly
 - **Function `repoint()`**: No docstring
 - **Function `main()`**: No docstring
 

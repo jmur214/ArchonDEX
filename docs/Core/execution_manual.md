@@ -987,6 +987,12 @@ scripts/build_paper_image.sh HEAD "$REF"
 #    (the director owns the SNS subscription). The jobdef env carries
 #    ARCHONDEX_PAPER_STRATEGY=trend_sleeve + ARCHONDEX_SLEEVE_NOTIONAL_CAP.
 scripts/deploy_paper_cloud_trigger.sh --image "$REF" --no-secret --schedule-disabled
+#    CAUTION (read 2026-12-21): NOT for the live fleet. This script PUTs
+#    iam_exec_secret_policy.json, a ONE-ARN document, which revokes the other grants
+#    (every account then fails to start). --schedule-disabled writes State=DISABLED
+#    onto the live account-1 schedule. job_definition.json's retryStrategy is
+#    attempts=1, but live has the T-350e pull retry. To move account 1 to a new image,
+#    use scripts/redeploy_one_account.py (the "Redeploy ONE account" section below).
 
 # 4. Fire ONE armed run manually (in-window: OPG submit window is 7pm-9:28am
 #    ET; fills at the next 9:30 open). The jobdef env already selects the
@@ -1080,6 +1086,97 @@ python scripts/diff_live_paper_infra.py     # must print "No drift."
 
 Verification is the NEXT SCHEDULED FIRING, never a manual submit — a manual run
 proves the image, not the wiring that invokes it.
+
+**Adding ONE secret binding to an account (`--add-secret`, T-452 deploy half).**
+`--add-secret ENV=SECRET_ID` appends `{"name": ENV, "valueFrom": "<ARN>:ENV::"}` to
+the clone (the JSON key inside the secret is the env name). The guard widens to the
+image plus exactly the declared entries APPENDED. It refuses unless (a) the secret
+exists (`describe-secret`; the value is never read), (b) the LIVE exec role grants
+`GetSecretValue` on its ARN (an unconditional Allow; a Deny or a Condition fails
+closed), and (c) the name is not already bound. An identical binding already on LIVE
+prints `ALREADY PRESENT` and the run is image-only, so a re-run never double-binds.
+After `--execute` the registered revision is read back (image, the binding exactly
+once) before the schedule is touched. SECRET_ID must be `archondex/<name>` or its
+ARN; anything else is refused without being echoed, in case a value was pasted.
+
+```bash
+python scripts/redeploy_one_account.py --account offense-sso --image "$REF" \
+  --add-secret FRED_API_KEY=archondex/fred-api            # dry run; add --execute
+```
+
+The grant for (b) is its own step, the provisioner's union (live ∪ fleet ∪ FRED,
+never revokes, readback-verified, no write when nothing is missing). No jobdef,
+schedule or alarm is touched:
+
+```bash
+python scripts/provision_paper_fleet.py --exec-grants-only             # plan only
+python scripts/provision_paper_fleet.py --exec-grants-only --execute   # PUT + readback
+```
+
+#### RUNBOOK — the FRED API key on all three paper accounts (T-452, director)
+
+`REF` = a paper image built from a commit at or after `9c6a37c2` (T-452's code),
+using steps 1–2 of the PAPER CLOUD LOOP section; the same `REF` goes to all three. Do
+NOT use `deploy_paper_cloud_trigger.sh` or the full provisioner for this: both
+re-render jobdefs from templates.
+
+```bash
+# 0. Pre-flight. Expect exit 1 and EXACTLY 4 findings: "exec-role policy: MISSING a
+#    grant matching 'archondex/fred-api'" and "FRED_API_KEY NOT YET DEPLOYED" on
+#    cloud-day, offense-sso and ai-trader. Any other finding: stop and reconcile it first.
+python scripts/diff_live_paper_infra.py
+
+# 1. Create the secret from the main checkout's .env (a worktree has none). The value
+#    goes .env → a pipe → Secrets Manager: never argv, a file or the terminal. Default
+#    KMS key (no --kms-key-id): the exec role has no kms:Decrypt, like every fleet secret.
+python3 - <<'PY'
+import json, re, subprocess, sys
+line = next((l for l in open(".env") if l.startswith("FRED_API_KEY=")), "")
+v = line.split("=", 1)[-1].strip()
+if not re.fullmatch(r"[0-9a-f]{32}", v):
+    sys.exit("FRED_API_KEY in .env is not 32 hex characters (value not shown)")
+r = subprocess.run(["aws", "secretsmanager", "create-secret", "--name", "archondex/fred-api",
+                    "--description", "FRED API key for the paper fleet alt-data step (T-452)",
+                    "--secret-string", "file:///dev/stdin", "--query", "ARN",
+                    "--output", "text", "--profile", "archondex", "--region", "us-east-1"],
+                   input=json.dumps({"FRED_API_KEY": v}), text=True)
+sys.exit(r.returncode)
+PY
+#    Readback, metadata only (the CLI user has no GetSecretValue, by design). Kms must be null:
+aws secretsmanager describe-secret --secret-id archondex/fred-api \
+  --query '{Name:Name,ARN:ARN,Kms:KmsKeyId}' --profile archondex --region us-east-1
+
+# 2. Grant the exec role: the union, dry run then write. The write is read back by the
+#    tool ("readback verified"); confirm 5 ARNs, the 4 old ones unchanged:
+python scripts/provision_paper_fleet.py --exec-grants-only            # "+ grant archondex/fred-api-…"
+python scripts/provision_paper_fleet.py --exec-grants-only --execute
+aws iam get-role-policy --role-name archondex-paper-exec-role \
+  --policy-name read-alpaca-paper-secret --query PolicyDocument --profile archondex
+
+# 3. Redeploy each account: dry run, read it, then the same line + --execute. The dry
+#    run must print "secret FRED_API_KEY: exists ✓ granted … ✓ not yet bound ✓",
+#    "CHANGE secrets + FRED_API_KEY" and "diff-vs-LIVE: image + 1 declared secret(s)
+#    appended (FRED_API_KEY) ONLY ✓". Account 1's schedule predates the naming convention.
+python scripts/redeploy_one_account.py --account cloud-day --schedule archondex-paper-daily \
+  --image "$REF" --add-secret FRED_API_KEY=archondex/fred-api
+python scripts/redeploy_one_account.py --account offense-sso \
+  --image "$REF" --add-secret FRED_API_KEY=archondex/fred-api
+python scripts/redeploy_one_account.py --account ai-trader \
+  --image "$REF" --add-secret FRED_API_KEY=archondex/fred-api
+#    Between the three --execute runs the drift gate still lists the accounts not yet
+#    redeployed; that is expected. A re-run after a partial deploy prints ALREADY PRESENT.
+
+# 4. The drift gate must print "No drift." (exit 0):
+python scripts/diff_live_paper_infra.py
+```
+
+The first artifact is each account's next SCHEDULED firing, not a manual submit
+([NN-FIRST-ARTIFACT]). Its log under `/aws/batch/job` carries
+`7. ALTDATA   fred_rate_path: archived … ; via the FRED API route`. A missing grant
+shows as a Batch job FAILED at task start (the secret could not be fetched), with no
+alt-data line at all. Rollback is a schedule repoint to the previous revision (each
+dry run printed it), using the get-schedule / update-schedule procedure under
+"ENABLE with a StartDate". Never deregister a revision.
 
 
 ### ACCOUNT 3 — the stage-2 AI trader (`--strategy llm_analyst`, T-329/T-329b)
