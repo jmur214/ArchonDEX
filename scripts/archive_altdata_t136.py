@@ -1420,26 +1420,28 @@ def _fred_series_frame(sid: str, blob: bytes) -> pd.DataFrame:
         sid, pd.DataFrame(rows, columns=["observation_date", "value"], dtype="str"))
 
 
-def _fred_observations_frame(sid: str, df: pd.DataFrame) -> pd.DataFrame:
+def _fred_observations_frame(sid: str, df: pd.DataFrame,
+                             key: str | None = None) -> pd.DataFrame:
     """(series, observation_date, value) from one series' TEXT rows (observation_date,
     value): the checks BOTH routes share (T-452), so the API route writes what the CSV route
     wrote — the same columns, dtypes, dates and blanks. RAISES unless every row's date is a
     real YYYY-MM-DD date (on every row, not only on those that survive the blank filter),
     every value is a finite number or blank / "." (FRED's no-print day; "." is the API's
-    marker; those rows are dropped), and at least one observation is left."""
+    marker; those rows are dropped), and at least one observation is left. A served date or
+    value quoted in a message is redacted against ``key`` BEFORE it is cut (_fred_snip)."""
     dates = df["observation_date"]
     real = dates.str.fullmatch(r"\d{4}-\d{2}-\d{2}") & pd.to_datetime(
         dates, errors="coerce", format="%Y-%m-%d").notna()
     if not real.all():
         raise ValueError(f"{sid}: an observation whose date is not a YYYY-MM-DD date "
-                         f"({dates[~real].iloc[0][:20]!r})")
+                         f"({_fred_snip(dates[~real].iloc[0], key)})")
     raw = df["value"].str.strip()
     blank = raw.isin(["", "."])             # FRED leaves the value blank on a no-print day
     value = pd.to_numeric(raw.where(~blank), errors="coerce")
     bad = ~blank & ~np.isfinite(value.to_numpy(dtype="float64", na_value=np.nan))
     if bad.any():
         raise ValueError(f"{sid}: a value that is not a finite number "
-                         f"({raw[bad].iloc[0][:20]!r} on {dates[bad].iloc[0]})")
+                         f"({_fred_snip(raw[bad].iloc[0], key)} on {dates[bad].iloc[0]})")
     df["value"] = value.astype("float64")
     df = df[~blank].copy()
     if df.empty:
@@ -1462,7 +1464,11 @@ def _fred_observations_frame(sid: str, df: pd.DataFrame) -> pd.DataFrame:
 #     would carry the query string, and so the key, to the redirect's target). It is never
 #     printed, logged or stored: every message from the API route is redacted
 #     (_fred_redact), and the request's own error — whose attributes hold the URL — is not
-#     chained to the one raised.
+#     chained to the one raised. Anything the API served (an error_message, a count, a date,
+#     a value) is redacted BEFORE it is cut to length (_fred_snip): a cut first can leave a
+#     piece of the key that a whole-key redaction no longer recognises (review, 2026-12-21).
+#     As a backstop, any run of _FRED_KEY_RUN_MIN or more of the key's consecutive characters
+#     is redacted, and each pull's whole line passes _fred_redact once more on the way out.
 #   * The rows are the CSV route's: (series, observation_date, value) through the same checks
 #     (_fred_observations_frame); "." (the API's no-print marker) is dropped as a blank was.
 #     The API's realtime_start / realtime_end are not kept: the archive keeps no vintages
@@ -1478,8 +1484,10 @@ FRED_API_TIMEOUT_S = 60                 # per request, as the CSV route's
 FRED_API_ERROR_CHARS = 160              # of the API's own error_message, in a report line
 FRED_ROUTE_API = "FRED API route"
 FRED_ROUTE_CSV = f"keyless CSV route, no {FRED_API_KEY_ENV}"
+FRED_SNIP_CHARS = 20                    # of a served count, date or value, in a message
 _REDACTED = "<redacted>"
 _API_KEY_PARAM = re.compile(r"(api_key=)[^&\s'\"<>]*")
+_FRED_KEY_RUN_MIN = 8                   # a run of this many of the key's characters is redacted
 
 
 class FredApiError(OSError):
@@ -1496,13 +1504,31 @@ def _fred_route(key: str | None) -> str:
     return FRED_ROUTE_API if key else FRED_ROUTE_CSV
 
 
+def _fred_key_runs(key: str) -> re.Pattern[str]:
+    """Every run of _FRED_KEY_RUN_MIN or more consecutive characters of ``key`` (the whole key
+    when it is shorter), longest first, case-insensitively — one pass, so a replacement is
+    never scanned again."""
+    n = len(key)
+    shortest = min(_FRED_KEY_RUN_MIN, n)
+    runs = sorted({key[i:j] for i in range(n) for j in range(i + shortest, n + 1)},
+                  key=len, reverse=True)
+    return re.compile("|".join(map(re.escape, runs)), re.IGNORECASE)
+
+
 def _fred_redact(text: str, key: str | None) -> str:
-    """``text`` with the key (as written and URL-encoded either way) and any ``api_key=``
-    value replaced by <redacted>."""
+    """``text`` with the key (as written and URL-encoded either way), any run of
+    _FRED_KEY_RUN_MIN or more of its consecutive characters, and any ``api_key=`` value
+    replaced by <redacted>. Redact BEFORE cutting a text to length, never after."""
     if key:
         for form in {key, quote(key, safe=""), quote_plus(key)}:
             text = text.replace(form, _REDACTED)
+        text = _fred_key_runs(key).sub(_REDACTED, text)
     return _API_KEY_PARAM.sub(rf"\g<1>{_REDACTED}", text)
+
+
+def _fred_snip(value: object, key: str | None, chars: int = FRED_SNIP_CHARS) -> str:
+    """A served value quoted in a message: redacted first, then cut to ``chars``, then repr."""
+    return repr(_fred_redact(str(value), key)[:chars])
 
 
 def _fred_failure(e: BaseException, key: str | None) -> str:
@@ -1525,15 +1551,16 @@ class _RefuseRedirect(urllib.request.HTTPRedirectHandler):
                            f"{FRED_API_HOST} only")
 
 
-def _fred_api_error_detail(body: bytes) -> str:
-    """': <the API's error_message>' from an HTTP error's JSON body, else a fixed label."""
+def _fred_api_error_detail(body: bytes, key: str | None) -> str:
+    """': <the API's error_message>' from an HTTP error's JSON body — redacted, THEN cut to
+    FRED_API_ERROR_CHARS — else a fixed label."""
     try:
         doc = json.loads(body.decode("utf-8", "replace"))
         said = doc.get("error_message") if isinstance(doc, dict) else None
     except ValueError:
         said = None
     if said:
-        return ": " + " ".join(str(said).split())[:FRED_API_ERROR_CHARS]
+        return ": " + _fred_redact(" ".join(str(said).split()), key)[:FRED_API_ERROR_CHARS]
     return ": a body that is not FRED's JSON error" if body.strip() else ""
 
 
@@ -1543,7 +1570,8 @@ def _fred_api_get(url: str, key: str, timeout: float) -> bytes:
     outside the handler so the original error (its attributes hold the URL) is not chained."""
     parts = urlparse(url)
     if parts.scheme != "https" or (parts.hostname or "").lower() != FRED_API_HOST:
-        raise FredApiError(f"not an https {FRED_API_HOST} URL (host {parts.hostname!r})")
+        raise FredApiError(_fred_redact(f"not an https {FRED_API_HOST} URL (host "
+                                        f"{parts.hostname!r})", key))
     from urllib.error import HTTPError
     opener = urllib.request.build_opener(_RefuseRedirect())
     failure: str
@@ -1554,7 +1582,7 @@ def _fred_api_get(url: str, key: str, timeout: float) -> bytes:
     except FredApiError as e:
         failure = str(e)
     except HTTPError as e:
-        failure = f"HTTP {e.code}{_fred_api_error_detail(_error_body(e))}"
+        failure = f"HTTP {e.code}{_fred_api_error_detail(_error_body(e), key)}"
     except Exception as e:
         failure = f"{type(e).__name__}: {e}"
     raise FredApiError(_fred_redact(failure, key))
@@ -1567,7 +1595,7 @@ def _fred_api_url(sid: str, key: str, offset: int) -> str:
         "limit": FRED_API_PAGE_LIMIT, "offset": offset})
 
 
-def _fred_api_page(sid: str, blob: bytes) -> tuple[int, list[str], list[str]]:
+def _fred_api_page(sid: str, blob: bytes, key: str | None) -> tuple[int, list[str], list[str]]:
     """(the API's `count` — the series' observations in all — and this page's dates and
     values, as text). RAISES ValueError unless the body is the API's JSON: an object with a
     non-negative integer `count` and an `observations` list of objects, each with a text
@@ -1578,26 +1606,44 @@ def _fred_api_page(sid: str, blob: bytes) -> tuple[int, list[str], list[str]]:
     count, obs = doc.get("count"), doc.get("observations")
     if type(count) is not int or count < 0 or not isinstance(obs, list):
         raise ValueError(f"{sid}: the API body carries no observation count and list "
-                         f"(count {str(count)[:20]!r})")
+                         f"(count {_fred_snip(count, key)})")
     if not all(isinstance(o, dict) and isinstance(o.get("date"), str)
                and isinstance(o.get("value"), str) for o in obs):
         raise ValueError(f"{sid}: an API observation without a text date and a text value")
     return count, [o["date"] for o in obs], [o["value"] for o in obs]
 
 
+def _fred_api_ascending(sid: str, before: str | None, page_dates: list[str],
+                        key: str | None) -> None:
+    """RAISES unless ``page_dates`` ascend strictly, and start strictly after ``before`` (the
+    previous page's last date). The request sorts ascending, so a repeated page (a server
+    that ignores `offset`) or a duplicated date is a fault: the count would still add up, and
+    _append's de-duplication would hide the row it cost. ISO dates order as text; a date that
+    is not one fails here or in _fred_observations_frame."""
+    seq = np.asarray(([before] if before is not None else []) + page_dates, dtype=object)
+    if len(seq) < 2:
+        return
+    back = np.flatnonzero(seq[1:] <= seq[:-1])
+    if back.size:
+        i = int(back[0]) + 1
+        raise ValueError(f"{sid}: the API's dates do not ascend ({_fred_snip(seq[i - 1], key)} "
+                         f"then {_fred_snip(seq[i], key)}) — a repeated or out-of-order page")
+
+
 def _fred_api_frame(sid: str, key: str) -> pd.DataFrame:
     """One series from FRED's API in the CSV route's frame, paged (FRED_API_PAGE_LIMIT a
     request, at most FRED_API_MAX_PAGES). RAISES unless the API served every observation its
-    `count` names, under one count throughout."""
+    `count` names, under one count throughout, in strictly ascending date order."""
     dates: list[str] = []
     values: list[str] = []
     count: int | None = None
     for _ in range(FRED_API_MAX_PAGES):
         body = _fred_api_get(_fred_api_url(sid, key, len(dates)), key, FRED_API_TIMEOUT_S)
-        n, page_dates, page_values = _fred_api_page(sid, body)
+        n, page_dates, page_values = _fred_api_page(sid, body, key)
         if count is not None and n != count:
             raise ValueError(f"{sid}: the API's observation count changed between pages "
                              f"({count} -> {n})")
+        _fred_api_ascending(sid, dates[-1] if dates else None, page_dates, key)
         count = n
         dates += page_dates
         values += page_values
@@ -1607,7 +1653,7 @@ def _fred_api_frame(sid: str, key: str) -> pd.DataFrame:
         raise ValueError(f"{sid}: the API served {len(dates)} of the {count} observations it "
                          f"counts — the series is not whole")
     return _fred_observations_frame(
-        sid, pd.DataFrame({"observation_date": dates, "value": values}, dtype="str"))
+        sid, pd.DataFrame({"observation_date": dates, "value": values}, dtype="str"), key)
 
 
 def _fred_live_frame(sid: str, key: str | None) -> pd.DataFrame:
@@ -1629,6 +1675,10 @@ def pull_fred_rate_path() -> str:
     the line says FAILED and the file is not touched. One attempt per series — see FRED_UA
     for why a retry or a longer timeout is not the remedy for the 2026-11 timeouts."""
     key = _fred_api_key()
+    return _fred_redact(_pull_fred_rate_path(key), key)     # the whole line, on the way out
+
+
+def _pull_fred_rate_path(key: str | None) -> str:
     try:
         frames = [_fred_live_frame(sid, key) for sid in FRED_RATE_SERIES]
         if not frames:
@@ -2812,9 +2862,9 @@ def pull_credit_spread_oas() -> str:
         parts.append(part)
     tail = (f"  [deep history from archived snapshots; FRED live serves ~3yr only; "
             f"live tail via the {_fred_route(key)}]")
-    if ok:
-        return "credit_oas: " + " | ".join(parts) + tail
-    return "credit_oas: FAILED — " + " | ".join(parts) + " — LOUD" + tail
+    line = ("credit_oas: " + " | ".join(parts) + tail if ok
+            else "credit_oas: FAILED — " + " | ".join(parts) + " — LOUD" + tail)
+    return _fred_redact(line, key)                       # the whole line, on the way out
 
 
 def _parse_args(argv: list[str] | None) -> argparse.Namespace:

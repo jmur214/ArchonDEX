@@ -33,6 +33,7 @@ import ast
 import email.message
 import io
 import json
+import logging
 import socket
 import urllib.request
 import urllib.response
@@ -49,6 +50,8 @@ SERIES = ("DFEDTARL", "DFEDTARU", "EFFR")
 URLLIB_DEFAULT = f"Python-urllib/{urllib.request.__version__}"
 API_HOST = "api.stlouisfed.org"
 KEY = "0123456789abcdef0123456789abcdef"          # made up; the real key's shape (32 hex)
+KEY2 = "3f9a1c7e5b2d4086a1f3c9e7d5b20468"         # made up too; for the pieces-of-a-key tests
+TEST_KEYS = (KEY, KEY2)
 ROWS = [("2026-11-24", "3.88"), ("2026-11-25", "3.88"), ("2026-11-26", ""),
         ("2026-11-27", "3.89")]
 API_ROWS = [(d, v or ".") for d, v in ROWS]        # the API marks a no-print day with "."
@@ -303,9 +306,28 @@ def test_a_pull_that_dies_part_way_writes_nothing(wire, tmp_path):
 
 
 # ── T-452: FRED's official API, when the key is set ────────────────────────────────────
+def _key_pieces(text: str, key: str = KEY, n: int = 8) -> list[str]:
+    """Every run of ``n`` consecutive characters of ``key`` that ``text`` holds (a longer run
+    holds them too)."""
+    return sorted({key[i:i + n] for i in range(len(key) - n + 1) if key[i:i + n] in text})
+
+
 @pytest.fixture
-def keyed(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The key in the environment, as load_local_env leaves it on the laptop."""
+def key_watch(capsys: pytest.CaptureFixture, caplog: pytest.LogCaptureFixture):
+    """After the test: no test key — nor any 8-character run of one — in anything printed to
+    stdout or stderr, or in any log record of any logger at any level (review, 2026-12-21:
+    a planted print(url) or logging.warning(url) passed every test before this)."""
+    caplog.set_level(logging.DEBUG)
+    yield
+    out, err = capsys.readouterr()
+    for where, text in (("stdout", out), ("stderr", err), ("the logs", caplog.text)):
+        for k in TEST_KEYS:
+            assert not _key_pieces(text, k), f"a test key reached {where}"
+
+
+@pytest.fixture
+def keyed(monkeypatch: pytest.MonkeyPatch, key_watch: None) -> None:
+    """The key in the environment, as load_local_env leaves it on the laptop; watched."""
     monkeypatch.setenv(m.FRED_API_KEY_ENV, KEY)
 
 
@@ -317,7 +339,7 @@ def _raiser(make):
 
 
 def test_with_the_key_the_rate_path_reads_the_api_and_writes_what_the_csv_route_wrote(
-        wire, tmp_path, monkeypatch):
+        wire, tmp_path, monkeypatch, key_watch):
     """THE FIX. The CSV route (as served before 2026-12-18) and the API route (as served
     since) write the same archive: columns, dtypes, dates and values; the no-print day ("" in
     the CSV, "." in the API) is a row in neither. The API's realtime fields are not kept."""
@@ -346,7 +368,7 @@ def test_with_the_key_the_rate_path_reads_the_api_and_writes_what_the_csv_route_
 
 
 @pytest.mark.parametrize("csv_blank", ["", "."], ids=["csv_blank_empty", "csv_blank_dot"])
-def test_the_api_frame_is_the_csv_frame_row_for_row(wire, csv_blank):
+def test_the_api_frame_is_the_csv_frame_row_for_row(wire, csv_blank, key_watch):
     rows = [(d, v or csv_blank) for d, v in ROWS]
     wire(bodies={"EFFR": ("observation_date,EFFR\n"
                           + "".join(f"{d},{v}\n" for d, v in rows)).encode()})
@@ -462,7 +484,7 @@ def test_a_redirect_on_the_api_route_is_refused_so_the_key_goes_nowhere_else(
     "http://api.stlouisfed.org/fred/series/observations?api_key=" + KEY,
     "https://api.stlouisfed.org.evil.example/fred/series/observations?api_key=" + KEY,
 ], ids=["other_host", "plain_http", "lookalike_host"])
-def test_the_api_fetch_sends_nothing_but_https_to_the_api_host(wire, url):
+def test_the_api_fetch_sends_nothing_but_https_to_the_api_host(wire, url, key_watch):
     edge = wire()
     with pytest.raises(m.FredApiError) as caught:
         m._fred_api_get(url, KEY, 5)
@@ -536,6 +558,7 @@ def test_with_the_key_the_credit_spread_live_tail_reads_the_api(wire, tmp_path, 
     """The Wayback deep history is unchanged (it is not FRED, and carries no key)."""
     edge = wire(refuse_csv=True)
     line = m.pull_credit_spread_oas()
+    assert KEY not in line and not _key_pieces(line)           # a success line too (review)
     assert "FAILED" not in line, line
     assert line.endswith("live tail via the FRED API route]"), line
     assert not edge.fred_requests()
@@ -581,3 +604,110 @@ def test_only_the_script_entry_loads_the_env_file():
               and getattr(n.test.left, "id", "") == "__name__"]
     assert len(guards) == 1 and "load_local_env" in calls(guards[0])
     assert not any("load_local_env" in calls(n) for n in tree.body if n is not guards[0])
+
+
+# ── T-452 review (2026-12-21): pieces of the key, the printed output, a repeated page ────────
+@pytest.fixture
+def keyed2(monkeypatch: pytest.MonkeyPatch, key_watch: None) -> str:
+    """A second made-up key, of no regular pattern, for the pieces-of-a-key tests."""
+    monkeypatch.setenv(m.FRED_API_KEY_ENV, KEY2)
+    return KEY2
+
+
+def _all_lines_and_error(key: str) -> list[str]:
+    """Both pulls' lines and the API frame's own exception message, under ``key``."""
+    texts = [m.pull_fred_rate_path(), m.pull_credit_spread_oas()]
+    with pytest.raises(Exception) as caught:
+        m._fred_api_frame("EFFR", key)
+    return texts + [str(caught.value), repr(caught.value.args)]
+
+
+@pytest.mark.parametrize("left", [4, 7, 8, 12, 31])
+def test_an_api_error_message_cut_to_length_keeps_no_piece_of_the_key(wire, tmp_path, keyed2,
+                                                                      left):
+    """THE REVIEW'S FINDING. The API's error_message is cut to 160 characters for the line.
+    Cut first and redacted after, a key that straddles the cut lost its tail and the whole-key
+    redaction no longer saw it: '... api key 3f9a1c7e' reached both lines and the exception.
+    Here the cut falls ``left`` characters into the key; no 4-character run of it survives."""
+    lead = "x" * (m.FRED_API_ERROR_CHARS - len(" the api key ") - left)
+    said = f"{lead} the api key {KEY2} is not registered"
+    assert said.index(KEY2) == m.FRED_API_ERROR_CHARS - left          # the cut is where meant
+    body = json.dumps({"error_code": 400, "error_message": said}).encode()
+    wire(api={sid: _raiser(lambda url: _http_error(url, 400, "Bad Request", body))
+              for sid in (*SERIES, *m.OAS_SERIES)})
+    texts = _all_lines_and_error(KEY2)
+    assert texts[0].startswith("fred_rate_path: FAILED (FRED API route: HTTP 400: xxxx")
+    for text in texts:
+        assert not _key_pieces(text, KEY2, 4)
+
+
+def test_a_run_of_the_key_inside_a_message_is_redacted(wire, tmp_path, keyed2):
+    """The backstop: a message holding only PART of the key (12 of its characters) — which a
+    whole-key redaction cannot see — is redacted too."""
+    body = json.dumps({"error_code": 400,
+                       "error_message": f"Bad Request. Key {KEY2[5:17]}… is not valid."}).encode()
+    wire(api={sid: _raiser(lambda url: _http_error(url, 400, "Bad Request", body))
+              for sid in (*SERIES, *m.OAS_SERIES)})
+    texts = _all_lines_and_error(KEY2)
+    assert "Bad Request. Key <redacted>" in texts[0], texts[0]
+    for text in texts:
+        assert not _key_pieces(text, KEY2, 8)
+
+
+@pytest.mark.parametrize("lead", ["", "n=", "x" * 16], ids=["key", "key_after_2", "key_after_16"])
+def test_a_key_inside_count_never_reaches_a_line(wire, tmp_path, keyed2, lead):
+    """The count is quoted, cut to 20 characters, when it is not an integer: it was cut
+    first and 20 characters of a key in it reached both lines."""
+    body = json.dumps({"count": lead + KEY2, "observations": []}).encode()
+    wire(api={sid: body for sid in (*SERIES, *m.OAS_SERIES)})
+    texts = _all_lines_and_error(KEY2)
+    assert "the API body carries no observation count and list" in texts[0], texts[0]
+    for text in texts:
+        assert not _key_pieces(text, KEY2, 4)
+
+
+@pytest.mark.parametrize("where", ["date", "value"])
+@pytest.mark.parametrize("lead", ["", "x" * 16], ids=["key", "key_after_16"])
+def test_a_key_inside_an_observation_never_reaches_a_line(wire, tmp_path, keyed2, where, lead):
+    """An observation's date or value is quoted, cut to 20 characters, when it is not a date
+    or a finite number (_fred_observations_frame)."""
+    row = (lead + KEY2, "3.89") if where == "date" else ("2026-11-27", lead + KEY2)
+    wire(api={sid: _api([row]) for sid in (*SERIES, *m.OAS_SERIES)})
+    texts = _all_lines_and_error(KEY2)
+    assert ("is not a YYYY-MM-DD date" if where == "date" else "not a finite number") in texts[0]
+    for text in texts:
+        assert not _key_pieces(text, KEY2, 4)
+
+
+def test_the_daily_run_never_prints_or_logs_the_key(wire, tmp_path, keyed, capsys, caplog):
+    """main() — what the launchd entry runs — with the key set and every host faked: FRED's
+    API and the Wayback capture served, every other host refused, no socket. The FRED lines
+    report the API route, and the key is in no printed line, no stderr and no log record (the
+    review planted print(url) and logging.warning(url) in the API fetch: nothing caught them)."""
+    edge = wire(refuse_csv=True)
+    m.main(["--out-dir", str(tmp_path / "run")])
+    out, err = capsys.readouterr()
+    assert "[T136-D] fred_rate_path: archived 9 rows" in out
+    assert "live tail via the FRED API route]" in out
+    assert len(edge.api_requests()) == len(SERIES) + len(m.OAS_SERIES)
+    for text in (out, err, caplog.text):
+        assert KEY not in text and not _key_pieces(text, KEY, 8)
+
+
+@pytest.mark.parametrize("served", [
+    lambda q: _api(API_ROWS, 0, int(q["limit"])),                      # ignores `offset`
+    lambda q: _api([("2026-11-25", "3.88"), ("2026-11-24", "3.88")]),  # out of order
+    lambda q: _api([("2026-11-24", "3.88"), ("2026-11-24", "3.89")]),  # one date twice
+], ids=["page_served_twice", "out_of_order", "duplicate_date"])
+def test_dates_that_do_not_ascend_fail_the_series_and_write_nothing(wire, tmp_path, keyed,
+                                                                   monkeypatch, served):
+    """THE REVIEW'S PAGING FINDING. With two rows a page, a server that ignores `offset`
+    served page 1 twice: 2 + 2 matched the count of 4, the pull said 'archived', one row was
+    lost and _append de-duplicated the rest away. The request sorts ascending, so the dates
+    must ascend strictly within a page and from one page to the next."""
+    monkeypatch.setattr(m, "FRED_API_PAGE_LIMIT", 2)
+    wire(api={"EFFR": served})
+    line = m.pull_fred_rate_path()
+    assert line.startswith("fred_rate_path: FAILED (FRED API route: ValueError: EFFR: the API's "
+                           "dates do not ascend ('2026-11-2"), line
+    assert not (tmp_path / "fred_rate_path.parquet").exists()
