@@ -212,6 +212,9 @@
 - **Class `_RequestBudget`**: A request cap and a wall-clock deadline (time.monotonic()) shared by one run's
   - `def take()`
 - **Class `_SeriesResult`**: No docstring
+- **Class `FredApiError`**: A failed request on the FRED API route. Its message is redacted at construction:
+- **Class `_RefuseRedirect`**: Follow no redirect on the API route: urllib would send the key on to the target.
+  - `def redirect_request()`
 - **Class `_IndexDay`**: One business day's daily index as read: the rows of the asked forms (None when no
   - `def note()`
   - `def all_missing()`: Every source answered definitively that SEC does not have the file.
