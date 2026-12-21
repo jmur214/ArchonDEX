@@ -40,6 +40,21 @@ then LOW. Within each severity, list newest at the top.
 - Blast radius: no trade and no account value. The rate path read each morning stops at DFEDTARU 2026-12-18 / EFFR 2026-12-17, so rate forecasts wait to settle and the analysts read an older path; the laptop's credit-spread archive stops at 2026-12-16. Recoverable: the next working pull brings the days back.
 - Status: OPEN (T-452). The API path is the fix; the cloud half needs the key in the three paper job definitions (the user's yes). No attempt to get round FRED's block. Code half MERGED `9c6a37c2` (2026-12-21): the laptop reads the API from its 17:30 run; the cloud keeps failing until the key is a job secret.
 
+### [HIGH] `scripts/deploy_paper_cloud_trigger.sh` would black out the live paper fleet if run as documented (director, 2026-12-21; found by the T-452 builder, confirmed by its reviewer by execution)
+- Engine: paper deploy tooling — `scripts/deploy_paper_cloud_trigger.sh` (about lines 57-77, 125-127, 160-180, 209).
+- Description: it PUTs a one-ARN exec-role secret policy (revoking the offense-sso, btc-sleeve, AI-model and FRED grants, so every account fails at task start), PUTs the scheduler submit policy blind (revoking three accounts' jobdefs), overwrites the Alpaca paper secret from `.env` by default (`DO_SECRET`), rewrites account 1's alarms and writes State onto its live schedule. The execution manual listed it as PAPER CLOUD LOOP step 3.
+- Blast radius: none so far (not run against the live fleet since the fleet grew). One run = all three accounts down until repaired.
+- Status: OPEN. A CAUTION now stands in the manual (T-452). Fix: make it refuse when live grants exceed what it renders (the provisioner's union pattern), default `DO_SECRET` off, never write State. Paper-path tooling: propose-first.
+
+### [MEDIUM] The paper drift gate cannot see every lost grant or every template gap (director, 2026-12-21; T-452 review)
+- Engine: `scripts/diff_live_paper_infra.py` (the grant check about line 120; `binding()`), `infra/paper_cloud/job_definition.json`.
+- Description: the exec-role grant check is a substring match, so losing the offense-sso or btc-sleeve Alpaca grant is invisible while account 1's matches `archondex/alpaca-paper-`; `binding()` strips a secret ARN's suffix heuristically; the jobdef check compares `secrets` only, and account 1's template still carries `retryStrategy` attempts 1 where live has 2 plus `evaluateOnExit` (T-350e), so a template deploy would revert it unseen.
+- Status: OPEN. Fix: check each fired revision's bound ARNs against the exec role with the redeploy tool's `policy_grants_secret`; write the retry strategy back to the template.
+
+### [LOW] Two smaller paper-tooling hazards (director, 2026-12-21; T-452 review)
+- `provision_paper_fleet.py::extend_scheduler_submit_policy` reads the live policy as `[]` on ANY error, then PUTs a document that drops cloud-day, btc-sleeve and the queue (only the full provisioner reaches it; the runbook forbids that for redeploys). Fix: the NoSuchEntity-only fallback the exec-role union now has.
+- `redeploy_one_account.py` writes fixed `/tmp/_redeploy_jd.json` and `/tmp/_redeploy_sched.json`; two concurrent runs collide. Fix: a temp dir per run.
+
 ### [MEDIUM] The macro loader can print the FRED key: a failed request's text carries the full URL, and the fallback serves the old cache with only a printed note (director, 2026-12-21; found by the T-452 builder, the code read by the director)
 - Engine: data — `engines/data_manager/macro_data.py::MacroDataManager.fetch_series` (the `except` at about line 265, `_log(f"FRED fetch failed for {series_id} ({exc!s}); ...")`).
 - Description: on a connection failure the `requests` error text holds the request URL, query string and `api_key=` included; the builder reproduced it with a fake key against a closed local port. The same branch then returns the stale cache, announced only by that printed line.
