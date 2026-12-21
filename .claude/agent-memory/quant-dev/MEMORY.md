@@ -10,7 +10,7 @@
 - [T-387 cutover era_tr writer](project_t387_cutover_era_tr_writer_2026_11_12.md) — (a′) in tr_writer, byte-identical to v4 (2cee41ef…); parquet-from-text [us]; label inheritance; k≈1 hides the splice rail.
 - [Report a check at its actual scope](feedback_report_the_checks_actual_scope_2026_11_12.md) — "post-seam identical" overclaimed a from-seam+14 check; record digest recipes or cite the committed manifest.
 - [Probe plugin for hidden test deps + clip fingerprints](feedback_probe_plugin_and_clip_fingerprints_2026_11_12.md) — pytest probe finds path-takers; a median clip reads max/median == bound EXACTLY; worktree governor copy; registry-check scope.
-- [Reversion harness + worktree bash refusals](feedback_reversion_harness_and_worktree_bash_2026_11_12.md) — mutate-run-restore, print the first E-line; revert writers in a git-archive copy; a CLI lock must isolate its class; split git calls.
+- [Reversion harness + worktree bash refusals](feedback_reversion_harness_and_worktree_bash_2026_11_12.md) — mutate-run-restore, print the first E-line; run with -B (stale .pyc!); git-archive copy; isolate the class.
 - [Daily run writes under its root](project_daily_run_writes_under_root_2026_11_19.md) — 5 writers threaded (c753a3a); module-ROOT readers left; news_panel hard-coded .env + mirror json NameError; stubs that skip steps 7/8.
 - [T-391 honest-N: what the 231/267 contain + standalone gap](project_t391_honest_n_standalone_trials_2026_11_12.md) — 267 is an N_eff; three disjoint populations; ruling 9.2 gates R3; branch unmerged.
 - [Stooq transient blocks + yfinance quirks](reference_stooq_transient_blocks_and_yf_quirks.md) — 4,517 one-dividend reverting blocks fool ex-date probes; widening the window backfired; yf empty dividends for delisted; processed-read lock marker.
@@ -34,6 +34,6 @@
 - [Prove no model input changed](feedback_prove_no_model_input_changed_2026_12_15.md) — audit hook + both-trees prompt diff + canary; exit-code-only locks can be vacuous; docs can pin a defect.
 - [FRED CSV blocked; the keyed API](reference_fred_api_and_csv_block_2026_12_21.md) — fredgraph.csv 403 for scripts since 12-18; API values identical; "." / count / 100k; key-in-query leaks.
 - [T-452 FRED API route](project_t452_fred_api_route_2026_12_21.md) — key picks route; redact BEFORE cut; caplog.text in teardown is teardown-only; plant leaks per channel.
-- [T-452 deploy half: FRED as a jobdef secret](project_t452_fred_secret_deploy_2026_12_21.md) — branch bbb02450 unmerged; template-ahead = NOT YET DEPLOYED; acct-1 template + deploy script hazards unfixed.
+- [T-452 deploy half: FRED as a jobdef secret](project_t452_fred_secret_deploy_2026_12_21.md) — unmerged (fixes 9c67f91d); canary offense-sso; fired-revision refusal; acct-1 template + deploy script hazards unfixed.
 - [AWS Batch jobdef + CLI quirks](reference_aws_batch_jobdef_and_cli_quirks_2026_12_21.md) — Batch reorders env/lowercases actions; file:///dev/stdin; no GetSecretValue; fake subprocess.run, real creds here.
 - [T-436 void forecasts](project_t436_void_forecasts_2026_12_15.md) — `is_closed` not `resolvable`; prices before evidence; desk matches CIK; a rightful skip is not `n_skipped`; rehearse the next run.
