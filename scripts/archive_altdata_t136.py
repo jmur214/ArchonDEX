@@ -52,6 +52,7 @@ from __future__ import annotations
 import argparse
 import io
 import json
+import os
 import re
 import sys
 import threading
@@ -61,7 +62,7 @@ from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, quote_plus, urlencode, urlparse
 
 import numpy as np
 import pandas as pd
@@ -94,7 +95,13 @@ UA = {"User-Agent": "ArchonDEX-research/1.0"}
 # Why urllib's default rather than another served name: it is what the client is, it names
 # neither the project nor the owner, and it is what every `pandas.read_csv(<FRED url>)`
 # sends. Exact host only: a Wayback URL that embeds a FRED URL is not FRED.
+# T-452 (2026-12-21): from the afternoon of 2026-12-18 FRED's CDN answers 403 Access Denied
+# to EVERY scripted request for fredgraph.csv — this name and curl alike, from the laptop and
+# from AWS. No other name or header is tried against that: it would be evading FRED's block.
+# The two FRED pulls read FRED's official API instead when the key is set (see the T-452
+# block below); its host gets this same name — what the client is.
 FRED_HOST = "fred.stlouisfed.org"
+FRED_API_HOST = "api.stlouisfed.org"
 FRED_UA = {"User-Agent": f"Python-urllib/{urllib.request.__version__}"}
 SNAP_DATE = pd.Timestamp.now().strftime("%Y-%m-%d")
 
@@ -117,15 +124,15 @@ def _is_sec_host(url: str) -> bool:
 
 
 def _is_fred_host(url: str) -> bool:
-    from urllib.parse import urlparse
-    return (urlparse(url).hostname or "").lower() == FRED_HOST
+    """FRED's site or its API (T-452), by exact host."""
+    return (urlparse(url).hostname or "").lower() in (FRED_HOST, FRED_API_HOST)
 
 
 def _headers_for(url: str) -> dict:
-    """SEC hosts get the declared-contact UA their fair-access policy requires; FRED gets
-    urllib's own client name (its edge refuses names shaped like the generic one — see
-    FRED_UA); every other host gets the generic client name. Never send the contact address
-    anywhere else."""
+    """SEC hosts get the declared-contact UA their fair-access policy requires; FRED (site
+    and API) gets urllib's own client name (its edge refused names shaped like the generic
+    one — see FRED_UA); every other host gets the generic client name. Never send the contact
+    address anywhere else."""
     if _is_sec_host(url):
         return SEC_UA
     return FRED_UA if _is_fred_host(url) else UA
@@ -1312,8 +1319,9 @@ def _resolve_polymarket() -> str:
 # once liquidity appears). Paired with the FRED resolution series (the realized
 # target range + effective rate the markets settle against).
 KXFED_SERIES = "KXFED"
-# FRED keyless CSV (fredgraph.csv?id=): the resolution series. DFEDTARL/U = the
-# realized target-range lower/upper bound; EFFR = the effective fed funds rate.
+# The resolution series, from FRED (its API when FRED_API_KEY is set, else the keyless
+# fredgraph.csv?id= — T-452). DFEDTARL/U = the realized target-range lower/upper bound;
+# EFFR = the effective fed funds rate.
 FRED_RATE_SERIES = ["DFEDTARL", "DFEDTARU", "EFFR"]
 
 
@@ -1408,20 +1416,32 @@ def _fred_series_frame(sid: str, blob: bytes) -> pd.DataFrame:
     if odd:
         raise ValueError(f"{sid}: a row that is not one date and one value "
                          f"({','.join(odd[0])[:40]!r})")
-    df = pd.DataFrame(rows, columns=["observation_date", "value"], dtype="str")
+    return _fred_observations_frame(
+        sid, pd.DataFrame(rows, columns=["observation_date", "value"], dtype="str"))
+
+
+def _fred_observations_frame(sid: str, df: pd.DataFrame,
+                             key: str | None = None) -> pd.DataFrame:
+    """(series, observation_date, value) from one series' TEXT rows (observation_date,
+    value): the checks BOTH routes share (T-452), so the API route writes what the CSV route
+    wrote — the same columns, dtypes, dates and blanks. RAISES unless every row's date is a
+    real YYYY-MM-DD date (on every row, not only on those that survive the blank filter),
+    every value is a finite number or blank / "." (FRED's no-print day; "." is the API's
+    marker; those rows are dropped), and at least one observation is left. A served date or
+    value quoted in a message is redacted against ``key`` BEFORE it is cut (_fred_snip)."""
     dates = df["observation_date"]
     real = dates.str.fullmatch(r"\d{4}-\d{2}-\d{2}") & pd.to_datetime(
         dates, errors="coerce", format="%Y-%m-%d").notna()
     if not real.all():
         raise ValueError(f"{sid}: an observation whose date is not a YYYY-MM-DD date "
-                         f"({dates[~real].iloc[0][:20]!r})")
+                         f"({_fred_snip(dates[~real].iloc[0], key)})")
     raw = df["value"].str.strip()
     blank = raw.isin(["", "."])             # FRED leaves the value blank on a no-print day
     value = pd.to_numeric(raw.where(~blank), errors="coerce")
     bad = ~blank & ~np.isfinite(value.to_numpy(dtype="float64", na_value=np.nan))
     if bad.any():
         raise ValueError(f"{sid}: a value that is not a finite number "
-                         f"({raw[bad].iloc[0][:20]!r} on {dates[bad].iloc[0]})")
+                         f"({_fred_snip(raw[bad].iloc[0], key)} on {dates[bad].iloc[0]})")
     df["value"] = value.astype("float64")
     df = df[~blank].copy()
     if df.empty:
@@ -1430,19 +1450,237 @@ def _fred_series_frame(sid: str, blob: bytes) -> pd.DataFrame:
     return df
 
 
+# --- T-452 (2026-12-21): FRED's official API, when the key is set ---------------------------- #
+# From the afternoon of 2026-12-18 FRED's CDN answers 403 Access Denied to every scripted
+# request for fredgraph.csv (see FRED_UA); its official API answers with the project's key. So
+# both live FRED pulls — the rate path and the credit_oas live tail — read the API when
+# FRED_API_KEY is in the environment, and the keyless CSV when it is not. The key alone picks
+# the route: neither route falls back to the other, and a failure line names its route.
+#   * The key comes from the environment only. On the laptop the `__main__` block loads the
+#     repo's .env (core/env.py: never on import, never over a variable already set). The
+#     cloud pulse calls these functions in a job whose environment does not carry the key
+#     (adding it is the owner's decision), so it stays on the CSV route — failing, visibly.
+#   * The key goes to FRED_API_HOST only, over https, and no redirect is followed (urllib
+#     would carry the query string, and so the key, to the redirect's target). It is never
+#     printed, logged or stored: every message from the API route is redacted
+#     (_fred_redact), and the request's own error — whose attributes hold the URL — is not
+#     chained to the one raised. Anything the API served (an error_message, a count, a date,
+#     a value) is redacted BEFORE it is cut to length (_fred_snip): a cut first can leave a
+#     piece of the key that a whole-key redaction no longer recognises (review, 2026-12-21).
+#     As a backstop, any run of _FRED_KEY_RUN_MIN or more of the key's consecutive characters
+#     is redacted, and each pull's whole line passes _fred_redact once more on the way out.
+#   * The rows are the CSV route's: (series, observation_date, value) through the same checks
+#     (_fred_observations_frame); "." (the API's no-print marker) is dropped as a blank was.
+#     The API's realtime_start / realtime_end are not kept: the archive keeps no vintages
+#     (one value per series and date — the newest, as fredgraph.csv served it).
+#   * Paging: the API serves at most 100,000 observations a request. The longest series here
+#     is EFFR, daily from 2000-07-03 (6,642 rows on 2026-12-17), so each series is one page;
+#     the loop pages anyway, and a series served short of the API's own `count` FAILS.
+FRED_API_URL = f"https://{FRED_API_HOST}/fred/series/observations"
+FRED_API_KEY_ENV = "FRED_API_KEY"
+FRED_API_PAGE_LIMIT = 100_000           # the API's maximum `limit`
+FRED_API_MAX_PAGES = 5                  # beyond 500,000 rows a series FAILS, never truncates
+FRED_API_TIMEOUT_S = 60                 # per request, as the CSV route's
+FRED_API_ERROR_CHARS = 160              # of the API's own error_message, in a report line
+FRED_ROUTE_API = "FRED API route"
+FRED_ROUTE_CSV = f"keyless CSV route, no {FRED_API_KEY_ENV}"
+FRED_SNIP_CHARS = 20                    # of a served count, date or value, in a message
+_REDACTED = "<redacted>"
+_API_KEY_PARAM = re.compile(r"(api_key=)[^&\s'\"<>]*")
+_FRED_KEY_RUN_MIN = 8                   # a run of this many of the key's characters is redacted
+
+
+class FredApiError(OSError):
+    """A failed request on the FRED API route. Its message is redacted at construction:
+    it never carries the key or the request URL."""
+
+
+def _fred_api_key() -> str | None:
+    """FRED_API_KEY from the environment, or None when it is unset or blank."""
+    return os.environ.get(FRED_API_KEY_ENV, "").strip() or None
+
+
+def _fred_route(key: str | None) -> str:
+    return FRED_ROUTE_API if key else FRED_ROUTE_CSV
+
+
+def _fred_key_runs(key: str) -> re.Pattern[str]:
+    """Every run of _FRED_KEY_RUN_MIN or more consecutive characters of ``key`` (the whole key
+    when it is shorter), longest first, case-insensitively — one pass, so a replacement is
+    never scanned again."""
+    n = len(key)
+    shortest = min(_FRED_KEY_RUN_MIN, n)
+    runs = sorted({key[i:j] for i in range(n) for j in range(i + shortest, n + 1)},
+                  key=len, reverse=True)
+    return re.compile("|".join(map(re.escape, runs)), re.IGNORECASE)
+
+
+def _fred_redact(text: str, key: str | None) -> str:
+    """``text`` with the key (as written and URL-encoded either way), any run of
+    _FRED_KEY_RUN_MIN or more of its consecutive characters, and any ``api_key=`` value
+    replaced by <redacted>. Redact BEFORE cutting a text to length, never after."""
+    if key:
+        for form in {key, quote(key, safe=""), quote_plus(key)}:
+            text = text.replace(form, _REDACTED)
+        text = _fred_key_runs(key).sub(_REDACTED, text)
+    return _API_KEY_PARAM.sub(rf"\g<1>{_REDACTED}", text)
+
+
+def _fred_snip(value: object, key: str | None, chars: int = FRED_SNIP_CHARS) -> str:
+    """A served value quoted in a message: redacted first, then cut to ``chars``, then repr."""
+    return repr(_fred_redact(str(value), key)[:chars])
+
+
+def _fred_failure(e: BaseException, key: str | None) -> str:
+    """'<route>: <error>' for a report line, redacted."""
+    what = str(e) if isinstance(e, FredApiError) else f"{type(e).__name__}: {e}"
+    return _fred_redact(f"{_fred_route(key)}: {what}", key)
+
+
+class _RefuseRedirect(urllib.request.HTTPRedirectHandler):
+    """Follow no redirect on the API route: urllib would send the key on to the target."""
+
+    def redirect_request(self, req: urllib.request.Request, fp: object, code: int, msg: str,
+                         headers: object, newurl: str) -> urllib.request.Request | None:
+        try:
+            fp.close()                                     # type: ignore[attr-defined]
+        except Exception:
+            pass
+        raise FredApiError(f"HTTP {code}: refused a redirect (to host "
+                           f"{urlparse(newurl).hostname!r}); the key goes to "
+                           f"{FRED_API_HOST} only")
+
+
+def _fred_api_error_detail(body: bytes, key: str | None) -> str:
+    """': <the API's error_message>' from an HTTP error's JSON body — redacted, THEN cut to
+    FRED_API_ERROR_CHARS — else a fixed label."""
+    try:
+        doc = json.loads(body.decode("utf-8", "replace"))
+        said = doc.get("error_message") if isinstance(doc, dict) else None
+    except ValueError:
+        said = None
+    if said:
+        return ": " + _fred_redact(" ".join(str(said).split()), key)[:FRED_API_ERROR_CHARS]
+    return ": a body that is not FRED's JSON error" if body.strip() else ""
+
+
+def _fred_api_get(url: str, key: str, timeout: float) -> bytes:
+    """GET one API URL — it carries the key — from FRED_API_HOST over https, following no
+    redirect. Every failure is raised as a FredApiError with a redacted message, raised
+    outside the handler so the original error (its attributes hold the URL) is not chained."""
+    parts = urlparse(url)
+    if parts.scheme != "https" or (parts.hostname or "").lower() != FRED_API_HOST:
+        raise FredApiError(_fred_redact(f"not an https {FRED_API_HOST} URL (host "
+                                        f"{parts.hostname!r})", key))
+    from urllib.error import HTTPError
+    opener = urllib.request.build_opener(_RefuseRedirect())
+    failure: str
+    try:
+        with opener.open(urllib.request.Request(url, headers=_headers_for(url)),
+                         timeout=timeout) as resp:
+            return resp.read()
+    except FredApiError as e:
+        failure = str(e)
+    except HTTPError as e:
+        failure = f"HTTP {e.code}{_fred_api_error_detail(_error_body(e), key)}"
+    except Exception as e:
+        failure = f"{type(e).__name__}: {e}"
+    raise FredApiError(_fred_redact(failure, key))
+
+
+def _fred_api_url(sid: str, key: str, offset: int) -> str:
+    """One page's observations request. It carries the key: never print it."""
+    return f"{FRED_API_URL}?" + urlencode({
+        "series_id": sid, "api_key": key, "file_type": "json", "sort_order": "asc",
+        "limit": FRED_API_PAGE_LIMIT, "offset": offset})
+
+
+def _fred_api_page(sid: str, blob: bytes, key: str | None) -> tuple[int, list[str], list[str]]:
+    """(the API's `count` — the series' observations in all — and this page's dates and
+    values, as text). RAISES ValueError unless the body is the API's JSON: an object with a
+    non-negative integer `count` and an `observations` list of objects, each with a text
+    `date` and a text `value`. The dates and values are judged by _fred_observations_frame."""
+    doc = json.loads(blob.decode("utf-8-sig"))       # not text or not JSON -> ValueError
+    if not isinstance(doc, dict):
+        raise ValueError(f"{sid}: the API body is a JSON {type(doc).__name__}, not an object")
+    count, obs = doc.get("count"), doc.get("observations")
+    if type(count) is not int or count < 0 or not isinstance(obs, list):
+        raise ValueError(f"{sid}: the API body carries no observation count and list "
+                         f"(count {_fred_snip(count, key)})")
+    if not all(isinstance(o, dict) and isinstance(o.get("date"), str)
+               and isinstance(o.get("value"), str) for o in obs):
+        raise ValueError(f"{sid}: an API observation without a text date and a text value")
+    return count, [o["date"] for o in obs], [o["value"] for o in obs]
+
+
+def _fred_api_ascending(sid: str, before: str | None, page_dates: list[str],
+                        key: str | None) -> None:
+    """RAISES unless ``page_dates`` ascend strictly, and start strictly after ``before`` (the
+    previous page's last date). The request sorts ascending, so a repeated page (a server
+    that ignores `offset`) or a duplicated date is a fault: the count would still add up, and
+    _append's de-duplication would hide the row it cost. ISO dates order as text; a date that
+    is not one fails here or in _fred_observations_frame."""
+    seq = np.asarray(([before] if before is not None else []) + page_dates, dtype=object)
+    if len(seq) < 2:
+        return
+    back = np.flatnonzero(seq[1:] <= seq[:-1])
+    if back.size:
+        i = int(back[0]) + 1
+        raise ValueError(f"{sid}: the API's dates do not ascend ({_fred_snip(seq[i - 1], key)} "
+                         f"then {_fred_snip(seq[i], key)}) — a repeated or out-of-order page")
+
+
+def _fred_api_frame(sid: str, key: str) -> pd.DataFrame:
+    """One series from FRED's API in the CSV route's frame, paged (FRED_API_PAGE_LIMIT a
+    request, at most FRED_API_MAX_PAGES). RAISES unless the API served every observation its
+    `count` names, under one count throughout, in strictly ascending date order."""
+    dates: list[str] = []
+    values: list[str] = []
+    count: int | None = None
+    for _ in range(FRED_API_MAX_PAGES):
+        body = _fred_api_get(_fred_api_url(sid, key, len(dates)), key, FRED_API_TIMEOUT_S)
+        n, page_dates, page_values = _fred_api_page(sid, body, key)
+        if count is not None and n != count:
+            raise ValueError(f"{sid}: the API's observation count changed between pages "
+                             f"({count} -> {n})")
+        _fred_api_ascending(sid, dates[-1] if dates else None, page_dates, key)
+        count = n
+        dates += page_dates
+        values += page_values
+        if len(dates) >= count or not page_dates:
+            break
+    if len(dates) != count:
+        raise ValueError(f"{sid}: the API served {len(dates)} of the {count} observations it "
+                         f"counts — the series is not whole")
+    return _fred_observations_frame(
+        sid, pd.DataFrame({"observation_date": dates, "value": values}, dtype="str"), key)
+
+
+def _fred_live_frame(sid: str, key: str | None) -> pd.DataFrame:
+    """One series' live rows: from FRED's API when ``key`` is given, else from the keyless
+    fredgraph.csv. One route per call; neither falls back to the other."""
+    if key:
+        return _fred_api_frame(sid, key)
+    return _fred_series_frame(sid, _get(f"https://{FRED_HOST}/graph/fredgraph.csv?id={sid}",
+                                        timeout=60))
+
+
 def pull_fred_rate_path() -> str:
     """The FRED resolution series (DFEDTARL/U + EFFR) — what the KXFED markets
-    settle against. Keyless fredgraph.csv; long-form (series, observation_date,
-    value), deduped so it re-fetches the full history idempotently each run.
+    settle against. From FRED's API when FRED_API_KEY is set, else the keyless
+    fredgraph.csv (T-452); long-form (series, observation_date, value), deduped so it
+    re-fetches the full history idempotently each run. The line names the route.
 
-    All or nothing: every series must come back usable (``_fred_series_frame``) or the
-    line says FAILED and the file is not touched. One attempt per series — see FRED_UA for
-    why a retry or a longer timeout is not the remedy for the 2026-11 timeouts."""
+    All or nothing: every series must come back usable (``_fred_observations_frame``) or
+    the line says FAILED and the file is not touched. One attempt per series — see FRED_UA
+    for why a retry or a longer timeout is not the remedy for the 2026-11 timeouts."""
+    key = _fred_api_key()
+    return _fred_redact(_pull_fred_rate_path(key), key)     # the whole line, on the way out
+
+
+def _pull_fred_rate_path(key: str | None) -> str:
     try:
-        frames = []
-        for sid in FRED_RATE_SERIES:
-            url = f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={sid}"
-            frames.append(_fred_series_frame(sid, _get(url, timeout=60)))
+        frames = [_fred_live_frame(sid, key) for sid in FRED_RATE_SERIES]
         if not frames:
             return "fred_rate_path: FAILED (no series listed)"
         allf = pd.concat(frames, ignore_index=True)
@@ -1450,9 +1688,10 @@ def pull_fred_rate_path() -> str:
                 ["series", "observation_date"])
         last = {s: g["observation_date"].iloc[-1]
                 for s, g in allf.groupby("series")}
-        return f"fred_rate_path: archived {len(allf)} rows for {FRED_RATE_SERIES}; last {last}"
+        return (f"fred_rate_path: archived {len(allf)} rows for {FRED_RATE_SERIES}; "
+                f"last {last}; via the {_fred_route(key)}")
     except Exception as e:
-        return f"fred_rate_path: FAILED ({type(e).__name__}: {e})"
+        return f"fred_rate_path: FAILED ({_fred_failure(e, key)})"
 
 
 # --- T-334: the archive queue (hoard-now; each feed's VALUE accrues with history) --- #
@@ -2542,8 +2781,9 @@ def _oas_held(cur: pd.DataFrame) -> str:
     return f"{len(cur)} obs {cur.observation_date.min()}..{cur.observation_date.max()}"
 
 
-def _pull_one_oas(sid: str) -> tuple[bool, str]:
-    """(ok, '<sid>: …') for one series. The archive is only ever ADDED to. A live row
+def _pull_one_oas(sid: str, key: str | None) -> tuple[bool, str]:
+    """(ok, '<sid>: …') for one series; its live tail from FRED's API when ``key`` is given,
+    else the keyless CSV (T-452). The archive is only ever ADDED to. A live row
     replaces the archived one for its date (FRED's revisions flow in, as before); a Wayback
     row is written only for a date the archive does not hold, so an old snapshot can never
     overwrite a newer value; and a night that brings nothing new does not touch the file.
@@ -2576,10 +2816,9 @@ def _pull_one_oas(sid: str) -> tuple[bool, str]:
             deep_err = f"{type(e).__name__}: {e}"
     # (2) the LIVE rolling tail (keeps the series current going forward)
     try:
-        frames.append(_fred_series_frame(sid, _get(
-            f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={sid}", timeout=60)))
+        frames.append(_fred_live_frame(sid, key))
     except Exception as e:
-        live_err = f"{type(e).__name__}: {e}"
+        live_err = _fred_failure(e, key)                 # names the route; redacted
     frames = [f for f in frames if len(f)]
     if frames:
         _append(pd.concat(frames, ignore_index=True),
@@ -2610,19 +2849,22 @@ def pull_credit_spread_oas() -> str:
     daily. Idempotent — rows are only ever added, so the deep history is preserved.
 
     The line says FAILED (and ends LOUD) when any series' live tail was not fetched or its
-    deep history is missing; ``_daily_rc`` then makes the run exit non-zero. Never raises."""
+    deep history is missing; ``_daily_rc`` then makes the run exit non-zero. Never raises.
+    The live tail's route (T-452: FRED's API when FRED_API_KEY is set) is named in the line."""
+    key = _fred_api_key()
     parts, ok = [], True
     for sid in OAS_SERIES:
         try:
-            good, part = _pull_one_oas(sid)
+            good, part = _pull_one_oas(sid, key)
         except Exception as e:
-            good, part = False, f"{sid}: FAILED ({type(e).__name__}: {e})"
+            good, part = False, _fred_redact(f"{sid}: FAILED ({type(e).__name__}: {e})", key)
         ok = ok and good
         parts.append(part)
-    tail = "  [deep history from archived snapshots; FRED live serves ~3yr only]"
-    if ok:
-        return "credit_oas: " + " | ".join(parts) + tail
-    return "credit_oas: FAILED — " + " | ".join(parts) + " — LOUD" + tail
+    tail = (f"  [deep history from archived snapshots; FRED live serves ~3yr only; "
+            f"live tail via the {_fred_route(key)}]")
+    line = ("credit_oas: " + " | ".join(parts) + tail if ok
+            else "credit_oas: FAILED — " + " | ".join(parts) + " — LOUD" + tail)
+    return _fred_redact(line, key)                       # the whole line, on the way out
 
 
 def _parse_args(argv: list[str] | None) -> argparse.Namespace:
@@ -2683,4 +2925,9 @@ def _daily_rc(lines: list[str]) -> int:
 
 
 if __name__ == "__main__":
+    # T-452: the FRED pulls read FRED_API_KEY from the environment; on the laptop it lives in
+    # the repo's .env (the launchd wrapper does not source it). Loaded at the process entry
+    # only — never on import, never over a variable already set (core/env.py).
+    from core.env import load_local_env
+    load_local_env()
     sys.exit(main())

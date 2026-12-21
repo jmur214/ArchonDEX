@@ -41,6 +41,7 @@ def _sid(url: str) -> str:
 def out(monkeypatch: pytest.MonkeyPatch, tmp_path):
     monkeypatch.setattr(m, "OUT_DIR", tmp_path)
     monkeypatch.setattr(m.time, "sleep", lambda s: None)
+    monkeypatch.delenv(m.FRED_API_KEY_ENV, raising=False)    # the CSV route (T-452)
     return tmp_path
 
 

@@ -1185,6 +1185,21 @@ aws iam get-role-policy --role-name archondex-paper-scheduler-role \
 #    (local launchd path only; the cloud pulse runs the snapshots, not the resolvers).
 # Privacy: the owner's contact UA goes to sec.gov hosts ONLY; every other host gets
 # "ArchonDEX-research/1.0" (locks: tests/test_archive_altdata_ua_privacy.py).
+#   (Since T-419/T-452 the FRED hosts — fred.stlouisfed.org and api.stlouisfed.org — get
+#   urllib's own client name instead; tests/test_t419_fred_client_name.py.)
+# 2026-12-21 (T-452) — the two FRED pulls (fred_rate_path.parquet, and the live tail of
+#   credit_spread_oas.parquet) read FRED's official API (api.stlouisfed.org/fred/series/
+#   observations) when FRED_API_KEY is in the environment, and the keyless fredgraph.csv
+#   when it is not. FRED's CDN has answered 403 to every scripted fredgraph.csv request
+#   since the afternoon of 2026-12-18, so WITHOUT the key both pulls fail. The script's
+#   __main__ loads the repo's .env (core/env.py: never over a variable already set), so
+#   the laptop's launchd run uses the key; the cloud pulse imports the module and reads
+#   the job's own environment, whose job definitions do NOT carry the key (adding it is
+#   the owner's decision) — so the cloud stays on the CSV route and fails visibly.
+#   Every FRED line names its route: "... via the FRED API route" / "FAILED (FRED API
+#   route: ...)" or "keyless CSV route, no FRED_API_KEY". No fallback between routes. The
+#   key goes to api.stlouisfed.org only (https, no redirect followed) and is redacted
+#   from every line; rows are unchanged ((series, observation_date, value); "." dropped).
 # 2026-11-19 (T-405) — the Kalshi archive selects by SERIES:
 #  - every kalshi_snapshots.parquet row before 2026-11-19 is a KXMVE sports parlay with no
 #    quote (kept, never rewritten); use rows with selector == "series_v1" (+ series_ticker);
