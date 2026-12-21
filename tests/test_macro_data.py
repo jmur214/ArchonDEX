@@ -217,7 +217,7 @@ def test_load_cached_when_missing_returns_empty(mgr):
 # Panel construction
 # ---------------------------------------------------------------------------
 def test_panel_join_and_ffill(mgr):
-    def fake_get(url, params=None, timeout=None):
+    def fake_get(url, params=None, timeout=None, **kwargs):
         sid = params["series_id"]
         if sid == "DGS10":
             return _ok(SAMPLE_OBSERVATIONS_DGS10)
@@ -241,7 +241,7 @@ def test_panel_join_and_ffill(mgr):
 
 
 def test_panel_skips_failed_series(mgr):
-    def fake_get(url, params=None, timeout=None):
+    def fake_get(url, params=None, timeout=None, **kwargs):
         sid = params["series_id"]
         if sid == "DGS10":
             return _ok(SAMPLE_OBSERVATIONS_DGS10)

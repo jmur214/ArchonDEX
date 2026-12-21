@@ -286,6 +286,7 @@ integration test gated behind `UNIVERSE_LIVE_TEST=1`.
   - `def fetch_panel()`: Fetch a wide panel of macro series.
   - `def cache_status()`: Return a DataFrame describing the on-disk cache state.
 - **Function `list_series()`**: Return the curated series registry, optionally filtered by category.
+- **Function `redact_api_key()`**: Return ``text`` with the FRED key removed.
 - **Function `yoy_change()`**: Year-over-year change (default monthly cadence: 12 periods).
 - **Function `credit_quality_slope()`**: HY OAS minus IG OAS — widens before risk-off events.
 - **Function `real_fed_funds()`**: DFF minus 10y breakeven inflation. Rough real-policy-rate proxy.
