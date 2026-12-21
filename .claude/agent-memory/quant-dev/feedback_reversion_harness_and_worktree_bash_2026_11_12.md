@@ -1,6 +1,6 @@
 ---
 name: reversion-harness-and-worktree-bash
-description: How to prove locks by reversion without touching git (mutate-run-restore harness printing the first E-line), and the worktree-isolation bash refusals hit on 2026-11-12
+description: How to prove locks by reversion without touching git (mutate-run-restore harness printing the first E-line, run bytecode-free: a stale .pyc made one mode bite on another lock's tests), and the worktree-isolation bash refusals
 metadata:
   type: feedback
 ---
@@ -38,6 +38,14 @@ T-412 (2026-11-20): `cd <wt> && python3 - <<EOF` that WRITES a file outside the 
 harness) was refused; a plain `cp <wt file> <scratch file>` and the Edit tool on scratch files were fine.
 A harness mode can be VACUOUS when two independent guards protect the same property (removing one
 `continue` changed nothing because the verdict was already in the OK set) — re-aim it at the other guard.
+
+**Run the harness bytecode-FREE: `python -B` + `PYTHONDONTWRITEBYTECODE=1`, in a fresh copy (T-452
+review, 2026-12-21).** CPython validates a `.pyc` by the source's mtime in WHOLE SECONDS plus its size.
+Two mutations of the same file that change its length equally (dropping `"Condition", ` vs
+`"NotAction", `, 13 chars each), written within one second, make the second run reuse the FIRST
+mutation's bytecode. Mode F4f "bit", but on F4d's tests. Same-length swaps (`> 1` → `> 2`) are at
+risk too. The tell: a mode fails tests that belong to a DIFFERENT lock. List which tests failed per
+mode, never only the count.
 
 **A CLI-level lock must ISOLATE its class (T-392b, 2026-11-12):** a reversion of the new `--check` gate
 (exit on `changes_file` only) was NOT CAUGHT at first — the planted anchor held only the pairs row, so the

@@ -15,6 +15,11 @@ log line still reads success. This has now bitten three separate resources:
     default restored, which is the shape of the July silent outage)
   * the job-role S3 policy        — each new state prefix must be granted
     EXPLICITLY or every push is silently AccessDenied
+  * the jobdef `secrets` blocks   — the ANTHROPIC key once lived only on a live
+    revision (a template deploy = a silent LLM blackout); since T-452 the FRED key
+    is bound on every account. Compared BOTH ways against the templates: a binding
+    the template renders and live lacks is "not yet deployed"; a binding live
+    carries and the template does not is a hand-fix never written back.
 
 Memory is not a control. This is.
 
@@ -27,12 +32,28 @@ import json
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
 
 PROFILE, REGION = "archondex", "us-east-1"
 ACCOUNT = "407539788432"
 BUCKET = f"archondex-results-{ACCOUNT}"
 EXEC_ROLE, JOB_ROLE = "archondex-paper-exec-role", "archondex-paper-job-role"
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+from scripts import provision_paper_fleet as fleet  # noqa: E402  (the SAME render it writes)
+
+# Every secret the exec role must be able to read (substring of the granted ARN).
+REQUIRED_EXEC_GRANTS = ["archondex/alpaca-paper-", "archondex/anthropic-api",
+                        "archondex/fred-api"]
+# Account 1 predates the fleet naming: jobdef cloud-day, schedule archondex-paper-daily,
+# rendered from infra/paper_cloud/job_definition.json by deploy_paper_cloud_trigger.sh.
+ACCOUNT_1, ACCOUNT_1_SCHEDULE = "cloud-day", "archondex-paper-daily"
+# job_definition.json's secret placeholders → the Secrets Manager NAME each resolves
+# to (mirrors deploy_paper_cloud_trigger.sh). An unmapped placeholder is a finding.
+ACCOUNT_1_PLACEHOLDERS = {"__SECRET_ARN__": "archondex/alpaca-paper",
+                          "__ANTHROPIC_SECRET_ARN__": "archondex/anthropic-api",
+                          "__FRED_SECRET_ARN__": fleet.FRED_SECRET}
 
 # Every schedule that must carry the July lessons: revision-PINNED jobdef ARN,
 # a DLQ, and a fast-fail retry policy.
@@ -96,18 +117,146 @@ def check_exec_role(findings) -> None:
         arns += [res] if isinstance(res, str) else list(res)
     for a in sorted(arns):
         print(f"  grant  {a.split(':secret:')[-1]}")
-    required = ["archondex/alpaca-paper-", "archondex/anthropic-api"]
-    for need in required:
+    for need in REQUIRED_EXEC_GRANTS:
         if not any(need in a for a in arns):
             _report(findings, "exec-role policy", f"MISSING a grant matching {need!r}")
+
+
+# --------------------------------------------------------------------------- #
+# jobdef secrets: template vs the LIVE revision each schedule fires
+# --------------------------------------------------------------------------- #
+
+def _synthetic_arn(secret_name: str) -> str:
+    """A stand-in ARN for a template render: the real shape, a fixed suffix."""
+    return f"arn:aws:secretsmanager:{REGION}:{ACCOUNT}:secret:{secret_name}-XXXXXX"
+
+
+def binding(value_from: str) -> str:
+    """`<secret NAME>:<json key>:<stage>:<version>` — the valueFrom with the ARN prefix
+    and the secret's random 6-character suffix dropped, so a template render and a
+    live revision compare on WHAT they bind, not on which ARN string spells it."""
+    if ":secret:" not in value_from:
+        return value_from
+    name_sfx, _, rest = value_from.split(":secret:", 1)[1].partition(":")
+    if len(name_sfx) > 7 and name_sfx[-7] == "-":
+        name_sfx = name_sfx[:-7]
+    return f"{name_sfx}:{rest}"
+
+
+def template_secrets(key: str) -> Tuple[List[Dict[str, str]], List[str]]:
+    """The `secrets` block the checked-in template renders for account ``key``, and any
+    problem rendering it (an unmapped placeholder)."""
+    if key == ACCOUNT_1:
+        raw = (ROOT / "infra/paper_cloud/job_definition.json").read_text()
+        for ph, name in ACCOUNT_1_PLACEHOLDERS.items():
+            raw = raw.replace(ph, _synthetic_arn(name))
+        secs = json.loads(raw)["containerProperties"].get("secrets", [])
+        bad = [s["valueFrom"] for s in secs if "__" in s.get("valueFrom", "")]
+        return secs, [f"job_definition.json has an unmapped placeholder in {b!r}"
+                      for b in bad]
+    acct = next(a for a in fleet.FLEET if a["key"] == key)
+    jd = fleet.render_jobdef(
+        acct, "<image>", "<exec-role>", "<job-role>",
+        _synthetic_arn(f"{fleet.SECRET_BASE}-{acct.get('secret', key)}"),
+        _synthetic_arn(fleet.FRED_SECRET))
+    return jd["containerProperties"]["secrets"], []
+
+
+def _absent(err: str) -> bool:
+    """AWS said the resource does not exist — the ONLY error that may read as absence.
+    Throttling, AccessDenied or an expired token is an unread resource, not a missing one."""
+    return "ResourceNotFoundException" in err
+
+
+def live_scheduled_jobdef(key: str) -> Tuple[Optional[Dict[str, Any]], str]:
+    """The LIVE revision that actually FIRES for ``key`` — the schedule's pinned target
+    (not merely the newest ACTIVE revision: a registered-but-never-repointed revision
+    proves nothing). Falls back to the newest ACTIVE ONLY when AWS says the schedule
+    does not exist; any other get-schedule error is returned as unreadable (a finding)."""
+    jd_name = f"archondex-paper-{key}"
+    sched = ACCOUNT_1_SCHEDULE if key == ACCOUNT_1 else f"{jd_name}-daily"
+    rc, out, err = aws("scheduler", "get-schedule", "--name", sched, "--output", "json")
+    if rc != 0 and not _absent(err):
+        return None, f"get-schedule {sched} failed — {err[:160]}"
+    if rc == 0:
+        target = json.loads(json.loads(out).get("Target", {}).get("Input", "{}")) \
+            .get("JobDefinition", "")
+        rc, out, err = aws("batch", "describe-job-definitions", "--job-definitions",
+                           target, "--output", "json")
+        defs = json.loads(out).get("jobDefinitions", []) if rc == 0 else []
+        if len(defs) != 1:
+            return None, f"{sched} targets {target!r}, which reads back as {len(defs)} " \
+                         f"revisions ({err[:120]})"
+        return defs[0], f"fired by {sched}"
+    rc, out, err = aws("batch", "describe-job-definitions", "--job-definition-name",
+                       jd_name, "--status", "ACTIVE", "--output", "json")
+    defs = json.loads(out).get("jobDefinitions", []) if rc == 0 else []
+    if not defs:
+        return None, f"no schedule {sched} and no ACTIVE revision of {jd_name} ({err[:120]})"
+    return max(defs, key=lambda d: d["revision"]), f"newest ACTIVE; schedule {sched} absent"
+
+
+def _redeploy_cmd(key: str, name: str, secret_name: str) -> str:
+    sched = f" --schedule {ACCOUNT_1_SCHEDULE}" if key == ACCOUNT_1 else ""
+    return (f"python scripts/redeploy_one_account.py --account {key}{sched} "
+            f"--image <ref> --add-secret {name}={secret_name}")
+
+
+def compare_secrets(key: str, where: str, tmpl: List[Dict[str, str]],
+                    live: List[Dict[str, str]]) -> List[Tuple[str, str]]:
+    """(what, detail) findings for one account. Both directions, plus double entries."""
+    out: List[Tuple[str, str]] = []
+    t = {s["name"]: binding(s["valueFrom"]) for s in tmpl}
+    names = [s.get("name") for s in live]
+    for n in sorted({x for x in names if names.count(x) > 1}):
+        out.append((where, f"binds {n} {names.count(n)} times — a double entry"))
+    lv = {s["name"]: binding(s.get("valueFrom", "")) for s in live}
+    for n in sorted(set(t) | set(lv)):
+        if n not in lv:
+            out.append((where, f"{n} NOT YET DEPLOYED — the template binds {t[n]}, the "
+                               f"firing revision lacks it. Clear: "
+                               f"{_redeploy_cmd(key, n, t[n].split(':', 1)[0])}"))
+        elif n not in t:
+            out.append((where, f"{n} ({lv[n]}) is LIVE ONLY — a hand-fix never written "
+                               f"back; a template deploy would DROP it"))
+        elif t[n] != lv[n]:
+            out.append((where, f"{n} binds {lv[n]} live, template renders {t[n]}"))
+    return out
+
+
+def check_jobdef_secrets(findings) -> None:
+    """Every ACTIVE account's firing revision binds exactly the secrets its template
+    renders. A template AHEAD of live (the FRED key between merge and redeploy) is
+    drift the deploy clears; live AHEAD of the template is the stranded-fix class."""
+    print("== jobdef secrets (template vs the revision each schedule fires) ==")
+    for key in [ACCOUNT_1] + [a["key"] for a in fleet.FLEET]:
+        tmpl, problems = template_secrets(key)
+        for p in problems:
+            _report(findings, f"archondex-paper-{key} template", p)
+        jd, src = live_scheduled_jobdef(key)
+        if jd is None:
+            _report(findings, f"archondex-paper-{key}", f"live revision unreadable: {src}")
+            continue
+        where = f"archondex-paper-{key}:{jd['revision']}"
+        live = jd["containerProperties"].get("secrets") or []
+        drift = compare_secrets(key, where, tmpl, live)
+        for what, detail in drift:
+            _report(findings, what, detail)
+        if not drift:
+            print(f"  ok     {where} ({src}) = template: "
+                  f"{', '.join(s['name'] for s in live)}")
 
 
 def check_schedules(findings) -> None:
     print("== schedules (July lessons: pinned revision + DLQ + fast-fail) ==")
     for name in SCHEDULES:
-        rc, out, _ = aws("scheduler", "get-schedule", "--name", name, "--output", "json")
-        if rc != 0:
+        rc, out, err = aws("scheduler", "get-schedule", "--name", name, "--output", "json")
+        if rc != 0 and _absent(err):
             print(f"  --     {name}: does not exist yet")
+            continue
+        if rc != 0:
+            _report(findings, name, f"get-schedule failed, NOT a 'does not exist' — the "
+                                    f"schedule is unread, not absent: {err[:160]}")
             continue
         s = json.loads(out)
         tgt = s.get("Target", {})
@@ -148,8 +297,12 @@ def check_scheduler_submit_policy(findings) -> None:
     covered = {r.rsplit("/", 1)[-1].split(":")[0]
                for r in resources if ":job-definition/" in r}
     for name in SCHEDULES:
-        rc, out, _ = aws("scheduler", "get-schedule", "--name", name, "--output", "json")
+        rc, out, err = aws("scheduler", "get-schedule", "--name", name, "--output", "json")
+        if rc != 0 and _absent(err):
+            continue
         if rc != 0:
+            _report(findings, name, f"get-schedule failed — its target's submit grant is "
+                                    f"unverified: {err[:160]}")
             continue
         jd_arn = json.loads(json.loads(out).get("Target", {}).get("Input", "{}")) \
             .get("JobDefinition", "")
@@ -197,6 +350,7 @@ def main() -> int:
     findings: list = []
     check_job_role(findings)
     check_exec_role(findings)
+    check_jobdef_secrets(findings)
     check_schedules(findings)
     check_scheduler_submit_policy(findings)
     check_alarm_suppression(findings)
@@ -205,6 +359,9 @@ def main() -> int:
         print(f"DRIFT: {len(findings)} finding(s). Reconcile the TEMPLATE to live "
               f"(or fix live deliberately) BEFORE provisioning — never let a "
               f"re-run silently revert a live hand-fix.")
+        if any("NOT YET DEPLOYED" in f for f in findings):
+            print("A 'NOT YET DEPLOYED' finding is the template AHEAD of live: the "
+                  "redeploy it names clears it (grant the exec role first).")
         return 1
     print("No drift. Safe to provision.")
     return 0

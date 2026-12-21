@@ -86,6 +86,14 @@ ANTHROPIC_SECRET_ARN="$(_aws secretsmanager describe-secret --secret-id "$ANTHRO
 [ -n "$ANTHROPIC_SECRET_ARN" ] && [ "$ANTHROPIC_SECRET_ARN" != "None" ] || {
   echo "[deploy] FATAL: anthropic secret $ANTHROPIC_SECRET_NAME not found — refusing to register a jobdef that would silently drop the LLM fleet" >&2; exit 66; }
 log "anthropic secret ARN: ${ANTHROPIC_SECRET_ARN%%-??????}<redacted-suffix>"
+# T-452: the FRED API key (alt-data step; FRED refuses scripted CSV downloads since
+# 2026-12-18). Same rule as the anthropic key: resolve it or refuse — a template
+# that renders without it silently puts the cloud back on the refused CSV route.
+FRED_SECRET_NAME="${FRED_SECRET_NAME:-archondex/fred-api}"
+FRED_SECRET_ARN="$(_aws secretsmanager describe-secret --secret-id "$FRED_SECRET_NAME" --query ARN --output text)"
+[ -n "$FRED_SECRET_ARN" ] && [ "$FRED_SECRET_ARN" != "None" ] || {
+  echo "[deploy] FATAL: FRED secret $FRED_SECRET_NAME not found — refusing to register a jobdef without FRED_API_KEY" >&2; exit 66; }
+log "fred secret ARN: ${FRED_SECRET_ARN%%-??????}<redacted-suffix>"
 
 # --- 2. IAM: execution role (read secret + ECR/logs), job role (S3+metrics) - #
 ensure_role() {  # name trust-file
@@ -132,6 +140,7 @@ log "registering job def archondex-paper-cloud-day (image $IMAGE)"
 sed -e "s|__IMAGE__|$IMAGE|g" -e "s|__EXEC_ROLE_ARN__|$EXEC_ROLE_ARN|g" \
     -e "s|__JOB_ROLE_ARN__|$JOB_ROLE_ARN|g" -e "s|__SECRET_ARN__|$SECRET_ARN|g" \
     -e "s|__ANTHROPIC_SECRET_ARN__|$ANTHROPIC_SECRET_ARN|g" \
+    -e "s|__FRED_SECRET_ARN__|$FRED_SECRET_ARN|g" \
     -e "s|__RESULTS_BUCKET__|$RESULTS_BUCKET|g" "$INFRA/job_definition.json" \
   | python3 -c 'import json,sys; d=json.load(sys.stdin); d.pop("_comment",None); print(json.dumps(d))' \
   > /tmp/paper_job_def.json

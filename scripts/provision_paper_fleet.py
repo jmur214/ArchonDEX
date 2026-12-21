@@ -18,7 +18,17 @@ Per-account isolation:
 Schedules are created DISABLED — each is enabled only AFTER a clean armed run,
 by the user's word (same gate as account 1). PAPER only.
 
+Every account also binds the SHARED FRED API key (T-452, 2026-12-21: FRED refuses
+scripted CSV downloads since 12-18; every account runs the alt-data step, whose FRED
+pulls read the official API when FRED_API_KEY is set). The secret
+`archondex/fred-api` must exist before this script runs — it refuses otherwise,
+rather than rendering a jobdef that silently drops the key.
+
 Usage:  python scripts/provision_paper_fleet.py --image <ecr-ref>
+        python scripts/provision_paper_fleet.py --exec-grants-only [--execute]
+            ONLY the exec role's secret-read union (live ∪ fleet ∪ FRED; never
+            revokes; readback-verified). Dry run unless --execute. No jobdef,
+            schedule or alarm is touched.
 """
 from __future__ import annotations
 
@@ -26,6 +36,7 @@ import argparse
 import json
 import subprocess
 import sys
+from typing import Any, Dict, Iterable, List, Optional, Sequence
 
 PROFILE, REGION = "archondex", "us-east-1"
 ACCOUNT = "407539788432"
@@ -36,6 +47,10 @@ JOB_ROLE = "archondex-paper-job-role"
 SCHED_ROLE = "archondex-paper-scheduler-role"
 TOPIC = f"arn:aws:sns:{REGION}:{ACCOUNT}:archondex-paper-alerts"
 SECRET_BASE = "archondex/alpaca-paper"
+# T-452: ONE shared secret, bound on EVERY account (all of them run the alt-data
+# step). The env name is also the JSON key inside the secret.
+FRED_SECRET = "archondex/fred-api"
+FRED_ENV = "FRED_API_KEY"
 
 # (account key, strategy, schedule minute, metric-dimension value = key)
 # `secret` defaults to the key; set it explicitly when an account INHERITS another
@@ -119,27 +134,77 @@ def secret_arn(suffix: str) -> str:
                f"{SECRET_BASE}-{suffix}", "--query", "ARN", "--output", "text")
 
 
+def fred_secret_arn() -> str:
+    """The shared FRED secret's ARN (describe-secret; the value is never read).
+    Missing → a loud failure: rendering without it would silently drop the key."""
+    try:
+        return aws("secretsmanager", "describe-secret", "--secret-id", FRED_SECRET,
+                   "--query", "ARN", "--output", "text")
+    except RuntimeError as e:
+        raise RuntimeError(f"{FRED_SECRET} cannot be resolved ({e}) — create it first "
+                           f"(execution manual: the FRED key deploy runbook). Refusing "
+                           f"to render jobdefs without {FRED_ENV}.") from e
+
+
 def role_arn(name: str) -> str:
     return aws("iam", "get-role", "--role-name", name, "--query", "Role.Arn", "--output", "text")
 
 
 def _live_secret_arns() -> list:
-    """Every ARN the LIVE exec-role policy already grants. Absent policy → []."""
+    """Every ARN the LIVE exec-role policy already grants. Absent policy → [].
+
+    FAILS CLOSED on any other read error. Treating "could not read" (expired creds,
+    a denied GetRolePolicy, a throttle) as "grants nothing" would make the union
+    below PUT a document without the live-only grants — the exact revocation the
+    union exists to prevent, with nothing in `dropped` to catch it."""
     r = subprocess.run(
         ["aws", "iam", "get-role-policy", "--role-name", EXEC_ROLE,
          "--policy-name", "read-alpaca-paper-secret", "--query", "PolicyDocument",
          "--output", "json", "--profile", PROFILE, "--region", REGION],
         capture_output=True, text=True)
     if r.returncode != 0:
-        return []
+        if "NoSuchEntity" in r.stderr:
+            return []
+        raise RuntimeError(f"cannot read the LIVE exec-role policy — refusing to "
+                           f"write one blind: {r.stderr.strip()[:300]}")
+    stmts = json.loads(r.stdout).get("Statement", [])
+    stmts = [stmts] if isinstance(stmts, dict) else list(stmts)
+    unsafe = _union_unsafe_statements(stmts)
+    if unsafe:
+        raise RuntimeError(
+            "REFUSING to rewrite the exec-role policy: the union re-renders EVERY "
+            "statement as one unconditional Allow secretsmanager:GetSecretValue, so "
+            "these live statements would be widened or lost — " + "; ".join(unsafe)
+            + ". Reconcile the policy deliberately; nothing was written.")
     out = []
-    for st in json.loads(r.stdout).get("Statement", []):
+    for st in stmts:
         res = st.get("Resource", [])
         out += [res] if isinstance(res, str) else list(res)
     return out
 
 
-def extend_exec_secret_policy(new_arns):
+def _union_unsafe_statements(stmts: List[Dict[str, Any]]) -> List[str]:
+    """Every live statement the union could NOT reproduce faithfully. The union is only
+    a union when each statement already IS what it writes: Effect Allow, Action exactly
+    secretsmanager:GetSecretValue (a string or a one-item list), a Resource, and no
+    Condition / NotAction / NotResource. Anything else — a Deny, a DescribeSecret-only
+    Allow, a conditional Allow — would be widened to an unconditional read grant."""
+    bad = []
+    for i, st in enumerate(stmts):
+        act = st.get("Action")
+        act = act[0] if isinstance(act, list) and len(act) == 1 else act
+        why = [w for w, hit in (
+            (f"Effect {st.get('Effect')!r}", st.get("Effect") != "Allow"),
+            (f"Action {st.get('Action')!r}", act != "secretsmanager:GetSecretValue"),
+            ("no Resource", not st.get("Resource")),
+            *((f"has {k}", k in st) for k in ("Condition", "NotAction", "NotResource")),
+        ) if hit]
+        if why:
+            bad.append(f"statement {i} ({st.get('Sid', 'no Sid')}): {', '.join(why)}")
+    return bad
+
+
+def extend_exec_secret_policy(new_arns: Iterable[str], execute: bool = True) -> None:
     """Grant the exec role GetSecretValue on the account-1 secret + the new ones —
     as a UNION with whatever the live policy already grants, never a blind overwrite.
 
@@ -148,13 +213,24 @@ def extend_exec_secret_policy(new_arns):
     analyst was wired). Rendering the document from FLEET alone and PUT-ing it would
     have silently REVOKED them — a fleet-wide LLM blackout while every run still
     reported canonical. Read-modify-write plus a readback is the only safe shape for
-    an IAM document whose live contents can legitimately exceed the template's."""
+    an IAM document whose live contents can legitimately exceed the template's.
+
+    Nothing to add → no write at all. ``execute=False`` prints the plan only."""
     base = aws("secretsmanager", "describe-secret", "--secret-id", SECRET_BASE,
                "--query", "ARN", "--output", "text")
     live = _live_secret_arns()
     want = sorted(set(live) | {base} | set(new_arns))
     dropped = sorted(set(live) - set(want))
     assert not dropped, f"REFUSING to revoke live grants: {dropped}"
+    added = sorted(set(want) - set(live))
+    for a in added:
+        print(f"  + grant {a.split(':secret:')[-1]}")
+    if not added:
+        print(f"  exec-role policy already grants all {len(want)} secret ARNs — no write")
+        return
+    if not execute:
+        print(f"  (dry run — {len(added)} grant(s) NOT written; pass --execute)")
+        return
     doc = {"Version": "2012-10-17", "Statement": [{
         "Sid": "ReadPaperSecrets", "Effect": "Allow",
         "Action": "secretsmanager:GetSecretValue",
@@ -213,9 +289,12 @@ def extend_scheduler_submit_policy(jobdef_names):
           f"({len(want) - len(live)} added, 0 revoked, readback verified)")
 
 
-def register_jobdef(acct, image, exec_arn, job_arn, sec_arn) -> str:
+def render_jobdef(acct: Dict[str, Any], image: str, exec_arn: str, job_arn: str,
+                  sec_arn: str, fred_arn: str) -> Dict[str, Any]:
+    """The jobdef this provisioner registers for ``acct`` — pure, no AWS call, so the
+    drift gate and the tests read the SAME rendering the provisioner writes."""
     name = f"archondex-paper-{acct['key']}"
-    jd = {
+    return {
         "jobDefinitionName": name, "type": "container",
         "platformCapabilities": ["FARGATE"],
         "containerProperties": {
@@ -248,7 +327,12 @@ def register_jobdef(acct, image, exec_arn, job_arn, sec_arn) -> str:
               ] if acct["strategy"] == "llm_analyst" else []),
             "secrets": [
                 {"name": "ALPACA_API_KEY", "valueFrom": f"{sec_arn}:ALPACA_API_KEY::"},
-                {"name": "ALPACA_SECRET_KEY", "valueFrom": f"{sec_arn}:ALPACA_SECRET_KEY::"}],
+                {"name": "ALPACA_SECRET_KEY", "valueFrom": f"{sec_arn}:ALPACA_SECRET_KEY::"},
+                # T-452: LAST, matching where `redeploy_one_account.py --add-secret`
+                # appends it on the live revisions — so this `secrets` block equals
+                # the live one after that redeploy, entry for entry (secrets only; the
+                # rest of a live jobdef carries AWS-added defaults this render omits).
+                {"name": FRED_ENV, "valueFrom": f"{fred_arn}:{FRED_ENV}::"}],
             "logConfiguration": {"logDriver": "awslogs", "options": {
                 "awslogs-group": "/aws/batch/job", "awslogs-region": REGION,
                 "awslogs-stream-prefix": f"paper-{acct['key']}"}},
@@ -279,6 +363,12 @@ def register_jobdef(acct, image, exec_arn, job_arn, sec_arn) -> str:
             ]},
         "timeout": {"attemptDurationSeconds": 1800},
     }
+
+
+def register_jobdef(acct: Dict[str, Any], image: str, exec_arn: str, job_arn: str,
+                    sec_arn: str, fred_arn: str) -> str:
+    jd = render_jobdef(acct, image, exec_arn, job_arn, sec_arn, fred_arn)
+    name = jd["jobDefinitionName"]
     rev = aws("batch", "register-job-definition", "--cli-input-json", json.dumps(jd),
               "--query", "revision", "--output", "text")
     print(f"  jobdef {name} rev {rev}")
@@ -362,22 +452,45 @@ def create_alarms(acct):
           f"(dim Account={acct['key']}) — {state}")
 
 
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--image", required=True, help="the rev14 ECR image ref")
-    args = ap.parse_args()
-    exec_arn, job_arn, sched_arn = role_arn(EXEC_ROLE), role_arn(JOB_ROLE), role_arn(SCHED_ROLE)
-    # `secret` defaults to the account key; ai-trader INHERITS btc-sleeve's secret
-    # (aliased, never renamed — a rename touches IAM ARNs and the jobdef binding).
+def exec_grant_arns() -> Dict[str, str]:
+    """Every secret the exec role must be able to read for this FLEET, by account key,
+    plus the shared FRED key. (`secret` defaults to the account key; ai-trader INHERITS
+    btc-sleeve's secret — aliased, never renamed: a rename touches IAM ARNs and the
+    jobdef binding.)"""
     sec = {a["key"]: secret_arn(a.get("secret", a["key"])) for a in FLEET}
+    sec[FRED_ENV] = fred_secret_arn()
+    return sec
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--image", help="the ECR image ref (required unless --exec-grants-only)")
+    ap.add_argument("--exec-grants-only", action="store_true",
+                    help="ONLY extend the exec role's secret-read policy (union with "
+                         "live, never revokes, readback-verified); no jobdef, schedule "
+                         "or alarm is touched. Dry run unless --execute.")
+    ap.add_argument("--execute", action="store_true",
+                    help="with --exec-grants-only: write the policy (the full "
+                         "provision has no dry run and does not take this flag)")
+    args = ap.parse_args(argv)
+    if args.execute and not args.exec_grants_only:
+        ap.error("--execute applies to --exec-grants-only only")
+    if not args.exec_grants_only and not args.image:
+        ap.error("--image is required (unless --exec-grants-only)")
+    grants = exec_grant_arns()
     print("== extend exec-role secret policy ==")
-    extend_exec_secret_policy(sec.values())
+    extend_exec_secret_policy(grants.values(),
+                              execute=args.execute or not args.exec_grants_only)
+    if args.exec_grants_only:
+        return 0
+    exec_arn, job_arn, sched_arn = role_arn(EXEC_ROLE), role_arn(JOB_ROLE), role_arn(SCHED_ROLE)
+    sec, fred = {a["key"]: grants[a["key"]] for a in FLEET}, grants[FRED_ENV]
     print("== extend scheduler-role submit policy ==")
     extend_scheduler_submit_policy([f"archondex-paper-{a['key']}" for a in FLEET])
     sched_gap = []
     for acct in FLEET:
         print(f"== provision {acct['key']} (strategy={acct['strategy']}) ==")
-        jn = register_jobdef(acct, args.image, exec_arn, job_arn, sec[acct["key"]])
+        jn = register_jobdef(acct, args.image, exec_arn, job_arn, sec[acct["key"]], fred)
         try:
             create_schedule(acct, jn, sched_arn)
         except RuntimeError as e:
@@ -394,6 +507,7 @@ def main():
               f"scheduler:CreateSchedule. They are NOT needed for the manual armed "
               f"runs; create them (DISABLED) before per-account enable. Armed run: "
               f"aws batch submit-job --job-definition archondex-paper-<acct> ...")
+    return 0
 
 
 if __name__ == "__main__":
