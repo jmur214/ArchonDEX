@@ -33,5 +33,5 @@
 - [T-432/T-433 feed holes + the daily watch](project_t432_t433_feed_holes_and_watch_2026_12_15.md) — calendars per feed, stable fault ids, state only after publish; laptop keeps the old puller on purpose.
 - [Prove no model input changed](feedback_prove_no_model_input_changed_2026_12_15.md) — audit hook + both-trees prompt diff + canary; exit-code-only locks can be vacuous; docs can pin a defect.
 - [FRED CSV blocked; the keyed API](reference_fred_api_and_csv_block_2026_12_21.md) — fredgraph.csv 403 for scripts since 12-18; API values identical; "." / count / 100k; key-in-query leaks.
-- [T-452 FRED API route](project_t452_fred_api_route_2026_12_21.md) — key picks the route, no fallback; cloud lacks the key (owner); raise outside except; real-opener redirect test.
+- [T-452 FRED API route](project_t452_fred_api_route_2026_12_21.md) — key picks route; redact BEFORE cut; caplog.text in teardown is teardown-only; plant leaks per channel.
 - [T-436 void forecasts](project_t436_void_forecasts_2026_12_15.md) — `is_closed` not `resolvable`; prices before evidence; desk matches CIK; a rightful skip is not `n_skipped`; rehearse the next run.

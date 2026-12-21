@@ -27,3 +27,16 @@ Patterns that worked (keep):
   network-outbound (remote ip))'`: pytest runs fine there; 10/10 mutations caught.
 - Slip to avoid: `assert not edge.seen` printed (url, UA) tuples on a mutation run — assert on counts or
   URLs only near any User-Agent capture.
+
+Independent review (same day, APPROVE WITH REQUIRED FIXES) found three things my 10/10 mutations missed:
+- **Cut-then-redact leaks a piece of the secret.** Every `[:N]` on served text (error_message 160, count /
+  date / value 20) ran BEFORE the whole-key replace, so the key's head survived. Rule: redact, THEN cut
+  (`_fred_snip`), plus a backstop that redacts any 8+ run of the key, plus redact the whole line on exit.
+- **No test watched stdout/stderr/logs**, so planted `print(url)` / `logging.warning(url)` passed. A
+  fixture now watches them. TRAP: `caplog.text` read in a fixture TEARDOWN holds only the teardown
+  phase's records — use `caplog.get_records("setup"/"call"/"teardown")`. My first watch missed the
+  logging plant for exactly this reason; a plant run found it.
+- **A repeated page passed the count check** (server ignoring `offset`): count adds up, `_append` dedups
+  the loss away. Dates must ascend strictly within and across pages.
+Lesson: my mutations attacked the code I wrote; the reviewer attacked the CHANNELS (output, logs, cut
+sites, a lying server). Plant leaks into every channel a secret could take, not just the code paths.
