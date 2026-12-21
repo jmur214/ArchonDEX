@@ -31,6 +31,8 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import sys
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -263,13 +265,19 @@ class MacroDataManager:
         try:
             df = self._download(series_id, start=start, end=end)
         except (requests.RequestException, MacroDataError) as exc:
+            # The request URL carries api_key=..., and a requests error's text
+            # quotes that URL. Redact before any print or raise, and drop the
+            # chained cause so a traceback cannot print it either (T-452 review).
+            reason = self._redact(f"{type(exc).__name__}: {exc}")
             if cached_age is not None:
-                _log(f"FRED fetch failed for {series_id} ({exc!s}); "
-                     f"falling back to cache aged {cached_age:.1f}h")
+                # Announced on stderr whatever the debug setting: a stale
+                # series served in place of a fresh one is never silent.
+                _warn(f"FRED fetch failed for {series_id} ({reason}); "
+                      f"SERVING STALE CACHE aged {cached_age:.1f}h")
                 return self.load_cached(series_id)
             raise MacroDataError(
-                f"FRED fetch failed for {series_id} and no cache available: {exc}"
-            ) from exc
+                f"FRED fetch failed for {series_id} and no cache available: {reason}"
+            ) from None
 
         self._save(series_id, df)
         return df
@@ -367,11 +375,24 @@ class MacroDataManager:
         if end is not None:
             params["observation_end"] = end
 
-        resp = requests.get(FRED_API_BASE, params=params, timeout=self.timeout_s)
+        # Redirects are refused: following one would send the key in the
+        # query string to wherever FRED's answer points.
+        resp = requests.get(
+            FRED_API_BASE, params=params, timeout=self.timeout_s,
+            allow_redirects=False,
+        )
+        if 300 <= resp.status_code < 400:
+            raise MacroDataError(
+                f"FRED answered a redirect (HTTP {resp.status_code}) for "
+                f"{series_id}; refused, the key is not sent on"
+            )
         if resp.status_code != 200:
+            # Redact the whole body before cutting it, so a cut cannot leave
+            # a fragment of the key that the redaction no longer recognises.
+            body = self._redact(str(resp.text))
             raise MacroDataError(
                 f"FRED returned HTTP {resp.status_code} for {series_id}: "
-                f"{resp.text[:200]}"
+                f"{body[:200]}"
             )
         payload = resp.json()
         observations = payload.get("observations")
@@ -381,6 +402,11 @@ class MacroDataManager:
                 f"{str(payload)[:200]}"
             )
         return _observations_to_frame(observations)
+
+    def _redact(self, text: str) -> str:
+        """Remove the API key from ``text``: every ``api_key=`` value, the
+        whole key wherever it appears, and any 8+ character run of it."""
+        return redact_api_key(text, self.api_key)
 
     def _save(self, series_id: str, df: pd.DataFrame) -> None:
         path = self._series_path(series_id)
@@ -416,6 +442,35 @@ def _observations_to_frame(observations: list[dict]) -> pd.DataFrame:
     df["value"] = pd.to_numeric(df["value"], errors="coerce")
     df = df.dropna(subset=["date"]).set_index("date").sort_index()
     return df[["value"]]
+
+
+_API_KEY_PARAM_RE = re.compile(r"(api_key=)[^&\s'\"<>]*", re.IGNORECASE)
+_REDACTED = "<redacted>"
+
+
+def redact_api_key(text: str, key: Optional[str]) -> str:
+    """Return ``text`` with the FRED key removed.
+
+    Three passes, so no form of the key survives: any ``api_key=`` query
+    value (whatever it holds), the whole key, then any run of 8 or more of
+    its characters (a fragment left by a cut or a wrapped line).
+    """
+    out = _API_KEY_PARAM_RE.sub(r"\1" + _REDACTED, str(text))
+    if key:
+        out = out.replace(key, _REDACTED)
+        n = len(key)
+        if n >= 8:
+            for size in range(n - 1, 7, -1):
+                for i in range(0, n - size + 1):
+                    frag = key[i:i + size]
+                    if frag in out:
+                        out = out.replace(frag, _REDACTED)
+    return out
+
+
+def _warn(msg: str) -> None:
+    """Print a warning to stderr regardless of the debug setting."""
+    print(f"[MACRO_DATA] WARN {msg}", file=sys.stderr)
 
 
 def _log(msg: str) -> None:
