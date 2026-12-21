@@ -457,6 +457,18 @@ def test_a_redirect_on_the_api_route_is_refused_so_the_key_goes_nowhere_else(
     assert not (tmp_path / "fred_rate_path.parquet").exists()
 
 
+@pytest.mark.parametrize("url", [
+    "https://evil.example/fred/series/observations?api_key=" + KEY,
+    "http://api.stlouisfed.org/fred/series/observations?api_key=" + KEY,
+    "https://api.stlouisfed.org.evil.example/fred/series/observations?api_key=" + KEY,
+], ids=["other_host", "plain_http", "lookalike_host"])
+def test_the_api_fetch_sends_nothing_but_https_to_the_api_host(wire, url):
+    edge = wire()
+    with pytest.raises(m.FredApiError) as caught:
+        m._fred_api_get(url, KEY, 5)
+    assert not edge.seen and KEY not in str(caught.value)
+
+
 def test_a_series_longer_than_one_page_is_read_whole(wire, tmp_path, keyed, monkeypatch):
     monkeypatch.setattr(m, "FRED_API_PAGE_LIMIT", 2)
     edge = wire()
