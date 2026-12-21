@@ -30,7 +30,9 @@ import pytest
 import scripts.archive_altdata_t136 as m
 
 HY, BBB = m.OAS_SERIES
-TAIL = "  [deep history from archived snapshots; FRED live serves ~3yr only]"
+# T-452: the tail names the live tail's route; these tests run without FRED_API_KEY.
+TAIL = ("  [deep history from archived snapshots; FRED live serves ~3yr only; "
+        "live tail via the keyless CSV route, no FRED_API_KEY]")
 
 
 def _csv(sid: str, rows: list[tuple[str, str]]) -> bytes:
@@ -94,6 +96,7 @@ def wire(monkeypatch: pytest.MonkeyPatch, tmp_path):
     monkeypatch.setattr(socket, "getaddrinfo", _refuse)
     monkeypatch.setattr(m, "OUT_DIR", tmp_path)
     monkeypatch.setattr(m.time, "sleep", lambda s: None)
+    monkeypatch.delenv(m.FRED_API_KEY_ENV, raising=False)    # the CSV route (T-452)
     # Both series held to a deep start here, so every test below exercises the rule on both.
     # The real declaration (BBB has no deep history to recover) is tested on its own, below.
     monkeypatch.setattr(m, "OAS_DEEP_START", {HY: "1996-12-31", BBB: "1996-12-31"})
@@ -139,8 +142,9 @@ def test_a_refused_live_fetch_is_a_FAILED_line_and_a_nonzero_exit(wire, tmp_path
     assert line.startswith("credit_oas: FAILED — "), line
     assert line.endswith(" — LOUD" + TAIL)
     for sid in m.OAS_SERIES:
-        assert (f"{sid}: FAILED — the live FRED tail was not fetched (TimeoutError: The read "
-                f"operation timed out); archive kept: 5 obs 1996-12-31..2026-11-27") in line
+        assert (f"{sid}: FAILED — the live FRED tail was not fetched (keyless CSV route, no "
+                f"FRED_API_KEY: TimeoutError: The read operation timed out); archive kept: 5 obs "
+                f"1996-12-31..2026-11-27") in line
     assert m._daily_rc([line]) == 1                            # the wrapper's alarm fires
     # the archive is untouched, byte for byte — the Wayback copy of 2026-11-13 (2.90) did
     # not overwrite the newer archived value (2.91)
