@@ -320,7 +320,11 @@ def key_watch(capsys: pytest.CaptureFixture, caplog: pytest.LogCaptureFixture):
     caplog.set_level(logging.DEBUG)
     yield
     out, err = capsys.readouterr()
-    for where, text in (("stdout", out), ("stderr", err), ("the logs", caplog.text)):
+    # Not caplog.text: pytest gives the handler fresh records each phase, so in teardown it
+    # holds the teardown's records only — a planted logging.warning(url) passed unseen.
+    logged = "\n".join(r.getMessage() for when in ("setup", "call", "teardown")
+                       for r in caplog.get_records(when))
+    for where, text in (("stdout", out), ("stderr", err), ("the logs", logged)):
         for k in TEST_KEYS:
             assert not _key_pieces(text, k), f"a test key reached {where}"
 
