@@ -638,3 +638,215 @@ def test_binding_compares_what_is_bound_not_the_arn_spelling():
         == "archondex/fred-api:FRED_API_KEY::"
     assert gate.binding(f"{ALPACA_1}:ALPACA_API_KEY::") == \
         "archondex/alpaca-paper:ALPACA_API_KEY::"
+
+
+# =========================================================================== #
+# Review fixes (2026-12-21)
+# =========================================================================== #
+
+THROTTLED = (254, "", "An error occurred (ThrottlingException) when calling the "
+                      "GetSchedule operation: Rate exceeded")
+
+
+# --- fix 5: clone only the revision the schedule FIRES ---------------------- #
+
+def _ai_trader_with_orphan() -> FakeAWS:
+    """ai-trader fires :19; an orphan :20 (registered, never repointed) carries the
+    trading kill switch ON. Cloning the newest would carry it onto the schedule."""
+    fired = jobdef("ai-trader", 19, alpaca(ALPACA_BTC))
+    orphan = jobdef("ai-trader", 20, alpaca(ALPACA_BTC))
+    orphan["containerProperties"]["environment"].append(
+        {"name": "ARCHONDEX_TRADING_KILL_SWITCH", "value": "1"})
+    return FakeAWS([fired, orphan], schedules=[
+        schedule("archondex-paper-ai-trader-daily", fired["jobDefinitionArn"])])
+
+
+@pytest.mark.parametrize("extra", [[], ["--add-secret", "FRED_API_KEY=archondex/fred-api"]],
+                         ids=["image-only", "add-secret"])
+def test_refuses_to_clone_an_orphan_newer_than_the_fired_revision(monkeypatch, extra):
+    fake = install(monkeypatch, _ai_trader_with_orphan())
+    with pytest.raises(SystemExit) as e:
+        r.main(["--account", "ai-trader", "--image", NEW, *extra, "--execute"])
+    msg = str(e.value)
+    assert ("the newest ACTIVE revision archondex-paper-ai-trader:20 is NOT the one "
+            "schedule archondex-paper-ai-trader-daily fires (archondex-paper-ai-trader:19)"
+            ) in msg
+    assert "--job-definitions archondex-paper-ai-trader:20 archondex-paper-ai-trader:19" in msg
+    assert fake.writes() == []
+    assert not [o for o in fake.ops() if o[0] in ("secretsmanager", "iam")]
+
+
+def test_a_refused_readback_leaves_an_orphan_the_next_run_refuses(monkeypatch):
+    """The readback refusal registers a revision it never repoints; the next run must
+    not quietly clone that orphan."""
+    fake = acct2()
+    fake.on_register = lambda b: {**b, "containerProperties": {
+        **b["containerProperties"], "secrets": b["containerProperties"]["secrets"][:2]}}
+    install(monkeypatch, fake)
+    with pytest.raises(SystemExit) as e:
+        r.main(ADD + ["--execute"])
+    assert "archondex-paper-offense-sso:32 is now an orphan" in str(e.value)
+    fake.on_register = lambda b: b
+    with pytest.raises(SystemExit) as e:
+        r.main(ADD + ["--execute"])
+    assert "newest ACTIVE revision archondex-paper-offense-sso:32 is NOT the one" in str(e.value)
+    assert len(fake.registered) == 1 and fake.sched_updates == []
+
+
+def test_when_they_agree_the_image_only_run_is_unchanged(monkeypatch, capsys):
+    fake = install(monkeypatch, acct2())
+    live = copy.deepcopy(fake.jobdefs["archondex-paper-offense-sso"][0])
+    assert r.main(["--account", "offense-sso", "--image", NEW, "--execute"]) == 0
+    assert ("schedule archondex-paper-offense-sso-daily fires archondex-paper-offense-sso:31 "
+            "= the newest ACTIVE ✓") in capsys.readouterr().out
+    (reg,) = fake.registered
+    for k in ("revision", "status", "jobDefinitionArn", "containerOrchestrationType"):
+        reg.pop(k)
+    assert json.dumps(reg, sort_keys=True) == json.dumps(r.clone_with_image(live, NEW),
+                                                         sort_keys=True)
+
+
+def test_an_unpinned_schedule_target_is_pinned_by_this_run(monkeypatch, capsys):
+    live = jobdef()
+    bare = live["jobDefinitionArn"].rsplit(":", 1)[0]
+    fake = install(monkeypatch, FakeAWS([live], schedules=[
+        schedule("archondex-paper-offense-sso-daily", bare)]))
+    assert r.main(["--account", "offense-sso", "--image", NEW, "--execute"]) == 0
+    assert "target NOT revision-pinned — this run pins it" in capsys.readouterr().out
+    (upd,) = fake.sched_updates
+    assert json.loads(upd["Target"]["Input"])["JobDefinition"].endswith(
+        "archondex-paper-offense-sso:32")
+
+
+def test_a_schedule_for_another_jobdef_is_refused_before_anything_is_cloned(monkeypatch):
+    other = jobdef("cloud-day", 49)
+    fake = install(monkeypatch, FakeAWS([jobdef(), other], schedules=[
+        schedule("archondex-paper-daily", other["jobDefinitionArn"])]))
+    with pytest.raises(SystemExit) as e:
+        r.main(["--account", "offense-sso", "--schedule", "archondex-paper-daily",
+                "--image", NEW, "--execute"])
+    assert "DIFFERENT account's jobdef" in str(e.value)
+    assert fake.writes() == []
+
+
+# --- fix 3: three locks the first round did not exercise ------------------- #
+
+def test_a_readback_with_the_wrong_image_never_repoints(monkeypatch):
+    fake = acct2()
+    fake.on_register = lambda b: {**b, "containerProperties": {
+        **b["containerProperties"], "image": OLD}}
+    install(monkeypatch, fake)
+    with pytest.raises(SystemExit) as e:
+        r.main(ADD + ["--execute"])
+    assert f"archondex-paper-offense-sso:32 read back with image {OLD}" in str(e.value)
+    assert fake.sched_updates == []
+
+
+def test_a_readback_with_a_double_entry_never_repoints(monkeypatch):
+    fake = acct2()
+    fake.on_register = lambda b: {**b, "containerProperties": {
+        **b["containerProperties"],
+        "secrets": b["containerProperties"]["secrets"] + [dict(FRED_ENTRY)]}}
+    install(monkeypatch, fake)
+    with pytest.raises(SystemExit) as e:
+        r.main(ADD + ["--execute"])
+    assert "read back with a double secret entry" in str(e.value)
+    assert fake.sched_updates == []
+
+
+def test_the_gate_flags_a_binding_to_a_different_secret():
+    tmpl = alpaca(ALPACA_OFF) + [FRED_ENTRY]
+    old = {"name": "FRED_API_KEY",
+           "valueFrom": f"{sarn('archondex/fred-api-old', 'ZZZZZZ')}:FRED_API_KEY::"}
+    out = gate.compare_secrets("offense-sso", "w", tmpl, alpaca(ALPACA_OFF) + [old])
+    assert out == [("w", "FRED_API_KEY binds archondex/fred-api-old:FRED_API_KEY:: live, "
+                         "template renders archondex/fred-api:FRED_API_KEY::")]
+
+
+# --- fix 2: an unread schedule is a finding, never "absent" ---------------- #
+
+SCHED_ROLE_POLICY = {"Statement": [{"Effect": "Allow", "Action": "batch:SubmitJob",
+                                    "Resource": [f"arn:aws:batch:{REGION}:{ACCT}:job-definition/"
+                                                 f"archondex-paper-{k}:*" for k in
+                                                 ("cloud-day", "offense-sso", "ai-trader")]}]}
+
+
+def test_a_throttled_schedule_read_is_a_finding_not_a_fallback(monkeypatch):
+    """The reviewer's case: get-schedule throttled, so the gate fell back to the newest
+    ACTIVE revision (which had FRED) and printed "No drift" while :19 still fired."""
+    fake = _fleet_live(with_fred=False, stale_schedule=False)
+    fake.jobdefs["archondex-paper-ai-trader"].append(
+        jobdef("ai-trader", 20, alpaca(ALPACA_BTC) + [FRED_ENTRY]))
+    fake.fail[("scheduler", "get-schedule")] = THROTTLED
+    fake.inline["archondex-paper-scheduler-role"] = {"submit-paper-job": SCHED_ROLE_POLICY}
+    install(monkeypatch, fake)
+    findings: list = []
+    gate.check_jobdef_secrets(findings)
+    assert len(findings) == 3
+    assert all("live revision unreadable: get-schedule" in f and "ThrottlingException" in f
+               for f in findings), findings
+    findings = []
+    gate.check_schedules(findings)
+    assert len(findings) == len(gate.SCHEDULES)
+    assert all("unread, not absent" in f for f in findings)
+    findings = []
+    gate.check_scheduler_submit_policy(findings)
+    assert len(findings) == len(gate.SCHEDULES)
+    assert all("submit grant is unverified" in f for f in findings)
+
+
+def test_a_schedule_aws_says_does_not_exist_falls_back_quietly(monkeypatch, capsys):
+    fake = _fleet_live(with_fred=True)
+    fake.schedules.clear()                                  # ResourceNotFoundException
+    install(monkeypatch, fake)
+    findings: list = []
+    gate.check_jobdef_secrets(findings)
+    gate.check_schedules(findings)
+    assert findings == []
+    out = capsys.readouterr().out
+    assert "newest ACTIVE; schedule archondex-paper-ai-trader-daily absent" in out
+    assert "archondex-paper-ai-trader-daily: does not exist yet" in out
+
+
+# --- fix 4: the union refuses to rewrite a policy it would widen ---------- #
+
+GOOD = {"Sid": "ReadPaperSecrets", "Effect": "Allow",
+        "Action": "secretsmanager:GetSecretValue", "Resource": LIVE_GRANTS}
+
+
+@pytest.mark.parametrize("extra, why", [
+    ({"Effect": "Deny", "Action": "secretsmanager:GetSecretValue", "Resource": ANTHROPIC},
+     "Effect 'Deny'"),
+    ({"Effect": "Allow", "Action": "secretsmanager:DescribeSecret", "Resource": FRED},
+     "Action 'secretsmanager:DescribeSecret'"),
+    ({"Effect": "Allow", "Action": "secretsmanager:GetSecretValue", "Resource": FRED,
+      "Condition": {"StringEquals": {"aws:SourceVpc": "vpc-1"}}}, "has Condition"),
+    ({"Effect": "Allow", "Action": "secretsmanager:GetSecretValue",
+      "NotResource": ANTHROPIC}, "has NotResource"),
+    ({"Effect": "Allow", "NotAction": "secretsmanager:PutSecretValue", "Resource": FRED},
+     "has NotAction"),
+    ({"Effect": "Allow", "Action": "secretsmanager:*", "Resource": FRED},
+     "Action 'secretsmanager:*'"),
+    ({"Effect": "Allow", "Action": ["secretsmanager:GetSecretValue",
+                                    "secretsmanager:DescribeSecret"], "Resource": FRED},
+     "Action ["),
+], ids=["deny", "describe-only", "conditional", "not-resource", "not-action",
+        "action-wildcard", "two-actions"])
+@pytest.mark.parametrize("argv", [["--exec-grants-only"], ["--exec-grants-only", "--execute"]],
+                         ids=["dry-run", "execute"])
+def test_the_union_refuses_to_rewrite_a_statement_it_would_widen(monkeypatch, extra, why, argv):
+    fake = install(monkeypatch, FakeAWS([], inline={EXEC_POLICY: {
+        "Version": "2012-10-17", "Statement": [GOOD, extra]}}))
+    with pytest.raises(RuntimeError) as e:
+        prov.main(argv)
+    assert "REFUSING to rewrite the exec-role policy" in str(e.value)
+    assert why in str(e.value) and "statement 1" in str(e.value)
+    assert fake.puts == []
+
+
+def test_a_one_item_action_list_is_still_the_plain_shape(monkeypatch):
+    st = {**GOOD, "Action": ["secretsmanager:GetSecretValue"]}
+    fake = install(monkeypatch, FakeAWS([], inline={EXEC_POLICY: {"Statement": [st]}}))
+    assert prov.main(["--exec-grants-only", "--execute"]) == 0
+    (doc,) = fake.puts
+    assert sorted(doc["Statement"][0]["Resource"]) == sorted(LIVE_GRANTS + [FRED])

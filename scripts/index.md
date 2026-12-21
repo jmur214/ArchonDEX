@@ -1862,6 +1862,8 @@
 - **Function `aws_call()`**: One aws CLI call → (returncode, stdout, stderr). Never exits: the caller
 - **Function `aws()`**: No docstring
 - **Function `live_jobdef()`**: No docstring
+- **Function `fired_revision()`**: The revision ``schedule`` FIRES — its pinned target — read BEFORE anything is
+- **Function `assert_clones_the_fired_revision()`**: Clone only what the schedule actually fires. The newest ACTIVE revision can be
 - **Function `jobdef_revision()`**: Exactly the revision ``name:rev`` — the one this run registered.
 - **Function `parse_add_secret()`**: ``ENV=SECRET_ID`` → (ENV, SECRET_ID). The right-hand side is never echoed in
 - **Function `secret_arn()`**: (a) The secret EXISTS: describe-secret → its ARN. Never reads the value.

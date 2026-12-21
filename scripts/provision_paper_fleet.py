@@ -36,7 +36,7 @@ import argparse
 import json
 import subprocess
 import sys
-from typing import Any, Dict, Iterable, Optional, Sequence
+from typing import Any, Dict, Iterable, List, Optional, Sequence
 
 PROFILE, REGION = "archondex", "us-east-1"
 ACCOUNT = "407539788432"
@@ -167,11 +167,41 @@ def _live_secret_arns() -> list:
             return []
         raise RuntimeError(f"cannot read the LIVE exec-role policy — refusing to "
                            f"write one blind: {r.stderr.strip()[:300]}")
+    stmts = json.loads(r.stdout).get("Statement", [])
+    stmts = [stmts] if isinstance(stmts, dict) else list(stmts)
+    unsafe = _union_unsafe_statements(stmts)
+    if unsafe:
+        raise RuntimeError(
+            "REFUSING to rewrite the exec-role policy: the union re-renders EVERY "
+            "statement as one unconditional Allow secretsmanager:GetSecretValue, so "
+            "these live statements would be widened or lost — " + "; ".join(unsafe)
+            + ". Reconcile the policy deliberately; nothing was written.")
     out = []
-    for st in json.loads(r.stdout).get("Statement", []):
+    for st in stmts:
         res = st.get("Resource", [])
         out += [res] if isinstance(res, str) else list(res)
     return out
+
+
+def _union_unsafe_statements(stmts: List[Dict[str, Any]]) -> List[str]:
+    """Every live statement the union could NOT reproduce faithfully. The union is only
+    a union when each statement already IS what it writes: Effect Allow, Action exactly
+    secretsmanager:GetSecretValue (a string or a one-item list), a Resource, and no
+    Condition / NotAction / NotResource. Anything else — a Deny, a DescribeSecret-only
+    Allow, a conditional Allow — would be widened to an unconditional read grant."""
+    bad = []
+    for i, st in enumerate(stmts):
+        act = st.get("Action")
+        act = act[0] if isinstance(act, list) and len(act) == 1 else act
+        why = [w for w, hit in (
+            (f"Effect {st.get('Effect')!r}", st.get("Effect") != "Allow"),
+            (f"Action {st.get('Action')!r}", act != "secretsmanager:GetSecretValue"),
+            ("no Resource", not st.get("Resource")),
+            *((f"has {k}", k in st) for k in ("Condition", "NotAction", "NotResource")),
+        ) if hit]
+        if why:
+            bad.append(f"statement {i} ({st.get('Sid', 'no Sid')}): {', '.join(why)}")
+    return bad
 
 
 def extend_exec_secret_policy(new_arns: Iterable[str], execute: bool = True) -> None:
@@ -299,8 +329,9 @@ def render_jobdef(acct: Dict[str, Any], image: str, exec_arn: str, job_arn: str,
                 {"name": "ALPACA_API_KEY", "valueFrom": f"{sec_arn}:ALPACA_API_KEY::"},
                 {"name": "ALPACA_SECRET_KEY", "valueFrom": f"{sec_arn}:ALPACA_SECRET_KEY::"},
                 # T-452: LAST, matching where `redeploy_one_account.py --add-secret`
-                # appends it on the live revisions — so a fresh render here equals
-                # the live jobdef after that redeploy, entry for entry.
+                # appends it on the live revisions — so this `secrets` block equals
+                # the live one after that redeploy, entry for entry (secrets only; the
+                # rest of a live jobdef carries AWS-added defaults this render omits).
                 {"name": FRED_ENV, "valueFrom": f"{fred_arn}:{FRED_ENV}::"}],
             "logConfiguration": {"logDriver": "awslogs", "options": {
                 "awslogs-group": "/aws/batch/job", "awslogs-region": REGION,

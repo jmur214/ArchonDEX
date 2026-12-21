@@ -162,13 +162,22 @@ def template_secrets(key: str) -> Tuple[List[Dict[str, str]], List[str]]:
     return jd["containerProperties"]["secrets"], []
 
 
+def _absent(err: str) -> bool:
+    """AWS said the resource does not exist — the ONLY error that may read as absence.
+    Throttling, AccessDenied or an expired token is an unread resource, not a missing one."""
+    return "ResourceNotFoundException" in err
+
+
 def live_scheduled_jobdef(key: str) -> Tuple[Optional[Dict[str, Any]], str]:
     """The LIVE revision that actually FIRES for ``key`` — the schedule's pinned target
     (not merely the newest ACTIVE revision: a registered-but-never-repointed revision
-    proves nothing). Falls back to the newest ACTIVE only when no schedule exists."""
+    proves nothing). Falls back to the newest ACTIVE ONLY when AWS says the schedule
+    does not exist; any other get-schedule error is returned as unreadable (a finding)."""
     jd_name = f"archondex-paper-{key}"
     sched = ACCOUNT_1_SCHEDULE if key == ACCOUNT_1 else f"{jd_name}-daily"
     rc, out, err = aws("scheduler", "get-schedule", "--name", sched, "--output", "json")
+    if rc != 0 and not _absent(err):
+        return None, f"get-schedule {sched} failed — {err[:160]}"
     if rc == 0:
         target = json.loads(json.loads(out).get("Target", {}).get("Input", "{}")) \
             .get("JobDefinition", "")
@@ -241,9 +250,13 @@ def check_jobdef_secrets(findings) -> None:
 def check_schedules(findings) -> None:
     print("== schedules (July lessons: pinned revision + DLQ + fast-fail) ==")
     for name in SCHEDULES:
-        rc, out, _ = aws("scheduler", "get-schedule", "--name", name, "--output", "json")
-        if rc != 0:
+        rc, out, err = aws("scheduler", "get-schedule", "--name", name, "--output", "json")
+        if rc != 0 and _absent(err):
             print(f"  --     {name}: does not exist yet")
+            continue
+        if rc != 0:
+            _report(findings, name, f"get-schedule failed, NOT a 'does not exist' — the "
+                                    f"schedule is unread, not absent: {err[:160]}")
             continue
         s = json.loads(out)
         tgt = s.get("Target", {})
@@ -284,8 +297,12 @@ def check_scheduler_submit_policy(findings) -> None:
     covered = {r.rsplit("/", 1)[-1].split(":")[0]
                for r in resources if ":job-definition/" in r}
     for name in SCHEDULES:
-        rc, out, _ = aws("scheduler", "get-schedule", "--name", name, "--output", "json")
+        rc, out, err = aws("scheduler", "get-schedule", "--name", name, "--output", "json")
+        if rc != 0 and _absent(err):
+            continue
         if rc != 0:
+            _report(findings, name, f"get-schedule failed — its target's submit grant is "
+                                    f"unverified: {err[:160]}")
             continue
         jd_arn = json.loads(json.loads(out).get("Target", {}).get("Input", "{}")) \
             .get("JobDefinition", "")

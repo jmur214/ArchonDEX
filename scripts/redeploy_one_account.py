@@ -20,6 +20,11 @@ cost this program real days:
 The schedule's ``State`` is never written: a redeploy must not arm a disabled
 account or disarm a live one as a side effect.
 
+The schedule is read FIRST. The revision cloned must be the one the schedule
+fires: if the newest ACTIVE revision is a different one (an orphan — registered
+and never repointed, by hand or after a refused readback), the tool refuses and
+names both, rather than carrying the orphan's contents onto the schedule.
+
 **Adding one secret** (T-452's deploy half, 2026-12-21: the FRED API key).
 ``--add-secret ENV=SECRET_ID`` appends ONE ``secrets`` binding
 ``{"name": ENV, "valueFrom": "<ARN>:ENV::"}`` to the clone. The guard widens to
@@ -95,6 +100,41 @@ def live_jobdef(name: str) -> Dict[str, Any]:
     if not defs:
         sys.exit(f"FATAL: no ACTIVE revision of {name} — refusing to guess one")
     return sorted(defs, key=lambda d: d["revision"])[-1]
+
+
+def fired_revision(schedule: str, jd_name: str) -> Optional[int]:
+    """The revision ``schedule`` FIRES — its pinned target — read BEFORE anything is
+    cloned. None when the target is not revision-pinned (this run then pins it).
+    A schedule that targets a different jobdef is refused here, up front."""
+    s = aws("scheduler", "get-schedule", "--name", schedule, "--output", "json")
+    target = json.loads(s["Target"]["Input"])["JobDefinition"].rsplit("/", 1)[-1]
+    name, _, rev = target.partition(":")
+    if name != jd_name:
+        sys.exit(f"FATAL: schedule {schedule} currently targets {target}, not a revision "
+                 f"of {jd_name}. Refusing to repoint a schedule at a DIFFERENT account's "
+                 f"jobdef — check --account and --schedule.")
+    return int(rev) if rev.isdigit() else None
+
+
+def assert_clones_the_fired_revision(live: Dict[str, Any], schedule: str,
+                                     fired: Optional[int]) -> None:
+    """Clone only what the schedule actually fires. The newest ACTIVE revision can be
+    an ORPHAN (registered and never repointed, e.g. after a refused readback, or by
+    hand); cloning it would carry its contents onto the schedule unreviewed."""
+    n, newest = live["jobDefinitionName"], live["revision"]
+    if fired is None:
+        print(f"  schedule {schedule}: target NOT revision-pinned — this run pins it")
+        return
+    if newest != fired:
+        sys.exit(f"FATAL: the newest ACTIVE revision {n}:{newest} is NOT the one schedule "
+                 f"{schedule} fires ({n}:{fired}). Cloning the newest would put whatever "
+                 f"{n}:{newest} carries onto the schedule. Refusing. Compare them: aws batch "
+                 f"describe-job-definitions --job-definitions {n}:{newest} {n}:{fired} "
+                 f"--profile archondex --region us-east-1. If :{newest} is meant to fire, "
+                 f"repoint {schedule} to it first (the get-schedule / update-schedule "
+                 f"procedure in the execution manual), then re-run. If it is an orphan, "
+                 f"retiring it is a deliberate decision, not this tool's.")
+    print(f"  schedule {schedule} fires {n}:{fired} = the newest ACTIVE ✓")
 
 
 def jobdef_revision(name: str, rev: Any) -> Dict[str, Any]:
@@ -334,18 +374,19 @@ def verify_registered(jd: Dict[str, Any], image: str, added: Sequence[Secret]) -
     once, no double entry. Runs before the schedule is touched."""
     cp = jd["containerProperties"]
     tag = f"{jd['jobDefinitionName']}:{jd['revision']}"
+    # The schedule still fires the previous revision, so the one just registered is
+    # now an ORPHAN; this tool refuses to run again until that is resolved.
+    orphan = (f" — schedule NOT repointed (it still fires the previous revision); "
+              f"{tag} is now an orphan and this tool will refuse until it is resolved")
     if cp.get("image") != image:
-        sys.exit(f"FATAL: {tag} read back with image {cp.get('image')} — schedule NOT "
-                 f"repointed (it still targets the previous revision)")
+        sys.exit(f"FATAL: {tag} read back with image {cp.get('image')}{orphan}")
     sec = cp.get("secrets") or []
     names = [s.get("name") for s in sec]
     if len(names) != len(set(names)):
-        sys.exit(f"FATAL: {tag} read back with a double secret entry {names} — schedule "
-                 f"NOT repointed")
+        sys.exit(f"FATAL: {tag} read back with a double secret entry {names}{orphan}")
     for s in added:
         if s not in sec:
-            sys.exit(f"FATAL: {tag} read back WITHOUT {s['name']} — schedule NOT "
-                     f"repointed")
+            sys.exit(f"FATAL: {tag} read back WITHOUT {s['name']}{orphan}")
     print(f"  readback {tag}: image ✓  secrets {names} ✓")
 
 
@@ -410,6 +451,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     live = live_jobdef(jd_name)
     print(f"  LIVE {jd_name}:{live['revision']} "
           f"image={live['containerProperties']['image'].rsplit(':', 1)[-1]}")
+    assert_clones_the_fired_revision(live, sched, fired_revision(sched, jd_name))
     added = resolve_declared_secrets(live, declared)
     reg = clone_with_image(live, a.image, added)
     print_changes(live, reg, added)
