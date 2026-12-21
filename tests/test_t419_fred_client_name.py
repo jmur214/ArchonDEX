@@ -466,7 +466,8 @@ def test_the_api_fetch_sends_nothing_but_https_to_the_api_host(wire, url):
     edge = wire()
     with pytest.raises(m.FredApiError) as caught:
         m._fred_api_get(url, KEY, 5)
-    assert not edge.seen and KEY not in str(caught.value)
+    assert not [u for u, _ in edge.seen]               # URLs only: never print a User-Agent
+    assert KEY not in str(caught.value)
 
 
 def test_a_series_longer_than_one_page_is_read_whole(wire, tmp_path, keyed, monkeypatch):
