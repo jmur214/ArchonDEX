@@ -38,7 +38,18 @@ then LOW. Within each severity, list newest at the top.
 - Engine: information path — the rate-path and credit-spread pulls in the alt-data archive script (laptop 17:30 job and the cloud run's step 7); readers: the analysts' `query_rate_path`, the forecast scorer, the thesis book.
 - Description: `fred.stlouisfed.org/graph/fredgraph.csv` answers 403 Access Denied (Akamai) to scripted requests from both networks since the laptop run of 2026-12-18 17:30 CT (the cloud runs of 2026-12-18 still archived). The series pages still load. The fetch code is unchanged by the 2026-12-18 deploy. The official API (`api.stlouisfed.org`) answers with the existing key.
 - Blast radius: no trade and no account value. The rate path read each morning stops at DFEDTARU 2026-12-18 / EFFR 2026-12-17, so rate forecasts wait to settle and the analysts read an older path; the laptop's credit-spread archive stops at 2026-12-16. Recoverable: the next working pull brings the days back.
-- Status: OPEN (T-452). The API path is the fix; the cloud half needs the key in the three paper job definitions (the user's yes). No attempt to get round FRED's block.
+- Status: OPEN (T-452). The API path is the fix; the cloud half needs the key in the three paper job definitions (the user's yes). No attempt to get round FRED's block. Code half MERGED `9c6a37c2` (2026-12-21): the laptop reads the API from its 17:30 run; the cloud keeps failing until the key is a job secret.
+
+### [MEDIUM] The macro loader can print the FRED key: a failed request's text carries the full URL, and the fallback serves the old cache with only a printed note (director, 2026-12-21; found by the T-452 builder, the code read by the director)
+- Engine: data — `engines/data_manager/macro_data.py::MacroDataManager.fetch_series` (the `except` at about line 265, `_log(f"FRED fetch failed for {series_id} ({exc!s}); ...")`).
+- Description: on a connection failure the `requests` error text holds the request URL, query string and `api_key=` included; the builder reproduced it with a fake key against a closed local port. The same branch then returns the stale cache, announced only by that printed line.
+- Blast radius: the key in any stdout that captures a failed macro fetch (a local or cloud backtest log). Stale macro data in a run that reads it without a census field saying so (`[NN-FAIL-CLOSED]`).
+- Status: OPEN. Fix: redact the exception text before logging or raising; in canonical runs refuse the stale fallback or record it as degraded.
+
+### [LOW] `scripts/t409_real_money_home.py` sends the FRED key through plain `urlopen`, which follows redirects to any host (director, 2026-12-21; found by the T-452 builder)
+- Engine: research script, `scripts/t409_real_money_home.py:1768` (the CPIAUCNS request through `_get`, `urlopen` at about line 1749).
+- Description: the key rides in the query string; a redirect would carry it to wherever FRED points.
+- Blast radius: one research script run by hand. Status: OPEN; fix by refusing redirects as the archive's API route does.
 
 ### [LOW] `load_registry` caches the first cohorts file it loads and ignores any later path (director, 2026-12-21)
 - Engine: `intelligence/analyst/information_cohorts.py::load_registry` (module `_CACHE`).
