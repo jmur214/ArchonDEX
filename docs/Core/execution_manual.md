@@ -1227,7 +1227,7 @@ aws logs tail /aws/batch/job --log-stream-name-prefix <stream from above> --sinc
 
 ```bash
 aws scheduler get-schedule --name archondex-paper-offense-sso-daily \
-  --profile archondex --region us-east-1 > /tmp/sched.json
+  --profile archondex --region us-east-1 --output json > /tmp/sched.json
 python3 - <<'PY'
 import json
 PREV = "31"   # the LIVE revision step 3a's dry run printed (31 on 2026-12-21)
@@ -1252,6 +1252,18 @@ revision). The jobdef was right; only its input was wrong. Read the next firing
 again. While the schedule fires the older revision, `redeploy_one_account.py` refuses
 for this account: the newest ACTIVE revision is not the one fired, and the refusal
 names both. That is by design.
+
+- **STARTED, BUT FRED STILL FAILS** (added by the director 2026-12-21 on the second
+  review): the new revision ran and the container started (exit 70 on account 2), but
+  the line reads `fred_rate_path: FAILED (FRED API route: …)`, for example an HTTP 400
+  for a mistyped key. Or it reads `keyless CSV route, no FRED_API_KEY`, meaning the stored
+  value is empty. The binding works and the VALUE is wrong. Runs are unaffected, so do NOT
+  roll back. Correct the value in the console (same name, same key `FRED_API_KEY`), read
+  the next firing again, and hold 3b until it PASSES.
+- **Rollback for 3b** (if account 1 or 3 later fails at task start): the same procedure as
+  above, with `--name archondex-paper-daily` and `PREV = "49"` for account 1, and
+  `--name archondex-paper-ai-trader-daily` and `PREV = "19"` for account 3. Those are the
+  live revisions of 2026-12-21; use the ones the 3b dry runs print if they have moved.
 
 ```bash
 # 3b. ONLY after the canary PASSES: account 1, then account 3, each dry run then
