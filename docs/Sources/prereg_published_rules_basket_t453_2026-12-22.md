@@ -59,3 +59,16 @@ change when later data is removed.
   and +96 % days in 2012) and DHR (a false +61 % day at the 2016-07-05 Fortive spin-off). Found by listing every
   one-day move above 40 %; the other names on that list are real events or real volatility and stay.
 - **Not served by the source:** FI, MMC, SQ. Stocks left: 104 or so, above the 80 minimum; the run prints the count.
+
+## Follow-up F (written AFTER the first run, so exploratory by construction; +2 trials, 8 in all)
+
+The first run read: H1 not met at 5 bp; before costs the 101-alphas sleeve and the basket are clearly positive, and the
+alphas trade their whole book about every 2–3 days. One question follows: **does the same signal survive when it is
+traded slower?** Fixed before running, one setting each, no search:
+
+- **F1:** S3 with target weights = the plain average of its last 5 daily targets (the 101 paper gives holding periods
+  of 0.6 to 6.4 days). Everything else as S3.
+- **F2, the form a Roth or the current paper accounts could hold:** long only, equal weight in the top fifth of the
+  5-day average composite, against an equal-weight hold of the same stock list, both with next-open trades.
+- Read at 5, 2 and 0 bp, by half and by year. **Nothing here can pass a gate:** the data has been seen and the stock
+  list is survivor-biased. A positive reading at 2 bp or more earns at most a labelled paper BET proposal.

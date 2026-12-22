@@ -6,6 +6,7 @@ The 101 formulas are not stored here (WorldQuant keeps the rights): --alphas-dir
 
     python scripts/published_rules_basket_t453.py fetch --out DIR
     python scripts/published_rules_basket_t453.py run   --out DIR --alphas-dir DIR2
+    python scripts/published_rules_basket_t453.py followup --out DIR --alphas-dir DIR2   # exploratory, after run
 """
 from __future__ import annotations
 
@@ -464,6 +465,36 @@ def run(out: Path, adir: str) -> None:
     print("md5", hashlib.md5(txt.encode()).hexdigest())
 
 
+def followup(out: Path, adir: str) -> None:
+    """F1/F2 of the prereg: the 101-alphas signal traded slower. Exploratory: written after the first run."""
+    p, rf, names = load(out)
+    live = p["close"][names].notna()
+    slow = weights_alphas(p, names, adir).rolling(5).mean().fillna(0.0)
+    top = slow.where(live).rank(axis=1, pct=True) > 0.8
+    top_w = top.div(top.sum(axis=1).replace(0, np.nan), axis=0).fillna(0.0)
+    ew = live.div(live.sum(axis=1), axis=0).astype(float)
+    spy = p["close"]["SPY"].pct_change().loc[START:END]
+    res: dict = {"turnover": {"F1": float(slow.diff().abs().sum(axis=1).loc[START:].mean() * 252),
+                              "F2": float(top_w.diff().abs().sum(axis=1).loc[START:].mean() * 252)}}
+    for bp in (COST, 2.0, 0.0):
+        f1 = scale_to_target(execute(slow, p, rf, bp))
+        a = (execute(top_w, p, rf * 0, bp) + SPREAD / 252).loc[START:END]  # unlevered: no financing
+        b = (execute(ew, p, rf * 0, bp) + SPREAD / 252).loc[START:END]
+        g = {}
+        for nm, m in (("all", spy.index >= START), ("2008-2016", spy.index < SPLIT), ("2017-2026", spy.index >= SPLIT)):
+            g[nm] = {"F1": growth(f1[m]), "F1_stack_vs_spy": growth((spy + f1)[m], spy[m]),
+                     "F2_vs_equal_weight": growth(a[m], b[m]), "F2_vs_spy": growth(a[m], spy[m]),
+                     "equal_weight_vs_spy": growth(b[m], spy[m])}
+        yr = f1.index.year
+        res[f"cost_{bp:g}bp"] = {**g, "F1_sharpe": sharpe(f1), "F1_corr_spy": float(f1.corr(spy)),
+                                 "F1_by_year": np.log1p(f1).groupby(yr).sum().round(3).to_dict(),
+                                 "F2_vs_ew_by_year": (np.log1p(a) - np.log1p(b)).groupby(yr).sum().round(3).to_dict()}
+    txt = json.dumps(res, indent=1, sort_keys=True, default=float)
+    (out / "followup.json").write_text(txt)
+    print(txt)
+    print("md5", hashlib.md5(txt.encode()).hexdigest())
+
+
 def scale_to_target_basket(raw: Dict[str, pd.Series]) -> pd.Series:
     """The basket itself brought to 10 % volatility (for the displacing form)."""
     parts = []
@@ -476,7 +507,7 @@ def scale_to_target_basket(raw: Dict[str, pd.Series]) -> pd.Series:
 
 def main() -> None:
     a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    a.add_argument("cmd", choices=["fetch", "run"])
+    a.add_argument("cmd", choices=["fetch", "run", "followup"])
     a.add_argument("--out", required=True, type=Path)
     a.add_argument("--alphas-dir")
     x = a.parse_args()
@@ -484,9 +515,9 @@ def main() -> None:
     if x.cmd == "fetch":
         fetch(x.out)
     elif not x.alphas_dir:
-        a.error("run needs --alphas-dir")
+        a.error(f"{x.cmd} needs --alphas-dir")
     else:
-        run(x.out, x.alphas_dir)
+        (run if x.cmd == "run" else followup)(x.out, x.alphas_dir)
 
 
 if __name__ == "__main__":
