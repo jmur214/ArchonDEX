@@ -2746,3 +2746,16 @@ It files `data/intel/rule_book/calls/call_<as_of>.json` in the desk's own call f
 desk's record and order builder read it unchanged. It needs the paper data keys (prices) and the
 S&P 500 membership file; with fewer than 200 rankable names it files nothing
 (`error:no_call`). No scheduled job runs it and no account trades it.
+
+## T-453 — five published rule sets as one portfolio stacked on SPY (added 2026-12-22)
+
+Standalone study; touches no engine. The 101 formulas are not in this repo (WorldQuant keeps the rights), so
+`--alphas-dir` names a folder holding `alphas.py` and `_formulas.py` from `Carm1ne6/quant-strategies`.
+
+```bash
+python scripts/published_rules_basket_t453.py fetch    --out DIR                      # Yahoo daily prices -> DIR/prices.pkl
+python scripts/published_rules_basket_t453.py run      --out DIR --alphas-dir DIR2    # the frozen test -> DIR/results.json
+python scripts/published_rules_basket_t453.py followup --out DIR --alphas-dir DIR2    # exploratory F1/F2 -> DIR/followup.json
+```
+
+Verdict: `docs/Audit/published_rules_basket_t453_verdict_2026-12-22.md` (H1 NOT MET).
