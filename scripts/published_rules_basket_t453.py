@@ -41,6 +41,7 @@ EXTRA = {"XLK": "AMD ACN INTC INTU TXN IBM QCOM AMAT NOW ADI LRCX PANW MU SNOW P
          "XLV": "TMO ABT DHR AMGN SYK ELV MDT GILD ISRG VRTX REGN ZTS BSX CI CVS BDX", "XLP": "PM MDLZ MO",
          "XLF": "BRK-B SPGI BLK AXP MMC C PGR SCHW COIN MARA RIOT", "XLI": "UPS RTX DE LMT ADP ETN UBER",
          "XLY": "LOW BKNG TJX DKNG ABNB", "XLE": "EOG"}
+DROPPED = {"MARA", "RIOT", "DHR"}  # amendment 1: broken price histories, removed before any result was seen
 COST, BORROW, SPREAD, TARGET, CAP = 5.0, 0.0030, 0.0050, 0.10, 4.0
 FIELDS = ("open", "high", "low", "close", "volume")
 
@@ -99,7 +100,7 @@ def load(out: Path) -> Tuple[Dict[str, pd.DataFrame], pd.Series, List[str]]:
     missing = [s for s in need if s not in raw]
     if missing:
         raise SystemExit(f"HALT: missing {missing}")
-    names = [s for s in stocks() if s in raw]
+    names = [s for s in stocks() if s in raw and s not in DROPPED]
     if len(names) < 80:
         raise SystemExit(f"HALT: only {len(names)} stocks")
     cal = raw["SPY"].index

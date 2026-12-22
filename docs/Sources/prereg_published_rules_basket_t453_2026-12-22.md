@@ -52,3 +52,10 @@ a margin account; a Roth cannot hold this. Before tax.
 
 **Trials: 6** (five sleeves, one basket). **Halts:** a missing ETF, fewer than 80 stocks, or a sleeve whose signals
 change when later data is removed.
+
+## Amendment 1 (after the fetch, before any sleeve was computed)
+
+- **Dropped for broken histories:** MARA and RIOT (shell companies with junk quotes before 2017: MARA alternates −49 %
+  and +96 % days in 2012) and DHR (a false +61 % day at the 2016-07-05 Fortive spin-off). Found by listing every
+  one-day move above 40 %; the other names on that list are real events or real volatility and stay.
+- **Not served by the source:** FI, MMC, SQ. Stocks left: 104 or so, above the 80 minimum; the run prints the count.
