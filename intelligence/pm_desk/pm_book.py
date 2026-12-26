@@ -25,6 +25,12 @@ the model saw.
 
 A stale call (older than ``max_age_days``) is not acted on: nothing is bought or
 rebalanced, stops still fire. A halt never liquidates (cost_governor's rule).
+
+WITHOUT THE STOPS (``replay(..., stops=False)``, T-454) is a comparison and decides nothing:
+the same calls, costs, band and pauses, except that a stop never sells. The desk may not list
+a stopped name again for some sessions, so the name leaves the next call without the model
+having chosen to sell it; that name alone is kept, at the weight it has drifted to, until a
+call lists it again or its own ``review_by`` date has passed. See ``_targets_without_stops``.
 """
 from __future__ import annotations
 
@@ -196,8 +202,10 @@ def replay(calls: List[Dict[str, Any]], closes: Dict[str, pd.Series], *, upto: A
            benchmark: str = BENCHMARK, band: float = REBALANCE_BAND,
            cost_bps: float = COST_BPS,
            max_age_days: int = MAX_CALL_AGE_DAYS,
-           halted: Sequence[Tuple[str, Optional[str]]] = ()) -> BookState:
+           halted: Sequence[Tuple[str, Optional[str]]] = (),
+           stops: bool = True) -> BookState:
     """Replay every filed call through the close panel and return the book at ``upto``.
+    ``stops=False`` is the comparison described at the top of this file, not the record.
 
     ``halted`` is the record's own pauses (``forward_limits.pauses``): on sessions after the
     first date, up to and including the second (or with no end), nothing trades but stops.
@@ -264,6 +272,9 @@ def replay(calls: List[Dict[str, Any]], closes: Dict[str, pd.Series], *, upto: A
                 spec[str(p["symbol"]).upper()] = p
             targets, stopped = live_targets(call, closes, prev)
             stopped = {**held_stops, **stopped}
+            if not stops:
+                targets = _targets_without_stops(call, cur_w, held_stops, spec, day)
+                held_stops = stopped = {}
             age = call_age_days(call, day)
             stale = age is None or age > max_age_days or _halted(day, halted)
             if stale:      # act on nothing but the stops
@@ -294,7 +305,7 @@ def replay(calls: List[Dict[str, Any]], closes: Dict[str, pd.Series], *, upto: A
     by_sym = {str(p["symbol"]).upper(): p for p in (last or {}).get("positions", []) or []}
     # pending = stopped on a close AND still held (the exit is next session). A name the
     # call still lists but that was sold on its stop earlier is not pending.
-    state.pending_stops = _held_stops(val, spec, closes, upto)
+    state.pending_stops = _held_stops(val, spec, closes, upto) if stops else {}
     if last is not None:
         age = call_age_days(last, upto)
         state.stale_call = age is None or age > max_age_days
@@ -309,6 +320,23 @@ def replay(calls: List[Dict[str, Any]], closes: Dict[str, pd.Series], *, upto: A
     b = bench.reindex(idx).ffill()
     state.bench = b / float(b.iloc[0])
     return state
+
+
+def _targets_without_stops(call: Dict[str, Any], held: Dict[str, float],
+                           hit: Dict[str, str], spec: Dict[str, Dict[str, Any]],
+                           day: pd.Timestamp) -> Dict[str, float]:
+    """The call's own weights, plus the held names it does not list only because their stop
+    was ``hit``, at the weight they have drifted to. Those are left alone; when the two come to
+    more than the book, the call's weights are scaled down to what the kept names leave.
+    (Scaling both would sell a little of every kept name every day.)"""
+    listed = {str(p["symbol"]).upper(): float(p.get("target_weight", 0.0))
+              for p in call.get("positions", []) or []}
+    kept = {s: held[s] for s in hit if s not in listed and s in held
+            and day <= _ts((spec[s].get("exit") or {}).get("review_by") or day)}
+    room, asked = 1.0 - sum(kept.values()), sum(listed.values())
+    if asked > room:
+        listed = {s: w * max(room, 0.0) / asked for s, w in listed.items()}
+    return {**listed, **kept}
 
 
 def _halted(day: pd.Timestamp, halted: Sequence[Tuple[str, Optional[str]]]) -> bool:

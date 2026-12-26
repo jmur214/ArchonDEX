@@ -222,8 +222,9 @@ def _upto(closes, now):
 @pytest.fixture
 def root(tmp_path, monkeypatch):
     """The real config, switched on, with the model and its key scripted."""
+    prompt = json.loads((REPO / "config/pm_desk.json").read_text())["prompt_path"]
     for rel in ("config/pm_desk.json", "config/rule_book.json", "config/llm_settings.json",
-                "config/prompts/pm/pm_v1.md"):
+                prompt):
         (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy(REPO / rel, tmp_path / rel)
     _config(tmp_path, enabled=True)
@@ -319,8 +320,8 @@ def test_the_first_day_files_both_books_for_the_same_session_and_writes_one_row(
     assert "SPY" not in {p["symbol"] for p in rule[0]["positions"]}
     row, = _rec(root)
     assert (row["date"], row["as_of"], row["book"], row["bench"]) == ("2026-11-30", "2026-11-27", 1, 1)
-    assert got["problems"] == ["desk tools with no data: "
-                               "['filings', 'fundamentals', 'news']"]
+    assert got["problems"] == ["desk tools with no data: ['filings', 'fundamentals', "
+                               "'insider_trades', 'news', 'short_interest']"]
     assert (row["n_calls"], row["n_rule_calls"], row["spent"]) == (1, 1, got["cost_usd"])
     # saved with the attempt on the books BEFORE the model was asked, after it, and at the end
     assert cloud.saves == [["started"], ["end_turn"], ["end_turn"]]

@@ -160,7 +160,7 @@ The desk could not see what short sellers, insiders, the option market or analys
 
 | Tool | Where it comes from | Switch | What it can and cannot say |
 |---|---|---|---|
-| `short_interest` | The FINRA file the daily run already archives (T-432) | **on** | Shares sold short, twice a month, one to five weeks old. A row counts from the day it reached our archive, never from its settlement date. |
+| `short_interest` | The FINRA file the daily run already archives (T-432) | **on** | Shares sold short, twice a month, two to five weeks old. A row counts from the day it reached our archive, never from its settlement date. |
 | `insider_trades` | The insiders' own Form 4 filings at the SEC, up to 90 days back | **on** | Purchases and sales the insider chose to make. Two studies here found no edge in following insider purchases (T-144, T-381), and the tool says so: it is context. |
 | `options` | Alpaca's free option quotes, derived and about 15 minutes behind | **off** | What the market charges for movement, not a direction. Off until the owner rules on Alpaca's data terms (T-423). |
 | `analyst_estimates` | Alpha Vantage's free API, 25 requests a day | **off** | Earnings and sales estimates and how they were revised. No price targets: those are paid there. Off until the owner has made a free key. |
@@ -170,7 +170,7 @@ Rules that hold for all four:
 1. **The set that is on when the first call is filed belongs to cohort 1.** Switching one on or off later is a change of tools and starts a new cohort. So the two that are off should be settled before the desk is switched on.
 2. **Off means absent.** The model is not offered the tool and no alarm names it. **On with nothing to read from** is named to the model, in the log and in the daily report, like any other tool without data.
 3. **No look-ahead.** Rows and filings dated after the call's date are not shown. `options` and `analyst_estimates` can only show today, so they are absent when an earlier date is looked at.
-4. **A new stock must also be looked up in `short_interest`** before it goes into the book (one request covers all of them), under the same check as the four readings already required. The other three are left to the model's judgement.
+4. **A new stock must also be looked up in `short_interest`** before it goes into the book (one request covers twelve names), under the same check as the four readings already required. The other three are left to the model's judgement.
 5. **Context, not signals.** No source changes a weight by rule, and no improvement is claimed for any of them.
 
 Prompt `pm/v2` describes the new tools and is otherwise `pm/v1`. The tool-call limits go from 36 to 48 (weekly review) and from 10 to 14 (daily check). Every money limit is unchanged.
@@ -181,9 +181,9 @@ Prompt `pm/v2` describes the new tools and is otherwise `pm/v1`. The tool-call l
 
 **Why.** Every position carries a stop that sells it by rule, and nothing here shows whether the stops help. In the case studies of *Machine Learning for Trading* a stop-loss raised the Sharpe ratio in 13 % of the 92 settings tried (in-sample, on other strategies than this one). So the daily row gains one more value, `no_stops`.
 
-**What it is.** The desk's own filed calls, replayed by the same code with the same costs, band, timing and pauses, except that a stop never sells. The desk refuses to list a stopped name again for five sessions, so a stopped name leaves the next call without the model having chosen to sell it. That name is therefore kept, at whatever weight it has drifted to, until a later call lists it again or its own `review_by` date passes. A name left out for any other reason is sold as usual. If the calls' weights and the kept names come to more than the whole book, all are scaled down in proportion.
+**What it is.** The desk's own filed calls, replayed by the same code with the same costs, band, timing and pauses, except that a stop never sells. The desk refuses to list a stopped name again for five sessions, so a stopped name leaves the next call without the model having chosen to sell it. That name is therefore kept, at whatever weight it has drifted to, until a later call lists it again or its own `review_by` date passes. A name left out for any other reason is sold as usual. If the call's weights and the kept names come to more than the whole book, the kept names stay as they are and the call's weights are scaled down in proportion to fit what they leave.
 
-**What it is not.** It is not what the desk would have done without stops: the desk sees its real book, and goes on choosing with the cash its stops raised. It decides nothing. It is reported beside the book as a plain return with the number of stops that have fired, and at the 6- and 12-month reads in the same way. Changing the stop rule is a new cohort and the owner's decision.
+**What it is not.** It is not what the desk would have done without stops: the desk sees its real book, and goes on choosing with the cash its stops raised. It decides nothing, and the model is not shown it. It is reported beside the book as a plain return with the number of stops that have fired, and at the 6- and 12-month reads in the same way. Changing the stop rule is a new cohort and the owner's decision.
 
 **Trials consumed: 0.** Nothing here is fitted to history and no backtest is run.
 

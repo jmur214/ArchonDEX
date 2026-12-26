@@ -25,6 +25,10 @@ past value that computes differently later (a split the price source had not app
 corrected in place, keeps its first value beside it, and is reported. So a STOP is final only
 when a LATER DAY's prices show the same one again, however long ago the session it belongs to;
 nothing is spent in between.
+
+Beside the book and its control each row carries ``no_stops`` (T-454): the same filed calls
+replayed as if no stop ever sold. It decides nothing, and when it cannot be valued the row is
+written without it, as it is without the control.
 """
 from __future__ import annotations
 
@@ -227,9 +231,11 @@ def by_session(series: Any) -> Dict[str, float]:
 def correct(rows: List[Dict[str, Any]], values: Dict[str, Dict[str, float]]) -> Optional[str]:
     """Bring recorded values in line with what the same sessions compute to today, keeping
     the first value beside the new one; a value a row never had (the control could not be
-    valued that day) is filled in and marked. Returns what changed, or None."""
-    worst = (0.0, "")
+    valued that day) is filled in and marked. Returns what changed (the largest change of
+    each value, so one of the comparisons cannot hide the book's own), or None."""
+    changed = []
     for key, now in values.items():
+        worst = (0.0, "")
         for r in rows:
             if key not in r and r["as_of"] in now:
                 r[key], r[f"{key}_filled"] = now[r["as_of"]], True
@@ -237,9 +243,11 @@ def correct(rows: List[Dict[str, Any]], values: Dict[str, Dict[str, float]]) -> 
             if gap > MOVED_TOLERANCE:
                 r.setdefault(f"{key}_first", r[key])
                 r[key] = now[r["as_of"]]
-                worst = max(worst, (gap, f"{key} on {r['as_of']}"))
-    return (f"a past value changed: {worst[1]} by {worst[0]:.4f}; the record is corrected and "
-            f"keeps the first value" if worst[1] else None)
+                worst = max(worst, (gap, r["as_of"]))
+        if worst[1]:
+            changed.append(f"{key} on {worst[1]} by {worst[0]:.4f}")
+    return (f"a past value changed: {', '.join(changed)}; the record is corrected and keeps "
+            f"the first value" if changed else None)
 
 
 def add_rows(rows: List[Dict[str, Any]], values: Dict[str, Dict[str, float]],
@@ -274,6 +282,7 @@ def run_step(root: Any, *, now: _dt.datetime, client: Any = None,
              elapsed: Callable[[], float] = lambda: 0.0, cloud: Any = None,
              closes: Optional[Dict] = None, universe: Optional[List[str]] = None,
              session: Any = None, sec_get_json: Optional[Callable] = None,
+             sec_get_text: Optional[Callable] = None,
              out: Callable = print) -> Dict[str, Any]:
     """One day of the desk. Returns the block for the heartbeat: ``status`` is "off" while
     the switch is off, else the desk's state or the error that kept it from running;
@@ -286,7 +295,8 @@ def run_step(root: Any, *, now: _dt.datetime, client: Any = None,
     block: Dict[str, Any] = {"as_of": None, "status": "error", "problems": [], "cost_usd": 0.0}
     try:
         _run(root, cfg, block, now=now, client=client, elapsed=elapsed, cloud=cloud, closes=closes,
-             universe=universe, session=session, sec_get_json=sec_get_json, out=out)
+             universe=universe, session=session, sec_get_json=sec_get_json,
+             sec_get_text=sec_get_text, out=out)
     except NotToday as e:
         block["status"] = e.status
         block["problems"].append(f"{e}; no row written"
@@ -295,7 +305,7 @@ def run_step(root: Any, *, now: _dt.datetime, client: Any = None,
 
 
 def _run(root: Path, cfg: Dict[str, Any], block: Dict[str, Any], *, now, client, elapsed, cloud,
-         closes, universe, session, sec_get_json, out) -> None:
+         closes, universe, session, sec_get_json, sec_get_text, out) -> None:
     from intelligence.pm_desk import pm_book, pm_schema, pm_service
     from intelligence.rule_book import rule_book as rb
     from paper_trader.cloud_state import PM_DESK_STATE
@@ -367,6 +377,17 @@ def _run(root: Path, cfg: Dict[str, Any], block: Dict[str, Any], *, now, client,
         return ({} if ctl.nav is None else
                 {"rule_book": by_session(ctl.nav), "rule_book_bench": by_session(ctl.bench)})
 
+    def without_stops(halted: List[Tuple[str, Optional[str]]]
+                      ) -> Tuple[Dict[str, Dict[str, float]], List[str]]:
+        """({"no_stops": its values}, []) or, when it cannot be valued, ({}, [why])."""
+        try:
+            kept = pm_book.replay(desk_calls, closes, upto=upto, benchmark=bench, halted=halted,
+                                  stops=False)
+            check_held(trading(kept), closes, upto)
+        except (ValueError, NotToday) as e:
+            return {}, [f"the book without stops: {e}"]
+        return {"no_stops": by_session(kept.nav)}, []
+
     def write_row() -> None:
         """Value both books and write the session's row. A call dated ``upto`` starts on the
         next session, so it changes no value here."""
@@ -387,7 +408,9 @@ def _run(root: Path, cfg: Dict[str, Any], block: Dict[str, Any], *, now, client,
             except ValueError as e:
                 raise NotToday("error:record_unbuildable", str(e)) from e
             new = copy.deepcopy(rows)
-            values = {"book": by_session(book.nav), "bench": by_session(book.bench), **beside}
+            free, why_not = without_stops(halted)
+            values = {"book": by_session(book.nav), "bench": by_session(book.bench),
+                      **free, **beside}
             changed = correct(new, values)
             filled = add_rows(new, values, {
                 "date": today, "as_of": upto, "call": NOT_ASKED, "cost_usd": 0.0,
@@ -402,6 +425,8 @@ def _run(root: Path, cfg: Dict[str, Any], block: Dict[str, Any], *, now, client,
             raise NotToday("error:record_unbuildable", "the rows and their pauses do not agree")
         check_held(trading(book), closes, upto)
         rows[:] = new
+        block["stops_fired"] = sum(c["reason"] == "stop" for c in book.closed)
+        problems.extend(why_not)
         if changed:
             problems.append(changed)
         if filled:
@@ -448,8 +473,8 @@ def _run(root: Path, cfg: Dict[str, Any], block: Dict[str, Any], *, now, client,
     else:
         try:
             st = desk.run(root, make_call=True, closes=closes, universe=universe, now=utc,
-                          session=session, sec_get_json=sec_get_json, out=out,
-                          save=before_paying)
+                          session=session, sec_get_json=sec_get_json,
+                          sec_get_text=sec_get_text, out=out, save=before_paying)
         except Exception as e:   # noqa: BLE001 — the day's row and the save still follow
             st = {"status": f"error:{type(e).__name__}"}
             problems.append(f"desk: raised {type(e).__name__}: {str(e)[:120]}")
@@ -505,6 +530,7 @@ def _run(root: Path, cfg: Dict[str, Any], block: Dict[str, Any], *, now, client,
                                       else verdict.state, "why": verdict.why}
         block.update(status=state["state"], why=state["why"], n_days=len(rows), book=row["book"],
                      bench=row["bench"], rule_book=row.get("rule_book"),
+                     no_stops=row.get("no_stops"),
                      behind_points=round(fl.behind(row), 2))
         problems += fl.reads_due(rows, run_cfg["reads"], today=today)
         share = fl.voided_share(rows, run_cfg["voided_window"])
@@ -541,4 +567,7 @@ def step_line(block: Dict[str, Any]) -> str:
         out += (f" day {block['n_days']}: desk {block['book'] - 1:+.2%}, rule book "
                 + (f"{block['rule_book'] - 1:+.2%}" if block.get("rule_book") is not None else "-")
                 + f", SPY {block['bench'] - 1:+.2%}")
+        if block.get("no_stops") is not None:
+            out += (f", without its stops {block['no_stops'] - 1:+.2%} "
+                    f"({block.get('stops_fired', 0)} fired)")
     return out + (f" | PROBLEMS: {block['problems']}" if block.get("problems") else "")

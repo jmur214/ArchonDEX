@@ -145,6 +145,8 @@ def compare(root: Path = ROOT, *, client: Any = None, closes: Optional[Dict] = N
     closes, halted = as_recorded(root, desk_cfg, closes)
     books = {
         "desk": pm_book.replay(desk_calls, closes, upto=upto, benchmark=bench, halted=halted),
+        "desk_without_stops": pm_book.replay(desk_calls, closes, upto=upto, benchmark=bench,
+                                             halted=halted, stops=False),
         "rule_book": pm_book.replay(rule_calls, closes, upto=upto, benchmark=bench,
                                     band=rb.BAND, max_age_days=rb.MAX_CALL_AGE_DAYS)}
     since = max(b.nav.index[0] for b in books.values())
@@ -156,12 +158,14 @@ def compare(root: Path = ROOT, *, client: Any = None, closes: Optional[Dict] = N
     res: Dict[str, Any] = {"since": str(since.date()), "through": upto,
                            "sessions": int((books["desk"].nav.index > since).sum()),
                            "desk": ret(books["desk"].nav),
+                           "desk_without_stops": ret(books["desk_without_stops"].nav),
                            "rule_book": ret(books["rule_book"].nav),
                            "spy": ret(books["desk"].bench)}
     res["desk_minus_rule_book"] = round(res["desk"] - res["rule_book"], 4)
     res["desk_minus_spy"] = round(res["desk"] - res["spy"], 4)
     out(f"COMPARE  {res['since']} → {upto} ({res['sessions']} sessions): "
-        f"PM desk {res['desk']:+.2%} | rule book {res['rule_book']:+.2%} | "
+        f"PM desk {res['desk']:+.2%} (without its stops {res['desk_without_stops']:+.2%}) | "
+        f"rule book {res['rule_book']:+.2%} | "
         f"SPY {res['spy']:+.2%}")
     out("  Plain returns from the replayed calls, 5 bps turnover cost. One path each: "
         "see the pre-registrations for how little a short window says.")

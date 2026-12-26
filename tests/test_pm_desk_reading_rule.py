@@ -36,11 +36,12 @@ def _full(sym):
     return [(t, {"ticker": sym}, False) for t in pm_service.REQUIRED_READS]
 
 
-def test_a_new_name_owes_four_reads_and_a_failed_read_is_not_a_read():
+def test_a_new_name_owes_every_required_read_and_a_failed_read_is_not_a_read():
     t = _Tools(("price_stats", {"tickers": ["AMGN", "BRK-B"]}, False), ("fundamentals", {"ticker": "AMGN"}, False),
                ("news", {"ticker": "AMGN"}, True), *_full("REGN"))
     gaps = pm_service.research_gaps(["AMGN", "REGN", "BRK.B"], t, prev_call=None)
-    assert gaps == {"AMGN": ["filings", "news"], "BRK.B": ["fundamentals", "filings", "news"]}
+    assert gaps == {"AMGN": ["filings", "news", "short_interest"],
+                    "BRK.B": ["fundamentals", "filings", "news", "short_interest"]}
 
 
 def test_a_held_name_a_fund_and_an_unavailable_tool_owe_nothing_extra():
@@ -51,10 +52,19 @@ def test_a_held_name_a_fund_and_an_unavailable_tool_owe_nothing_extra():
     assert pm_service.research_gaps(["LH"], t, prev_call=None) == {}
 
 
+def test_a_list_counts_only_as_far_as_the_tool_answers_it():
+    """The tools that take a list answer the first 12 names; a 13th was asked, not read."""
+    names = [f"N{i:02d}" for i in range(14)]
+    t = _Tools(("price_stats", {"tickers": names}, False), offered=("price_stats",))
+    assert pm_service.research_gaps(names, t, prev_call=None) == {
+        "N12": ["price_stats"], "N13": ["price_stats"]}
+
+
 def test_the_message_names_each_gap_and_an_unreadable_answer_goes_to_the_firewall():
     review = pm_service.make_research_review(_Tools(*_full("REGN")), prev_call=None)
     msg = review("Here is my book.\n" + _reply([_pos("REGN", 0.1), _pos("LH", 0.1)]))
-    assert "LH: price_stats, fundamentals, filings, news" in msg and "REGN" not in msg
+    assert "LH: price_stats, fundamentals, filings, news, short_interest" in msg
+    assert "REGN" not in msg
     assert review(_reply([_pos("REGN", 0.1)])) is None
     assert review("no json here") is None and review(json.dumps({"positions": [1]})) is None
 

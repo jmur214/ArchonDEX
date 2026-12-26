@@ -962,8 +962,8 @@ UNIVERSE = ["AAA", "BBB", "CCC", "DDD", "SPY"]
 @pytest.fixture
 def root(tmp_path):
     """A bare app root carrying the REAL config, model settings and prompt."""
-    for rel in ("config/pm_desk.json", "config/llm_settings.json",
-                "config/prompts/pm/pm_v1.md"):
+    prompt = json.loads((REPO / "config/pm_desk.json").read_text())["prompt_path"]
+    for rel in ("config/pm_desk.json", "config/llm_settings.json", prompt):
         (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy(REPO / rel, tmp_path / rel)
     return tmp_path
@@ -972,6 +972,23 @@ def root(tmp_path):
 def _panel(closes):
     cut = pd.Timestamp(NOW.date())
     return {k: v[v.index < cut] for k, v in closes.items()}
+
+
+def _short_file(root, *rows):
+    """A short-interest archive in the shape the daily run keeps. A row is a dict of what
+    matters to a test; the rest is an ordinary NYSE stock that arrived on time."""
+    df = pd.DataFrame([{
+        "accountingYearMonthNumber": 20261113, "symbolCode": "AAA", "issueName": "AAA Inc.",
+        "issuerServicesGroupExchangeCode": "A", "marketClassCode": "NYSE",
+        "currentShortPositionQuantity": 1_100_000, "previousShortPositionQuantity": 1_000_000,
+        "stockSplitFlag": None, "averageDailyVolumeQuantity": 500_000,
+        "daysToCoverQuantity": 2.2, "revisionFlag": None, "changePercent": 10.0,
+        "changePreviousNumber": 100_000, "settlementDate": "2026-11-13",
+        "archive_vintage": "2026-11-23", "recovered": False, **r} for r in rows])
+    p = root / "data/positioning/finra_short_interest.parquet"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    df.to_parquet(p, index=False)
+    return p
 
 
 def _run(root, closes, replies=None, **kw):
@@ -1010,7 +1027,8 @@ def test_runner_call_files_one_call_then_refuses_to_pay_for_the_date_twice(root,
     assert [r["symbol"] for r in result["rows"]] == ["AAA", "CCC", "SPY"]
     call = json.loads(Path(st["call_path"]).read_text())
     assert call["as_of"] == AS_OF and len(call["positions"]) == 2
-    assert call["provenance"]["prompt_version"] == "pm/v1"
+    assert call["provenance"]["prompt_version"] == "pm/v2"
+    assert call["provenance"]["sources_on"] == ["insider_trades", "short_interest"]
     spend = [json.loads(x)["cost_usd"] for x in (
         root / "data" / "intel" / "pm_desk" / "spend.jsonl").read_text().splitlines()]
     assert spend[0] == 9.0 and len(spend) == 2          # the most it could cost, booked first
@@ -1181,9 +1199,11 @@ def test_runner_reads_the_membership_file_and_the_news_panel_from_its_root(root,
     (root / "data/macro_data/alt").mkdir(parents=True)
     (root / "data/macro_data/alt/edgar_company_tickers.json").write_text(json.dumps(
         {"fetched_at": "2026-11-28", "data": {"0": {"cik_str": 1234, "ticker": "AAA"}}}))
+    _short_file(root, {})
     lines = []
     st = runner.run(root, closes=_panel(closes), session=FakeSession([]), now=NOW,
-                    sec_get_json=lambda url: FACTS, out=lines.append)
+                    sec_get_json=lambda url: FACTS, sec_get_text=lambda url: None,
+                    out=lines.append)
     assert st["status"] == "dry_run"
     assert st["universe"] == 3 + 21 and st["tools_unavailable"] == []   # GONE left in June
     assert st["priced"] == 4                                 # AAA, BBB, CCC and SPY

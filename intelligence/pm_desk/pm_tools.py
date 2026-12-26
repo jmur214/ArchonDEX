@@ -15,6 +15,9 @@ fundamentals, filings or a calendar. These tools are that missing desk:
   event_calls       our 8-K event desk's forward calls
   track_record      this desk's own closed positions against SPY
 
+``pm_sources`` holds four more, each behind its own switch (T-454): short interest, insider
+trades, options and analyst estimates. They arrive here as ``PMData.extra``.
+
 Same posture as ``intelligence.analyst.agentic_tools`` and the SAME dispatcher
 (``AgenticTools`` with this catalogue): read-only, every backing reader INJECTED, every
 result scrubbed and size-bounded, every failure an ``is_error`` result and never a
@@ -40,6 +43,7 @@ from intelligence.pm_desk.pm_book import BENCHMARK, BookState
 
 MAX_RESULT_CHARS = 9000
 MAX_SCREEN_ROWS = 40
+MAX_TICKERS = 12             # answered in one call by a tool that takes a list
 _SEC_FACTS = "https://data.sec.gov/api/xbrl/companyfacts/CIK{cik:010d}.json"
 _SEC_SUBS = "https://data.sec.gov/submissions/CIK{cik:010d}.json"
 
@@ -62,7 +66,7 @@ PM_TOOL_SPECS: Dict[str, Dict[str, Any]] = {
             "required": ["sort_by"], "additionalProperties": False},
     },
     "price_stats": {
-        "description": "Multi-timeframe price statistics for up to 12 tickers: returns "
+        "description": f"Multi-timeframe price statistics for up to {MAX_TICKERS} tickers: returns "
                        "over 1w/1m/3m/6m/12m, the same minus SPY, distance from the "
                        "50- and 200-day averages and the 52-week high, 3-month "
                        "volatility and 12-month max drawdown.",
@@ -520,6 +524,15 @@ def make_cik_of(ticker_map: Dict[str, Any]) -> Callable[[str], Optional[int]]:
 
 
 # ── the reader set ─────────────────────────────────────────────────────────────
+@dataclass(frozen=True)
+class ExtraTool:
+    """One switched-on source from ``pm_sources``: what the model is told about it, and what
+    answers. ``reader`` None: it is on and has nothing to read from, which is named like any
+    other tool without data. A source that is switched off is simply not in ``PMData.extra``."""
+    spec: Dict[str, Any]
+    reader: Optional[Reader] = None
+
+
 @dataclass
 class PMData:
     """Everything the tools may read, injected by the runner (or a test)."""
@@ -534,6 +547,7 @@ class PMData:
     cik_of: Optional[Callable[[str], Optional[int]]] = None
     rates_reader: Optional[Reader] = None
     events_reader: Optional[Reader] = None
+    extra: Dict[str, ExtraTool] = field(default_factory=dict)      # the sources switched on
     _stats: Optional[pd.DataFrame] = field(default=None, repr=False)
 
     def stats(self) -> pd.DataFrame:
@@ -577,7 +591,7 @@ def build_pm_readers(data: PMData) -> Dict[str, Reader]:
     def price_stats(inp: Dict[str, Any]) -> Any:
         st = data.stats()
         out = []
-        for t in [_sym(x) for x in (inp.get("tickers") or [])][:12]:
+        for t in [_sym(x) for x in (inp.get("tickers") or [])][:MAX_TICKERS]:
             out.append(_row(t, st.loc[t], _FULL_KEYS) if t in st.index
                        else {"symbol": t, "error": "no price data for this symbol"})
         return out
@@ -641,13 +655,15 @@ def build_pm_readers(data: PMData) -> Dict[str, Reader]:
         readers["rates"] = data.rates_reader
     if data.events_reader is not None:
         readers["event_calls"] = data.events_reader
+    readers.update({name: t.reader for name, t in data.extra.items() if t.reader is not None})
     return readers
 
 
 def build_pm_tools(data: PMData) -> AgenticTools:
-    return AgenticTools(readers=build_pm_readers(data), catalogue=PM_TOOL_SPECS,
+    catalogue = {**PM_TOOL_SPECS, **{name: t.spec for name, t in data.extra.items()}}
+    return AgenticTools(readers=build_pm_readers(data), catalogue=catalogue,
                         max_result_chars=MAX_RESULT_CHARS)
 
 
 def unavailable_tools(tools: AgenticTools) -> List[str]:
-    return sorted(set(PM_TOOL_SPECS) - set(tools.readers))
+    return sorted(set(tools.catalogue) - set(tools.readers))

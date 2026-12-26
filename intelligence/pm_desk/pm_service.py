@@ -40,7 +40,8 @@ from intelligence.analyst.cost_governor import CostGovernor
 from intelligence.pm_desk import pm_book
 from intelligence.pm_desk.pm_schema import (
     MAX_POSITIONS, MAX_STOP, MAX_WEIGHT, MIN_STOP, validate_portfolio_call)
-from intelligence.pm_desk.pm_tools import _FULL_KEYS, _row, one_spelling, unavailable_tools
+from intelligence.pm_desk.pm_tools import (
+    _FULL_KEYS, MAX_TICKERS, _row, one_spelling, unavailable_tools)
 
 DAILY_MAX_TURNOVER = 0.30
 MAX_REJECTED_WEIGHT_SHARE = 0.5
@@ -111,13 +112,13 @@ def build_pm_bundle(*, as_of: str, mode: str, data, tools, prev_call: Optional[d
 
 
 # ── what the prompt requires before a name goes into the book ──────────────────
-REQUIRED_READS = ("price_stats", "fundamentals", "filings", "news")
+REQUIRED_READS = ("price_stats", "fundamentals", "filings", "news", "short_interest")
 
 
 def research_gaps(symbols: List[str], tools, *, prev_call: Optional[dict],
                   funds=frozenset()) -> Dict[str, List[str]]:
     """{new name: the required reads that were not made}, over the tools this run offered. The prompt says to read a name's
-    prices, fundamentals, filings and news before it goes into the book; on the first paid
+    prices, fundamentals, filings, news and short interest before it goes into the book; on the first paid
     call (2026-12-16) the desk bought seven names and had read the filings of two. A name
     already held needs no second introduction; a fund has no filings or fundamentals."""
     read: Dict[str, set] = {t: set() for t in REQUIRED_READS}
@@ -126,7 +127,8 @@ def research_gaps(symbols: List[str], tools, *, prev_call: Optional[dict],
             continue
         inp = rec.get("input") if isinstance(rec.get("input"), dict) else {}
         many = inp.get("tickers")
-        for s in [inp.get("ticker")] + (list(many) if isinstance(many, (list, tuple)) else [many]):
+        many = list(many)[:MAX_TICKERS] if isinstance(many, (list, tuple)) else [many]
+        for s in [inp.get("ticker")] + many:
             if s:
                 read[rec["tool"]].add(one_spelling(s))
     held = {one_spelling(p["symbol"]) for p in (prev_call or {}).get("positions", []) or []}
@@ -156,8 +158,10 @@ def make_research_review(tools, *, prev_call: Optional[dict], funds=frozenset())
         if not gaps:
             return None
         listed = "; ".join(f"{s}: {', '.join(t)}" for s, t in gaps.items())
+        offered = {t["name"] for t in tools.specs()}
+        rule = [t for t in REQUIRED_READS if t in offered]
         return ("This book is not filed yet. Your instructions say to read a name's "
-                "price_stats, fundamentals, filings and news before it goes into the book. "
+                f"{', '.join(rule)} before it goes into the book. "
                 f"Not read so far: {listed}. Read what is missing for the names you want to "
                 "keep, or drop the name. Then return the whole final portfolio JSON again, "
                 "changed or not.")
@@ -315,7 +319,7 @@ def _run(as_of, *, mode, data, tools, prev_call, prompt_path, pm_call, governor,
             "model_id_served": str(resp.get("model_id_served", model_id_requested)),
             "prompt_version": prompt_version, "prompt_sha256": prompt_sha,
             "input_bundle_sha256": sha, "tool_trace": tools.trace_dicts(),
-            "n_tool_calls": n_calls,
+            "n_tool_calls": n_calls, "sources_on": sorted(data.extra),
             "agentic_stopped": stopped},
         usage={"input_tokens": int(usage.get("input_tokens", 0) or 0),
                "output_tokens": int(usage.get("output_tokens", 0) or 0),

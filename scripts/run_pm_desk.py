@@ -15,7 +15,7 @@ would get, lists the tools that are wired, and prints the projected cost — eve
 the paid call. Every external input is injectable (``run(...)``), so the whole path is
 tested offline.
 
-Config: config/pm_desk.json (universe, budget, limits) and the ``pm`` tier in
+Config: config/pm_desk.json (universe, sources, budget, limits) and the ``pm`` tier in
 config/llm_settings.json. Scorecard: docs/Sources/prereg_pm_desk_scorecard_2026-12-07.md.
 """
 from __future__ import annotations
@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
@@ -35,22 +36,26 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from intelligence.analyst.cost_governor import CostGovernor, GovernorConfig  # noqa: E402
-from intelligence.pm_desk import pm_book, pm_service  # noqa: E402
+from intelligence.pm_desk import pm_book, pm_service, pm_sources  # noqa: E402
 from intelligence.pm_desk.pm_adapter import HARD_COST  # noqa: E402
 from paper_trader.pm_desk_step import as_recorded  # noqa: E402
 from intelligence.pm_desk.pm_tools import (  # noqa: E402
-    PMData, build_pm_tools, make_cik_of, make_news_fn, unavailable_tools)
+    ExtraTool, PMData, build_pm_tools, make_cik_of, make_news_fn, unavailable_tools)
 
 CONFIG_REL = "config/pm_desk.json"
 LLM_SETTINGS_REL = "config/llm_settings.json"
 TICKER_MAP_REL = "data/macro_data/alt/edgar_company_tickers.json"
 NEWS_PANEL_REL = "data/intel/news_panel"
+SHORT_INTEREST_REL = "data/positioning/finra_short_interest.parquet"
 PRICE_CHUNK = 120
 PANEL_LOOKBACK_DAYS = 400
 # New York time. The record buys at the NEXT session's close after the call's date, which is
 # today's: a call made after that close would be credited with news the price already had.
 # 12:30 leaves a call its time before the earliest close (13:00 on a half day).
 LATEST_CALL_ET = dt.time(12, 30)
+OPTION_BAND = 0.20                 # strikes within 20% of the price
+OPTION_EXPIRY_DAYS = (30, 90)      # the monthly expiry nearest each
+OPTION_SECONDS = 20.0              # one stock, every request together
 
 
 def load_config(root: Path) -> Dict[str, Any]:
@@ -140,19 +145,112 @@ def _news_fn(root: Path, cutoff: Any) -> Optional[Callable]:
     return make_news_fn(panel, cutoff)
 
 
-def _sec_readers(root: Path, sec_get_json: Optional[Callable]):
-    """(sec_get_json, cik_of) or (None, None). The network reader is the event desk's own
-    SEC helper — it stays on sec.gov and carries the project's existing request identity."""
+def _sec_readers(root: Path, sec_get_json: Optional[Callable],
+                 sec_get_text: Optional[Callable] = None):
+    """(sec_get_json, cik_of, sec_get_text) or Nones. The network reader is the event desk's
+    own SEC helper — it stays on sec.gov and carries the project's existing request identity.
+    A caller that injects the JSON reader injects the text one too, or has none."""
     try:
         cik_of = make_cik_of(json.loads((root / TICKER_MAP_REL).read_text()))
     except Exception:   # noqa: BLE001 — no map, no SEC tools; the bundle says so
-        return None, None
+        return None, None, None
     if sec_get_json is None:
         from intelligence.event_call.eightk_body import _get
 
         def sec_get_json(url: str) -> Dict[str, Any]:
             return _get(url, json_=True)
-    return sec_get_json, cik_of
+        sec_get_text = sec_get_text or _get
+    return sec_get_json, cik_of, sec_get_text
+
+
+def fetch_option_rows(client: Any, symbol: str, price: float, now: dt.datetime) -> Dict[str, Any]:
+    """One stock's option rows at two monthly expiries, through the options archiver's own
+    reader and its real-quote rule. Nothing is stored. The quotes say which session they are
+    from: before the open that is still the last one."""
+    from scripts import archive_options_snapshots as arch
+    today = now.astimezone(arch.ET).date()
+    client.set_budget(OPTION_SECONDS)
+    lo, hi = round(price * (1 - OPTION_BAND), 2), round(price * (1 + OPTION_BAND), 2)
+    listed = arch.contracts_frame(client.contracts(
+        symbol, today + dt.timedelta(days=7), today + dt.timedelta(days=160), lo, hi))
+    listed = listed[listed["root"].astype(str).eq(symbol)]
+    monthly = arch.select_expiries(listed["expiry"], today, 0, 12)
+    if not monthly:
+        raise pm_sources.NoUsableQuotes
+    expiries = sorted({min(monthly, key=lambda e: abs((e - today).days - n))
+                       for n in OPTION_EXPIRY_DAYS})
+    cfg = arch.ArchiveConfig(
+        underlyings=(arch.UnderlyingSpec(symbol, "stock"),), feed="indicative",
+        strike_band=OPTION_BAND, n_weekly=0, n_monthly=len(expiries), horizon_days=160,
+        coverage_floor=1.0, min_real_per_underlying=1, wall_budget_seconds=OPTION_SECONDS, md5="")
+    chain: Dict[str, Any] = {}
+    for e in expiries:
+        chain.update(client.chain(symbol, e, lo, hi, cfg.feed))
+    stamped = arch.snapshots_frame(chain, today)[0]["quote_ts"].dropna()
+    if stamped.empty:
+        raise pm_sources.NoUsableQuotes
+    day = stamped.dt.tz_convert(arch.ET).dt.date.mode().iloc[-1]      # most quotes' session
+    ref = arch.reference_prices(client, cfg, day)[0].get(symbol)
+    if ref is None:
+        raise pm_sources.NoUsableQuotes
+    rows = arch.build_rows(chain, listed, cfg.underlyings[0], ref, cfg, expiries, day, "desk", now)
+    # yesterday's quotes belong to yesterday's close, not to this morning's price
+    return {"rows": rows, "day": day,
+            "price": ref.underlying_price if day == today else ref.underlying_day_close}
+
+
+def _option_rows(root: Path, now: dt.datetime) -> Optional[Callable[[str, float], Dict[str, Any]]]:
+    """fetch(symbol, price), or None without the paper data keys."""
+    from scripts import archive_options_snapshots as arch
+    try:
+        client = arch.AlpacaReadClient(*arch.load_keys(root / ".env"))
+    except arch.KeysError:
+        return None
+    return lambda symbol, price: fetch_option_rows(client, symbol, price, now)
+
+
+def _estimates_service() -> Optional[pm_sources.AlphaVantage]:
+    key = os.environ.get(pm_sources.AV_KEY_ENV, "").strip()
+    return pm_sources.AlphaVantage(key) if key else None
+
+
+def source_switches(cfg: Dict[str, Any]) -> Dict[str, bool]:
+    """{source: is it on}. RAISES ValueError on an entry it does not understand: a misspelt
+    name or a quoted "false" would otherwise pass for a decision nobody made."""
+    out = {}
+    for name, entry in (cfg.get("sources") or {}).items():
+        if name.startswith("_"):
+            continue
+        on = entry.get("on") if isinstance(entry, dict) else None
+        if name not in pm_sources.SOURCE_SPECS or not isinstance(on, bool):
+            raise ValueError(f"sources.{name} in {CONFIG_REL} is not a known source with "
+                             f'"on": true or false')
+        out[name] = on
+    return out
+
+
+def build_sources(switches: Dict[str, bool], root: Path, data: PMData, *, backdated: bool,
+                  sec_get_text: Optional[Callable], now: dt.datetime,
+                  out=print) -> Dict[str, ExtraTool]:
+    """The sources that are switched on, each with what it can read from in this run (None:
+    nothing). Options and estimates only exist for today, so a look back has neither."""
+    make = {
+        "short_interest": lambda: pm_sources.short_interest_tool(root / SHORT_INTEREST_REL, data),
+        "insider_trades": lambda: pm_sources.insider_trades_tool(data, sec_get_text),
+        "options": lambda: (None if backdated
+                            else pm_sources.options_tool(_option_rows(root, now), data)),
+        "analyst_estimates": lambda: (None if backdated else pm_sources.analyst_estimates_tool(
+            _estimates_service(), data)),
+    }
+    extra = {}
+    for name in sorted(n for n, on in switches.items() if on):
+        try:
+            reader = make[name]()
+        except Exception as e:   # noqa: BLE001 — one broken source does not stop the desk
+            out(f"PM-DESK  source {name} could not be read: {type(e).__name__}")
+            reader = None
+        extra[name] = ExtraTool(pm_sources.SOURCE_SPECS[name], reader)
+    return extra
 
 
 def too_late_today(now: dt.datetime) -> bool:
@@ -179,6 +277,7 @@ def build_governor(cfg: Dict[str, Any], root: Path, tier: Dict[str, Any]) -> Cos
 def run(root: Path = ROOT, *, as_of: Optional[str] = None, mode: str = "auto",
         make_call: bool = False, client: Any = None, closes: Optional[Dict] = None,
         session: Any = None, sec_get_json: Optional[Callable] = None,
+        sec_get_text: Optional[Callable] = None,
         universe: Optional[List[str]] = None, now: Optional[dt.datetime] = None,
         save: Optional[Callable[[], bool]] = None,
         out=print) -> Dict[str, Any]:
@@ -198,6 +297,11 @@ def run(root: Path = ROOT, *, as_of: Optional[str] = None, mode: str = "auto",
     def stop(status: str, why: str) -> Dict[str, Any]:
         out(f"PM-DESK  {status} — {why}; no call")
         return {"as_of": as_of, "status": status, "bad_call_files": bad}
+
+    try:
+        switches = source_switches(cfg)
+    except ValueError as e:
+        return stop("error:config", str(e))
 
     # prices first: the call's date is the last COMPLETED session in the panel. The panel
     # carries every name a filed call ever held (a holding may have left the index since),
@@ -238,7 +342,7 @@ def run(root: Path = ROOT, *, as_of: Optional[str] = None, mode: str = "auto",
         mode = pick_mode(cfg, prior, as_of)
     news_cut = news_cutoff(as_of, last_session, now)
 
-    sec_fn, cik_of = _sec_readers(root, sec_get_json)
+    sec_fn, cik_of, sec_text = _sec_readers(root, sec_get_json, sec_get_text)
     try:
         from intelligence.analyst.agentic_readers import build_readers
         shared = build_readers(root, as_of)
@@ -250,6 +354,8 @@ def run(root: Path = ROOT, *, as_of: Optional[str] = None, mode: str = "auto",
                   cik_of=cik_of,
                   rates_reader=shared.get("query_rate_path"),
                   events_reader=shared.get("query_events"))
+    data.extra = build_sources(switches, root, data, backdated=backdated,
+                               sec_get_text=sec_text, now=now, out=out)
     tools = build_pm_tools(data)
     projected = float(cfg["budget"]["projected_cost_usd"][mode])
     governor = build_governor(cfg, root, tier)
@@ -339,6 +445,31 @@ def run(root: Path = ROOT, *, as_of: Optional[str] = None, mode: str = "auto",
     return status
 
 
+def source_use(calls: List[dict]) -> Dict[str, List[int]]:
+    """{source: [weekly reviews it was used in, weekly reviews it was on in]}: what the
+    scorecard's 4-week read asks of each of them."""
+    out: Dict[str, List[int]] = {}
+    for prov in (c["provenance"] for c in calls if c["mode"] == "weekly_review"):
+        used = {t["tool"] for t in prov.get("tool_trace") or [] if not t["is_error"]}
+        for name in prov.get("sources_on") or []:
+            n = out.setdefault(name, [0, 0])
+            n[0] += name in used
+            n[1] += 1
+    return out
+
+
+def cohort_changes(calls: List[dict]) -> List[str]:
+    """Each filed call whose model, prompt or switched-on sources differ from the call before.
+    By the scorecard a new cohort starts there, and cohorts are never pooled."""
+    def made_by(c: dict) -> Dict[str, Any]:
+        p = c["provenance"]
+        return {"model": p["model_id_served"], "prompt": p["prompt_sha256"][:8],
+                "sources": p.get("sources_on") or []}
+    pairs = [(b["as_of"], made_by(a), made_by(b)) for a, b in zip(calls, calls[1:])]
+    return [f"{day}: " + "; ".join(f"{k} {was[k]} → {now[k]}" for k in was if was[k] != now[k])
+            for day, was, now in pairs if was != now]
+
+
 def report(root: Path = ROOT, *, client: Any = None, closes: Optional[Dict] = None,
            out=print) -> Dict[str, Any]:
     """The record so far: the replayed book against SPY, and what is held."""
@@ -363,6 +494,18 @@ def report(root: Path = ROOT, *, client: Any = None, closes: Optional[Dict] = No
     out(f"PM-DESK RECORD through {upto}: {s}")
     out("  Plain returns, replayed from the filed calls with 5 bps turnover cost. Too short "
         "for any risk-adjusted figure until the scorecard's first read.")
+    s["stops_fired"] = sum(c["reason"] == "stop" for c in book.closed)
+    kept = pm_book.replay(calls, closes, upto=upto, benchmark=cfg["benchmark"], halted=halted,
+                          stops=False)
+    s["return_without_stops"] = round(float(kept.nav.iloc[-1] - 1.0), 4)
+    out(f"  The same calls if no stop ever sold: {s['return_without_stops']:+.2%} "
+        f"({s['stops_fired']} stop(s) fired). A comparison; it decides nothing.")
+    s["source_use"], s["cohort_changes"] = source_use(calls), cohort_changes(calls)
+    for name, (used, on) in s["source_use"].items():
+        out(f"  source {name}: used in {used} of {on} weekly reviews"
+            + ("" if used else " — UNUSED"))
+    for change in s["cohort_changes"]:
+        out(f"  NEW COHORT from {change} (never pooled with the calls before it)")
     for p in book.positions:
         out(f"  {p['symbol']:<6} w={p['weight']:.3f} since {p['entry_date']} "
             f"ret={p['return_since_entry']} spy={p['spy_return_since_entry']} "
@@ -420,4 +563,6 @@ def main(argv: Optional[List[str]] = None) -> int:
 
 
 if __name__ == "__main__":
+    from core.env import load_local_env
+    load_local_env()             # the laptop's keys; a container has its own
     sys.exit(main())
