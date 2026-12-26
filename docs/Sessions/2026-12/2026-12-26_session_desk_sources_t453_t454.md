@@ -21,13 +21,13 @@
 - Alpha Vantage answers a refused request with HTTP 200 and quotes the caller's key in the message, so no service's own words are passed on: only our name for what went wrong.
 - When several past values of the desk's record were corrected in one day, the daily report named only the largest change. Now it names each.
 - This container cannot reach the SEC, Alpaca or Alpha Vantage. Nothing in T-454 has met a live answer yet.
-- The independent review found seven defects that 51 passing tests had missed. Five were one habit: an answer the code could not understand, or had set aside, was reported as "nothing happened". Every one is now counted or refused by name.
+- The independent review found seven defects that 51 passing tests had missed. Four were one habit: what the code could not understand, or had set aside, went unmentioned (trades in options, unclear rows, shares without a price, estimates in another shape). Each is now counted or refused by name.
 - Writing the rule a second time, from the text alone, and replaying random books through both versions found the one case where the code broke its own rule.
 
 ## Pick up next time
 
 - On the laptop, no spend: `python -m scripts.run_pm_desk --ask AAPL` for two or three companies and `BRK.B`, each answer compared by hand with the filing or the file (`[NN-FIRST-ARTIFACT]`).
-- The user's: a free Alpha Vantage key; the ruling on Alpaca's data terms (T-423); the merge of `claude/awesome-pascal-1ra6tp`; the word to switch the desk on.
+- The user's: a free Alpha Vantage key; the ruling on Alpaca's data terms (T-423), which the desk's own prices wait for as well as the options (about 530 names' closes a day); the merge of `claude/awesome-pascal-1ra6tp`; the word to switch the desk on, with the card's proposed amendment of 2026-12-17.
 - T-453 has had no independent review.
 
 ## Files touched

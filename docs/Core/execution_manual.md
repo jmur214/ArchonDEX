@@ -2722,6 +2722,7 @@ Under `sources` in `config/pm_desk.json`, code `intelligence/pm_desk/pm_sources.
 
 - **Settle the two that are off before `enabled` is turned on.** Switching a source after the first
   filed call is a change of tools: it starts a new cohort, and the one-year read starts again.
+  The ruling on Alpaca's terms covers the desk's own prices too (about 530 names' closes a day).
 - Off = the model is not offered it. On with nothing to read = named in `unavailable=`, to the model
   and in the daily report. A misspelt switch, or `"false"` in quotes, is `error:config`: no call.
 - Before switching on, run `--ask` for two or three companies and for `BRK.B`, and compare each
