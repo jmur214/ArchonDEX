@@ -833,3 +833,31 @@ broken, and the daily INTEL line prints them (`inputs_degraded=...`). `special_s
 every day, because its watcher has been dead since 2026-07-02.
 
 **Revert ID:** revert the T-442 commit; `bundle_version` returns to `analyst_input/v2`.
+
+## `pm/v2` — the PM desk is told about four more sources (2026-12-26, T-454; the desk is switched OFF)
+
+**Version + file:** `pm/v2` — `config/prompts/pm/pm_v2.md` (copied from `pm_v1.md`, then edited). `pm/v1`
+was written with the desk on 2026-12-07 and has no entry here; its one paid test call is outside the record.
+
+**Scope of change.** One section, "How to work". `short_interest` joins the readings a new name needs, and
+two bullets are new: what `insider_trades`, `options` and `analyst_estimates` are for (context, not signals
+to follow), and that a tool which was not offered is something the model cannot see. Everything else is
+byte-identical. The tools themselves changed with it (`sources` in `config/pm_desk.json`), and the tool-call
+limits went from 36 to 48 (weekly review) and from 10 to 14 (daily check). No money limit moved.
+
+**Trigger.** Known limit 3 of the desk's card: it could not see what short sellers, insiders, the option
+market or analysts are doing. The short-interest file was collected every fortnight and read by nothing.
+Not triggered by a bad result: no call has been filed.
+
+**Pre-stated outcome measure** (on the card, before the first call), read at the 4-week read:
+1. Each source that is on has returned data for a named stock.
+2. Each has been used in at least one weekly review in two. One that has not is reported as unused, and is
+   not made compulsory to rescue it.
+3. No improvement in the returns is claimed for any of them, so none is a failure of this change.
+
+**Revert ID:** in `config/pm_desk.json` set `prompt_path` to `config/prompts/pm/pm_v1.md`, `prompt_version`
+to `pm/v1`, all four `sources` to false and `max_tool_calls` to 36 and 10.
+
+**Cohort note.** No boundary: no call was filed under `pm/v1`, so `pm/v2` and the sources that are on at the
+first filed call are cohort 1. Every filed call records them (`provenance.prompt_version`, `sources_on`), and
+`--report` prints `NEW COHORT from <date>` when any of them changes.

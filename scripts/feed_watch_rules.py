@@ -192,7 +192,8 @@ CHECKS: dict[str, Check] = {
     "regsho": Check("Daily short-sale volume (FINRA Reg SHO)", _NOBODY, date(2026, 7, 28),
                     on_nyse_sessions,
                     "The daily run looks back about ten days; an older day needs a pull by hand."),
-    "finra_short_interest": Check("Short interest (FINRA, twice a month)", _NOBODY,
+    "finra_short_interest": Check("Short interest (FINRA, twice a month)",
+                                  "Only the PM desk reads it, once that is switched on.",
                                   date(2026, 7, 15), on_finra_settlements,
                                   "The daily run asks FINRA for a missing date again for about "
                                   "a year."),

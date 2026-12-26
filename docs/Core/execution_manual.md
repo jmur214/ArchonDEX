@@ -2660,16 +2660,18 @@ python -m pytest tests/test_t409_real_money_home.py -q   # T409_CONTROL_ROOT=<re
 python -m scripts.run_pm_desk                          # DRY RUN (default): no model call, no spend
 python -m scripts.run_pm_desk --call                   # make today's call and file it (spends money)
 python -m scripts.run_pm_desk --call --mode weekly_review   # force the full review (default: auto)
-python -m scripts.run_pm_desk --report                 # the record so far, against SPY
+python -m scripts.run_pm_desk --report                 # the record so far, against SPY and without its stops
 python -m scripts.run_pm_desk --plan --equity 100000   # the orders the latest call implies — printed, NOT sent
-python -m pytest tests/test_pm_desk.py -q              # the desk's tests (offline: fake model, synthetic prices)
+python -m scripts.run_pm_desk --ask AAPL               # what every tool tells the model about one stock: no model, no spend
+python -m pytest tests/test_pm_desk.py tests/test_pm_sources_t454.py -q   # its tests (offline: fake model, synthetic prices)
 ```
 
 What it is: a frontier model (`tiers.pm` in `config/llm_settings.json`) that manages a
 concentrated long-only stock book — 0–15 names from the S&P 500 plus liquid ETFs, cash allowed —
 using read-only tools (price screen and statistics, SEC XBRL fundamentals, filings, news, rates,
-its own record). Code `intelligence/pm_desk/`; config `config/pm_desk.json`; prompt
-`config/prompts/pm/pm_v1.md`; scorecard `docs/Sources/prereg_pm_desk_scorecard_2026-12-07.md`.
+its own record, and the four switched sources below). Code `intelligence/pm_desk/`; config
+`config/pm_desk.json`; prompt `config/prompts/pm/pm_v2.md`; scorecard
+`docs/Sources/prereg_pm_desk_scorecard_2026-12-07.md`.
 
 No command here places an order. Account 1's daily run has a slot for the desk
 (`paper_trader/pm_desk_step.py`, T-450), switched OFF by `enabled` in `config/pm_desk.json`;
@@ -2706,6 +2708,28 @@ One call's own spend is bounded by `budget.max_cost_usd` in `config/pm_desk.json
 review, $2 a daily check): past it the model is told to answer with what it has, and past 1.5
 times it nothing more is sent. That 1.5 times ($9, $3) is booked on the ledger before the call
 and checked against the month; what was not spent is given back on a second line.
+
+### The four switched sources and the book without stops (T-454)
+
+Under `sources` in `config/pm_desk.json`, code `intelligence/pm_desk/pm_sources.py`:
+
+| Switch | Shipped | Reads | Needs |
+|---|---|---|---|
+| `short_interest` | on | FINRA's twice-a-month file, `data/positioning/finra_short_interest.parquet` | the daily archive step (T-432) |
+| `insider_trades` | on | the insiders' Form 4 filings at the SEC, 90 days back | the same SEC access as `filings` |
+| `options` | off | Alpaca's free option quotes for two expiries | the paper keys, **and the owner's ruling on Alpaca's data terms (T-423)** |
+| `analyst_estimates` | off | Alpha Vantage, 20 of its 25 free requests a day at most | a free key as `ALPHAVANTAGE_API_KEY`: `.env` on the laptop, a job secret in the cloud |
+
+- **Settle the two that are off before `enabled` is turned on.** Switching a source after the first
+  filed call is a change of tools: it starts a new cohort, and the one-year read starts again.
+- Off = the model is not offered it. On with nothing to read = named in `unavailable=`, to the model
+  and in the daily report. A misspelt switch, or `"false"` in quotes, is `error:config`: no call.
+- Before switching on, run `--ask` for two or three companies and for `BRK.B`, and compare each
+  answer by hand with the filing or the file. None of the four has answered live yet.
+- `--report` also prints, for each source, the weekly reviews it was used in (`— UNUSED`) and the
+  calls in which it held data on a named stock (`NO DATA YET`); `NEW COHORT from <date>` where the
+  model, prompt or sources changed; and the same calls replayed as if no stop had sold. The daily
+  row keeps that value as `no_stops`; it decides nothing.
 
 ### The desk in the daily run (T-450, switched off)
 
