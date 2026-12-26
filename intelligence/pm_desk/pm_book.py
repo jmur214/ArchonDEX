@@ -246,6 +246,7 @@ def replay(calls: List[Dict[str, Any]], closes: Dict[str, pd.Series], *, upto: A
     # desk's firewall drops a stopped name from the next call: without this the exit would
     # be labelled an ordinary sale and the cool-off would never see it.
     spec: Dict[str, Dict[str, Any]] = {}
+    left_out: Dict[str, Any] = {}        # {held name: the date of the call that first left it out}
     nav_pts: List[Tuple[pd.Timestamp, float]] = [(start[-1], 1.0)]
     prev = start[-1]
 
@@ -268,12 +269,15 @@ def replay(calls: List[Dict[str, Any]], closes: Dict[str, pd.Series], *, upto: A
         if call is None:
             new_w = cur_w
         else:
-            for p in call.get("positions", []) or []:
-                spec[str(p["symbol"]).upper()] = p
+            listed = {str(p["symbol"]).upper(): p for p in call.get("positions", []) or []}
+            spec.update(listed)
+            left_out = {s: left_out.get(s, call["as_of"]) for s in cur_w if s not in listed}
             targets, stopped = live_targets(call, closes, prev)
             stopped = {**held_stops, **stopped}
             if not stops:
-                targets = _targets_without_stops(call, cur_w, held_stops, spec, day)
+                hit = {s: cur_w[s] for s, d in left_out.items()
+                       if stop_date(spec.get(s) or {}, closes.get(s), d) is not None}
+                targets = _targets_without_stops(call, hit, spec, day)
                 held_stops = stopped = {}
             age = call_age_days(call, day)
             stale = age is None or age > max_age_days or _halted(day, halted)
@@ -322,17 +326,17 @@ def replay(calls: List[Dict[str, Any]], closes: Dict[str, pd.Series], *, upto: A
     return state
 
 
-def _targets_without_stops(call: Dict[str, Any], held: Dict[str, float],
-                           hit: Dict[str, str], spec: Dict[str, Dict[str, Any]],
+def _targets_without_stops(call: Dict[str, Any], hit: Dict[str, float],
+                           spec: Dict[str, Dict[str, Any]],
                            day: pd.Timestamp) -> Dict[str, float]:
-    """The call's own weights, plus the held names it does not list only because their stop
-    was ``hit``, at the weight they have drifted to. Those are left alone; when the two come to
-    more than the book, the call's weights are scaled down to what the kept names leave.
-    (Scaling both would sell a little of every kept name every day.)"""
+    """The call's own weights, plus ``hit``: the held names whose stop had been hit when a call
+    first left them out, at the weight they have drifted to, until their review date. Those are
+    left alone; when the two come to more than the book, the call's weights are scaled down to
+    what the kept names leave. (Scaling both would sell a little of every kept name every day.)"""
     listed = {str(p["symbol"]).upper(): float(p.get("target_weight", 0.0))
               for p in call.get("positions", []) or []}
-    kept = {s: held[s] for s in hit if s not in listed and s in held
-            and day <= _ts((spec[s].get("exit") or {}).get("review_by") or day)}
+    kept = {s: w for s, w in hit.items()
+            if day <= _ts((spec[s].get("exit") or {}).get("review_by") or day)}
     room, asked = 1.0 - sum(kept.values()), sum(listed.values())
     if asked > room:
         listed = {s: w * max(room, 0.0) / asked for s, w in listed.items()}

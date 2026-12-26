@@ -76,9 +76,11 @@ class Position(BaseModel):
 class PMProvenance(Provenance):
     """The analyst's stamp plus the new names that were bought without the required reading
     ({name: reads not made}; empty when there were none) and the extra sources that were
-    switched on: with the model and the prompt, what makes this call's cohort."""
+    switched on: with the model and the prompt, what makes this call's cohort. Those that said
+    something about a named stock are in ``sources_with_data``."""
     research_gaps: Dict[str, List[str]] = Field(default_factory=dict)
     sources_on: List[str] = Field(default_factory=list)
+    sources_with_data: List[str] = Field(default_factory=list)
 
 
 class PortfolioCall(BaseModel):

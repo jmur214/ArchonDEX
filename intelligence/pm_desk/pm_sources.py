@@ -52,10 +52,11 @@ SOURCE_SPECS: Dict[str, Dict[str, Any]] = {
         "positions are two to five weeks old.",
         tickers={"type": "array", "items": {"type": "string"}}),
     "insider_trades": _spec(
-        "Purchases and sales the company's own directors, officers and 10% owners chose to "
-        "make in the last 90 days, read from their Form 4 filings at the SEC. Grants, option "
-        "exercises and shares withheld for tax are counted, not listed. Two studies here "
-        "found no edge in following insider purchases: this is context.", ticker=_TICKER),
+        "Purchases and sales of its shares that the company's own directors, officers and "
+        "10% owners chose to make in the last 90 days, read from their Form 4 filings at the "
+        "SEC. Grants, option exercises, shares withheld for tax and trades in options are "
+        "counted, not listed. Two studies here found no edge in following insider purchases: "
+        "this is context.", ticker=_TICKER),
     "options": _spec(
         "What the option market charges for movement in one stock, at the monthly expiries "
         "nearest 30 and 90 days: implied volatility, the cost of an at-the-money straddle, "
@@ -105,6 +106,13 @@ class ServiceDidNotAnswer(SourceError):
     pass
 
 
+def has_data(answer: Any) -> bool:
+    """Did a source say something about a named stock? "Nothing found" is an answer too, and it
+    is no proof that the source works."""
+    parts = answer.get("rows") or answer.get("expiries") or [answer]
+    return any("error" not in p and p.get("read") != 0 for p in parts)
+
+
 def _num(v: Any) -> Optional[float]:
     try:
         x = float(v)
@@ -149,6 +157,10 @@ class _RunTime:
 # ── short interest ─────────────────────────────────────────────────────────────
 SHORT_HISTORY = 5             # settlement dates shown
 SHORT_MAX_AGE_DAYS = 60       # the newest is ordinarily under 37 days old; past this, no data
+SHORT_SPAN_DAYS = 150         # holds five files whose newest is 60 days old; the rest stays on disk
+_SHORT_COLUMNS = {"settlementDate", "archive_vintage", "symbolCode", "issueName",
+                  "marketClassCode", "stockSplitFlag", "currentShortPositionQuantity",
+                  "previousShortPositionQuantity", "averageDailyVolumeQuantity"}
 
 
 def _short_rows(path: Path, day: _dt.date) -> Optional[pd.DataFrame]:
@@ -157,7 +169,10 @@ def _short_rows(path: Path, day: _dt.date) -> Optional[pd.DataFrame]:
     could have been on time."""
     if not path.exists():
         return None
-    df = pd.read_parquet(path)
+    import pyarrow.parquet as pq
+    df = pd.read_parquet(
+        path, columns=[c for c in pq.read_schema(path).names if c in _SHORT_COLUMNS],
+        filters=[("settlementDate", ">=", str(day - _dt.timedelta(days=SHORT_SPAN_DAYS)))])
     settled = df["settlementDate"].astype(str).str[:10]
     on_time = settled.map({d: str(file_overdue_after(_day(d))) for d in settled.unique()})
     arrived = df["archive_vintage"].astype(object) if "archive_vintage" in df else on_time
@@ -276,6 +291,13 @@ def _yes(v: Optional[str]) -> bool:
     return str(v).lower() in ("1", "true", "y", "yes")
 
 
+def _standing(owner: ET.Element) -> int:
+    """0 for an officer, then a director, a 10% owner, and anyone else (a family trust)."""
+    rel = [_yes(_text(owner, "reportingOwnerRelationship/" + k))
+           for k in ("isOfficer", "isDirector", "isTenPercentOwner")]
+    return (rel + [True]).index(True)
+
+
 def _role(owner: ET.Element, remarks: Optional[str]) -> str:
     rel = "reportingOwnerRelationship/"
     out = []
@@ -290,9 +312,11 @@ def _role(owner: ET.Element, remarks: Optional[str]) -> str:
 
 
 def parse_form4(text: str) -> Dict[str, Any]:
-    """One Form 4: whose shares, who traded, and the trades the insider chose to make (codes P
-    and S). One day's tranches in one account are added up. RAISES ValueError on anything that
-    is not a plain ownership document."""
+    """One Form 4: whose shares, who traded, and the trades in shares the insider chose to make
+    (codes P and S). One day's tranches in one account are added up. Counted apart: ``other``,
+    rows with any other code; ``derivatives``, every row about options and the like;
+    ``unclear``, purchases and sales that could not be understood. RAISES ValueError on
+    anything that is not a plain ownership document."""
     if len(text) > MAX_FORM4_CHARS or re.search(r"<!\s*(DOCTYPE|ENTITY)", text, re.I):
         raise ValueError("not a plain ownership document")
     try:
@@ -303,23 +327,31 @@ def parse_form4(text: str) -> Dict[str, Any]:
     owners = root.findall("reportingOwner")
     if root.tag != "ownershipDocument" or not cik.isdigit() or not owners:
         raise ValueError("not an ownership document")
-    who = (_text(owners[0], "reportingOwnerId/rptOwnerName") or "unnamed")[:60]
-    if len(owners) > 1:                     # joint filers list the same trade once
+    first = min(owners, key=_standing)      # of joint filers, the person before the trust
+    who = (_text(first, "reportingOwnerId/rptOwnerName") or "unnamed")[:60]
+    if len(owners) > 1:                     # they list the same trade once
         who += f" and {len(owners) - 1} more"
-    role = _role(owners[0], _text(root, "remarks"))
+    role = _role(first, _text(root, "remarks"))
 
+    derivatives = Counter((_text(t, "transactionCoding/transactionCode") or "?").upper()
+                          for t in root.findall("derivativeTable/derivativeTransaction"))
     other: Counter = Counter()
+    unclear = 0
     exercised: set = set()
     groups: Dict[Tuple, Dict[str, Any]] = {}
     for t in root.findall("nonDerivativeTable/nonDerivativeTransaction"):
-        code = (_text(t, "transactionCoding/transactionCode") or "?").upper()
+        code = (_text(t, "transactionCoding/transactionCode") or "").upper()
         side = _text(t, "transactionAmounts/transactionAcquiredDisposedCode")
         date = (_text(t, "transactionDate") or "")[:10]
         shares = _num(_text(t, "transactionAmounts/transactionShares"))
         if code == "M":
             exercised.add(date)
-        if (code, side) not in (("P", "A"), ("S", "D")) or not shares or shares <= 0:
+        if code and code not in ("P", "S"):
             other[code] += 1
+            continue
+        if ((code, side) not in (("P", "A"), ("S", "D")) or not shares or shares <= 0
+                or not re.fullmatch(r"\d{4}-\d\d-\d\d", date)):
+            unclear += 1
             continue
         direct = _text(t, "ownershipNature/directOrIndirectOwnership") != "I"
         key = (code, date, (_text(t, "securityTitle") or "")[:40], direct,
@@ -340,23 +372,24 @@ def parse_form4(text: str) -> Dict[str, Any]:
                "value_usd": round(g["value"]) if g["priced"] else None,
                "holds_after": _round(g["left"], 0), "security": title,
                "held": "directly" if direct else "indirectly"}
-        if 0 < g["priced"] < g["shares"]:
+        if g["priced"] < g["shares"]:
             rec["shares_without_a_price"] = round(g["shares"] - g["priced"])
         if code == "S" and date in exercised:
             rec["option_exercise_same_day"] = True
         trades.append(rec)
     return {"issuer_cik": int(cik), "plan_10b5_1": _yes(_text(root, "aff10b5One")),
-            "trades": trades, "other": other}
+            "trades": trades, "other": other, "derivatives": derivatives, "unclear": unclear}
 
 
 def _insider_totals(trades: List[Dict[str, Any]]) -> Dict[str, Any]:
-    def usd(rows: List[Dict[str, Any]]) -> int:
-        return sum(t["value_usd"] or 0 for t in rows)
+    def total(key: str, rows: List[Dict[str, Any]]) -> int:
+        return sum(t.get(key) or 0 for t in rows)
+    planned = [t for t in trades if t["plan_10b5_1"]]
     out = {"trades": len(trades), "insiders": len({t["who"] for t in trades}),
-           "value_usd": usd(trades),
-           "value_usd_under_10b5_1_plans": usd([t for t in trades if t["plan_10b5_1"]])}
-    unpriced = sum(1 for t in trades if t["value_usd"] is None)
-    return {**out, "trades_without_a_price": unpriced} if unpriced else out
+           "value_usd": total("value_usd", trades),
+           "value_usd_under_10b5_1_plans": total("value_usd", planned)}
+    unpriced = total("shares_without_a_price", trades)      # not in value_usd
+    return {**out, "shares_without_a_price": unpriced} if unpriced else out
 
 
 def insider_trades_tool(data: PMData, get_text: Optional[Callable[[str], Optional[str]]], *,
@@ -385,6 +418,8 @@ def insider_trades_tool(data: PMData, get_text: Optional[Callable[[str], Optiona
         form4 = [r for r in rows if r[0] == "4"]
         n: Counter = Counter()
         other: Counter = Counter()
+        derivatives: Counter = Counter()
+        left_out: Counter = Counter()
         trades: List[Dict[str, Any]] = []
         for _, filed, accession, document in form4[:INSIDER_MAX_FILINGS]:
             if run.elapsed() > INSIDER_SECONDS:
@@ -403,8 +438,15 @@ def insider_trades_tool(data: PMData, get_text: Optional[Callable[[str], Optiona
                 continue
             n["read"] += 1
             other.update(f["other"])
-            trades += [{**t, "filed": str(filed), "plan_10b5_1": f["plan_10b5_1"]}
-                       for t in f["trades"]]
+            derivatives.update(f["derivatives"])
+            left_out["unclear in the filing"] += f["unclear"]
+            for t in f["trades"]:
+                if t["date"] < since:
+                    left_out[f"made before {since}, reported late"] += 1
+                elif t["date"] > str(filed):
+                    left_out["unclear in the filing"] += 1
+                else:
+                    trades.append({**t, "filed": str(filed), "plan_10b5_1": f["plan_10b5_1"]})
         if form4 and not n["read"] and (n["could not be read"]
                                         or not n["about another company's shares"]):
             raise NoFilingCouldBeRead       # never "no insider traded"
@@ -412,20 +454,24 @@ def insider_trades_tool(data: PMData, get_text: Optional[Callable[[str], Optiona
         n["amendments (4/A), not read"] = len(rows) - len(form4)
         bought = [t for t in trades if t["trade"] == "bought"]
         sold = [t for t in trades if t["trade"] == "sold"]
-        shown = sorted(trades, key=lambda t: (t["trade"] != "bought",
-                                              -(t["value_usd"] or float("inf"))))
+        shown = sorted(trades, key=lambda t: (
+            t["trade"] != "bought", "shares_without_a_price" not in t, -(t["value_usd"] or 0)))
         out = {"symbol": sym, "company": name[:60], "from": since, "to": str(day),
                "form4_filings": len(form4), "read": n.pop("read", 0),
                "not_read": {k: v for k, v in n.items() if v},
                "bought": _insider_totals(bought), "sold": _insider_totals(sold),
                "trades": shown[:INSIDER_MAX_ROWS],
+               "purchases_and_sales_left_out": {k: v for k, v in left_out.items() if v},
                "other_transactions": dict(other.most_common(8)),
+               "derivative_transactions": dict(derivatives.most_common(8)),
                "notes": "Purchases first, then sales by size. A sale under a 10b5-1 plan was "
                         "scheduled in advance. A trade without a price is often a transfer "
                         "between related owners, not a market trade. Owners who report the same "
                         "shares in separate filings are counted separately. other_transactions "
                         "counts what is not a choice to buy or sell: A grant, M option exercise, "
-                        "F withheld for tax, G gift, D returned to the company."}
+                        "F withheld for tax, G gift, D returned to the company. "
+                        "derivative_transactions counts options and the like by the same codes; "
+                        "a P or S there is a trade that is not listed here."}
         if len(shown) > INSIDER_MAX_ROWS:
             out["trades_not_shown"] = len(shown) - INSIDER_MAX_ROWS
         return out
@@ -535,7 +581,7 @@ AV_URL = "https://www.alphavantage.co/query"
 AV_MAX_REQUESTS = 20          # of the free key's 25 a day
 AV_PACE_S = 1.3               # it takes one request a second
 AV_HEADERS = {"User-Agent": "research-client/1.0"}      # nameless on purpose
-AV_TIMEOUT_S = 20.0           # one request, in total
+AV_TIMEOUT_S = 20.0           # one request, connecting included; one stalled read can overrun it
 RECENT_PERIOD_DAYS = 60       # a period that ended this recently may still be unreported
 
 
@@ -547,9 +593,10 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 def _av_get(params: Dict[str, str]) -> Any:
+    deadline = time.monotonic() + AV_TIMEOUT_S
     req = urllib.request.Request(f"{AV_URL}?{urllib.parse.urlencode(params)}", headers=AV_HEADERS)
     with urllib.request.build_opener(_NoRedirect()).open(req, timeout=AV_TIMEOUT_S / 2) as resp:
-        return json.loads(_read_all(resp, time.monotonic() + AV_TIMEOUT_S, time.monotonic))
+        return json.loads(_read_all(resp, deadline, time.monotonic))
 
 
 class AlphaVantage:
@@ -614,12 +661,10 @@ def _said(doc: Dict[str, Any]) -> str:
 
 
 def _estimate(r: Dict[str, Any], day: _dt.date) -> Optional[Dict[str, Any]]:
-    """One fiscal period, or None when it is over and done with, or empty."""
-    try:
-        end = _day(r["date"])
-    except (KeyError, TypeError, ValueError):
-        return None
-    eps, sales = _num(r.get("eps_estimate_average")), _num(r.get("revenue_estimate_average"))
+    """One fiscal period, or None when it is over and done with, or empty. RAISES on a row that
+    is not one: that must not read as "no estimates"."""
+    end = _day(r["date"])
+    eps, sales = _num(r["eps_estimate_average"]), _num(r["revenue_estimate_average"])
     if end < day - _dt.timedelta(days=RECENT_PERIOD_DAYS) or (eps is None and sales is None):
         return None
 
@@ -653,8 +698,15 @@ def analyst_estimates_tool(service: Optional[AlphaVantage], data: PMData) -> Opt
         if not sym or sym in data.funds:
             return {"symbol": sym, "error": "name one company; a fund has no estimates"}
         if sym not in kept:
-            rows = service.estimates(sym.replace(".", "-"))       # it writes BRK-B
-            periods = [e for r in rows if isinstance(r, dict) and (e := _estimate(r, day))]
+            periods, odd = [], 0
+            for r in service.estimates(sym.replace(".", "-")):    # it writes BRK-B
+                try:
+                    periods.append(_estimate(r, day))
+                except (KeyError, TypeError, ValueError):
+                    odd += 1
+            periods = [p for p in periods if p]
+            if odd and not periods:
+                raise UnexpectedAnswer
             if periods:
                 kept[sym] = {
                     "symbol": sym, "periods": sorted(periods, key=lambda e: e["ends"])[:6],

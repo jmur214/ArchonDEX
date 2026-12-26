@@ -279,10 +279,11 @@ def run(root: Path = ROOT, *, as_of: Optional[str] = None, mode: str = "auto",
         session: Any = None, sec_get_json: Optional[Callable] = None,
         sec_get_text: Optional[Callable] = None,
         universe: Optional[List[str]] = None, now: Optional[dt.datetime] = None,
-        save: Optional[Callable[[], bool]] = None,
+        save: Optional[Callable[[], bool]] = None, ask: Optional[str] = None,
         out=print) -> Dict[str, Any]:
     """One desk run. Returns a small status dict; never places an order. ``save`` puts the
-    attempt and its ceiling outside this machine before the model is called."""
+    attempt and its ceiling outside this machine before the model is called. ``ask`` prints
+    what each tool would tell the model about one stock, and stops there."""
     root = Path(root)
     cfg = load_config(root)
     settings = json.loads((root / LLM_SETTINGS_REL).read_text())
@@ -376,6 +377,15 @@ def run(root: Path = ROOT, *, as_of: Optional[str] = None, mode: str = "auto",
         f"priced={status['priced']} prior_calls={len(prior)}")
     out(f"PM-DESK  tools={status['tools']} unavailable={status['tools_unavailable']}")
     out(f"PM-DESK  book={status['book']}")
+    if ask:
+        for spec in tools.specs():
+            field = next((f for f in ("tickers", "ticker", "symbol")
+                          if f in spec["input_schema"]["properties"]), None)
+            if field:
+                said, _ = tools.execute(spec["name"], {field: [ask] if field == "tickers" else ask})
+                out(f"PM-DESK  {spec['name']}({ask}): {said}")
+        status["status"] = "dry_run"
+        return status
     if stale_days > 5:
         status["status"] = f"skipped:stale_prices({stale_days}d)"
         out(f"PM-DESK  {status['status']} — the newest close is {as_of}; no call")
@@ -446,15 +456,18 @@ def run(root: Path = ROOT, *, as_of: Optional[str] = None, mode: str = "auto",
 
 
 def source_use(calls: List[dict]) -> Dict[str, List[int]]:
-    """{source: [weekly reviews it was used in, weekly reviews it was on in]}: what the
-    scorecard's 4-week read asks of each of them."""
+    """{source: [weekly reviews it was asked and answered in, weekly reviews it was on in,
+    calls of either kind in which it said something about a named stock]}: what the scorecard's
+    4-week read asks of each of them."""
     out: Dict[str, List[int]] = {}
-    for prov in (c["provenance"] for c in calls if c["mode"] == "weekly_review"):
+    for c in calls:
+        prov, weekly = c["provenance"], c["mode"] == "weekly_review"
         used = {t["tool"] for t in prov.get("tool_trace") or [] if not t["is_error"]}
         for name in prov.get("sources_on") or []:
-            n = out.setdefault(name, [0, 0])
-            n[0] += name in used
-            n[1] += 1
+            n = out.setdefault(name, [0, 0, 0])
+            n[0] += weekly and name in used
+            n[1] += weekly
+            n[2] += name in (prov.get("sources_with_data") or [])
     return out
 
 
@@ -501,9 +514,10 @@ def report(root: Path = ROOT, *, client: Any = None, closes: Optional[Dict] = No
     out(f"  The same calls if no stop ever sold: {s['return_without_stops']:+.2%} "
         f"({s['stops_fired']} stop(s) fired). A comparison; it decides nothing.")
     s["source_use"], s["cohort_changes"] = source_use(calls), cohort_changes(calls)
-    for name, (used, on) in s["source_use"].items():
+    for name, (used, on, data) in s["source_use"].items():
         out(f"  source {name}: used in {used} of {on} weekly reviews"
-            + ("" if used else " — UNUSED"))
+            + (" — UNUSED" if on and not used else "")
+            + (f", data on a named stock in {data} call(s)" if data else ", NO DATA YET"))
     for change in s["cohort_changes"]:
         out(f"  NEW COHORT from {change} (never pooled with the calls before it)")
     for p in book.positions:
@@ -545,19 +559,23 @@ def main(argv: Optional[List[str]] = None) -> int:
                     help="make the paid model call and file the result (default: dry run)")
     ap.add_argument("--mode", default="auto", choices=["auto", "weekly_review", "daily_check"])
     ap.add_argument("--as-of", default=None, help="YYYY-MM-DD (default: last completed session)")
+    ap.add_argument("--ask", metavar="TICKER", default=None,
+                    help="print what each tool says about one stock (no model call, no spend)")
     ap.add_argument("--report", action="store_true", help="print the record against SPY")
     ap.add_argument("--plan", action="store_true",
                     help="print the orders the latest call implies (sends nothing)")
     ap.add_argument("--equity", type=float, default=100_000.0, help="for --plan")
     ap.add_argument("--root", default=str(ROOT))
     a = ap.parse_args(argv)
+    if a.ask and a.call:
+        ap.error("--ask makes no call; leave out --call")
     root = Path(a.root)
     if a.report:
         report(root)
     elif a.plan:
         plan(root, equity=a.equity)
     else:
-        st = run(root, as_of=a.as_of, mode=a.mode, make_call=a.call)
+        st = run(root, as_of=a.as_of, mode=a.mode, make_call=a.call, ask=a.ask)
         return 0 if str(st.get("status", "")).split(":")[0] in ("ok", "dry_run", "skipped") else 1
     return 0
 

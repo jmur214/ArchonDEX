@@ -15,6 +15,7 @@ import datetime as dt
 import json
 import math
 import sys
+import types
 from pathlib import Path
 
 import pandas as pd
@@ -153,6 +154,14 @@ def _owner(name="DOE JANE", rel="<isOfficer>1</isOfficer><officerTitle>CFO</offi
             f"</reportingOwnerRelationship></reportingOwner>")
 
 
+OPTION = """<derivativeTable><derivativeTransaction>
+  <securityTitle><value>Call Option (right to buy)</value></securityTitle>
+  <transactionDate><value>2026-11-10</value></transactionDate>
+  <transactionCoding><transactionCode>{}</transactionCode></transactionCoding>
+  <transactionAmounts><transactionShares><value>50000</value></transactionShares>
+  </transactionAmounts></derivativeTransaction></derivativeTable>"""
+
+
 def _form4(*txs, issuer=CIK, owners=None, plan="0", extra=""):
     return f"""<?xml version="1.0"?>
 <ownershipDocument><schemaVersion>X0609</schemaVersion><documentType>4</documentType>
@@ -188,7 +197,8 @@ def test_an_insiders_choices_are_read_from_the_filing():
                   _tx(shares="100", price="52", own="I", nature="By Trust", left="700"),
                   _tx(code="F", shares="50"), plan="1")
     buy = _form4(_tx(code="P", side="A", shares="2000", price="49.5", left="12000"),
-                 owners=_owner("ROE RICHARD", "<isDirector>true</isDirector>") + _owner("ROE TRUST"))
+                 owners=_owner("ROE TRUST", "<isOther>1</isOther>")         # listed first
+                 + _owner("ROE RICHARD", "<isDirector>true</isDirector>"))
     reader, asked = _insiders([sale, buy])
     got, is_error = _ask("insider_trades", reader, ticker="AAA")
     assert not is_error and (got["form4_filings"], got["read"], got["not_read"]) == (2, 2, {})
@@ -215,7 +225,41 @@ def test_a_trade_without_a_price_is_shown_and_not_valued_at_zero():
     reader, _ = _insiders([_form4(_tx(price=None)), _form4(_tx(shares="10"))])
     got = reader({"ticker": "AAA"})
     assert got["trades"][0]["value_usd"] is None                 # shown first, never cut off
-    assert got["sold"]["trades_without_a_price"] == 1 and got["sold"]["value_usd"] == 500
+    assert got["sold"]["shares_without_a_price"] == 1000 and got["sold"]["value_usd"] == 500
+
+
+def test_a_total_that_leaves_shares_out_says_how_many():
+    """1,000 shares sold at $50 and 90,000 without a price, one day, one account."""
+    got = _insiders([_form4(_tx(), _tx(price=None, shares="90000"))])[0]({"ticker": "AAA"})
+    assert got["sold"] == {"trades": 1, "insiders": 1, "value_usd": 50_000,
+                           "value_usd_under_10b5_1_plans": 0, "shares_without_a_price": 90_000}
+
+
+def test_an_old_trade_reported_late_is_not_a_recent_one():
+    late = _form4(_tx(code="P", side="A", shares="100000", price="40", date="2024-05-01"))
+    after = _form4(_tx(date="2026-11-13"))                       # a day after it was filed
+    got = _insiders([late, after, _form4(_tx(shares="7"))])[0]({"ticker": "AAA"})
+    assert got["bought"]["trades"] == got["bought"]["value_usd"] == 0
+    assert [t["shares"] for t in got["trades"]] == [7]
+    assert got["purchases_and_sales_left_out"] == {"made before 2026-08-29, reported late": 1,
+                                                   "unclear in the filing": 1}
+
+
+def test_a_purchase_or_sale_that_cannot_be_understood_is_counted_as_one():
+    odd = [_tx(code="P", side="A", shares=""), _tx(side=""), _tx(code=""), _tx(code="P", side="D"),
+           _tx(date="")]
+    got = _insiders([_form4(*odd, _tx(code="G"))])[0]({"ticker": "AAA"})
+    assert got["purchases_and_sales_left_out"] == {"unclear in the filing": 5}
+    assert got["other_transactions"] == {"G": 1} and got["trades"] == []
+
+
+def test_trades_and_grants_in_options_are_counted():
+    """A filing with nothing but 50,000 call options bought is not "nothing happened"."""
+    got = _insiders([_form4(extra=OPTION.format("P")), _form4(extra=OPTION.format("A")),
+                     _form4(_tx(code="M", side="A"), extra=OPTION.format("M"))])[0]({"ticker": "AAA"})
+    assert got["derivative_transactions"] == {"P": 1, "A": 1, "M": 1}
+    assert got["other_transactions"] == {"M": 1} and got["bought"]["trades"] == 0
+    assert "a P or S there is a trade that is not listed here" in got["notes"]
 
 
 def test_filings_that_cannot_be_read_are_never_nobody_traded():
@@ -241,7 +285,7 @@ def test_a_company_that_files_as_the_owner_of_another_is_not_its_own_insider():
 
 
 def test_only_form_4s_filed_in_the_90_days_up_to_the_call_are_read():
-    docs = [_form4(_tx(shares=str(i + 1))) for i in range(6)]
+    docs = [_form4(_tx(shares=str(i + 1), date="2026-08-29")) for i in range(6)]
     reader, asked = _insiders(
         docs, forms=["4", "4", "4/A", "10-Q", "4", "4"],
         dates=["2026-11-30", AS_OF, "2026-11-20", "2026-11-19", "2026-08-29", "2026-08-28"])
@@ -288,7 +332,7 @@ def test_who_has_no_insiders_and_when_the_tool_is_not_there():
 
 
 def test_the_longest_insider_answer_still_fits_and_is_whole_json():
-    long = [_form4(_tx(shares="123456789", price="12345.67", date=f"2026-11-{i + 1:02d}", own="I",
+    long = [_form4(_tx(shares="123456789", price="12345.67", date=f"2026-10-{i + 1:02d}", own="I",
                        nature="By a long family trust", title="Class A Common Stock, par value $0.001"),
                    owners=_owner("A" * 70, "<isOfficer>1</isOfficer><officerTitle>" + "T" * 80
                                  + "</officerTitle><isDirector>1</isDirector>"
@@ -544,6 +588,22 @@ def test_asked_too_fast_is_asked_once_more_and_the_run_has_its_own_limit():
     assert len(av.asked) == src.AV_MAX_REQUESTS
 
 
+def test_estimates_in_another_shape_are_never_no_estimates():
+    renamed = {("average_eps" if k == "eps_estimate_average" else k): v
+               for k, v in _period("2026-12-31").items()}
+    undated = _period("not a date")
+    for rows in ([renamed], [undated], ["text"], [renamed, _period("2017-03-31")]):
+        av = _AV({"symbol": "AAA", "estimates": rows})
+        assert _ask("analyst_estimates", av.tool(), ticker="AAA") == ("error: UnexpectedAnswer", True)
+    av = _AV({"symbol": "AAA", "estimates": [renamed, _period("2027-03-31")]})
+    assert len(av.tool()({"ticker": "AAA"})["periods"]) == 1
+    # understood, and there is nothing current: that one IS no estimates
+    av = _AV({"symbol": "AAA", "estimates": [_period("2017-03-31"),
+                                             _period("2026-12-31", eps=None,
+                                                     revenue_estimate_average=None)]})
+    assert av.tool()({"ticker": "AAA"})["error"] == "no current estimates for this company"
+
+
 def test_an_answer_about_another_company_is_not_used():
     av = _AV({"symbol": "AAAX", "estimates": [_period("2026-12-31")]})
     assert _ask("analyst_estimates", av.tool(), ticker="AAA") == ("error: UnexpectedAnswer", True)
@@ -580,6 +640,18 @@ def test_the_request_goes_to_one_host_with_no_name_on_it(monkeypatch):
     assert sent["url"].startswith("https://www.alphavantage.co/query?function=EARNINGS_ESTIMATES")
     assert sent["headers"] == {"User-agent": "research-client/1.0"}
     assert sent["handlers"][0].redirect_request(None, None, 302, "", {}, "https://x") is None
+    # connecting counts: 19 seconds to open leaves one for the answer, 21 leaves none
+    now = [0.0]
+    monkeypatch.setattr(src, "time", types.SimpleNamespace(monotonic=lambda: now[0]))
+    for took, whole in ((19.0, True), (21.0, False)):
+        now[0] = 0.0
+        monkeypatch.setattr(_Opener, "open", lambda self, req, timeout: (
+            now.__setitem__(0, took), _Resp())[1])
+        if whole:
+            assert src._av_get({"apikey": KEY})["symbol"] == "AAA"
+        else:
+            with pytest.raises(Exception, match="deadline"):
+                src._av_get({"apikey": KEY})
 
 
 # ── the switches ───────────────────────────────────────────────────────────────
@@ -681,9 +753,50 @@ def test_a_new_name_must_be_looked_up_and_the_filed_call_says_what_was_on(root, 
     prov = json.loads(Path(st["call_path"]).read_text())["provenance"]
     assert prov["research_gaps"] == {} and prov["sources_on"] == ["insider_trades",
                                                                   "short_interest"]
+    assert prov["sources_with_data"] == ["short_interest"]
     raw = json.loads(Path(st["raw_path"]).read_text())
     answer = next(r for r in raw["tool_results"] if r["tool"] == "short_interest")
     assert json.loads(answer["result"])["rows"][1]["symbol"] == "CCC"       # kept beside the call
+
+
+def test_nothing_found_is_an_answer_and_not_data(tmp_path):
+    yes = {"short_interest": (_short(tmp_path, {}), {"tickers": ["AAA", "ZZZ"]}),
+           "insider_trades": (_insiders([_form4(_tx(code="G"))])[0], {"ticker": "AAA"}),
+           "options": (_options(_Alpaca()), {"ticker": "AAA"}),
+           "analyst_estimates": (_AV({"symbol": "AAA", "estimates": [_period("2026-12-31")]}).tool(),
+                                 {"ticker": "AAA"})}
+    no = {"short_interest": (_short(tmp_path, {}), {"tickers": ["ZZZ"]}),
+          "insider_trades": (_insiders([])[0], {"ticker": "AAA"}),          # nobody filed
+          "options": (_options(_Alpaca()), {"ticker": "BRK.B"}),
+          "analyst_estimates": (_AV().tool(), {"ticker": "AAA"})}
+
+    def answered(which):
+        return [{"tool": n, "is_error": False, "result": json.dumps(read(inp))}
+                for n, (read, inp) in which.items()]
+
+    names = set(src.SOURCE_SPECS)
+    said = runner.pm_service.sources_with_data
+    assert said(answered(yes), names) == sorted(names) and said(answered(no), names) == []
+    whole = answered(yes)
+    broken = [{**r, "is_error": True} for r in whole] + [{**r, "result": r["result"][:40]}
+                                                         for r in whole] + [{}]
+    assert said(broken, names) == []                             # and it never raises
+    assert said(whole, {"options"}) == ["options"]
+
+
+def test_ask_prints_what_every_tool_says_about_one_stock_and_spends_nothing(root, closes):  # noqa: F811
+    """The check a person makes by hand before the desk is switched on."""
+    d._short_file(root, {})
+    st, _, lines = d._run(root, closes, ask="aaa")
+    said = {ln.split("(aaa): ")[0].split()[-1]: ln.split("(aaa): ", 1)[1]
+            for ln in lines if "(aaa): " in ln}
+    assert st["status"] == "dry_run" and {"price_stats", "price_history",
+                                          "short_interest"} <= set(said)
+    assert json.loads(said["short_interest"])["rows"][0]["shares_short"] == 1_100_000
+    assert json.loads(said["price_stats"])
+    assert not (root / "data/intel/pm_desk/raw").exists()
+    with pytest.raises(SystemExit):
+        runner.main(["--ask", "AAA", "--call", "--root", str(root)])
 
 
 def test_the_tool_list_is_the_desks_own_plus_what_is_switched_on():
@@ -750,6 +863,20 @@ def test_a_name_the_desk_itself_drops_is_sold_in_both_books(closes):  # noqa: F8
     book, free = _both([first, after], px)
     assert [c["exit_date"] for c in free.closed] == [c["exit_date"] for c in book.closed] == [
         "2026-11-11"]
+
+
+def test_a_name_the_desk_dropped_before_a_pause_is_sold_after_it(closes):  # noqa: F811
+    """It falls through its stop while the pause holds the book still. The desk had already
+    chosen to sell it, so the stop is not why it left (the reviewer's one random case in 1,377)."""
+    px = _crash(closes, on="2026-11-12")
+    first = d._stamped(D0, [d._pos("AAA", 0.2), d._pos("BBB", 0.2)], closes)
+    drop = d._stamped("2026-11-10", [d._pos("AAA", 0.2)], closes)
+    later = d._stamped("2026-11-17", [d._pos("AAA", 0.2)], px)               # left out again
+    for calls in ([first, drop], [first, drop, later]):
+        book, free = _both(calls, px, upto="2026-11-20", halted=[("2026-11-10", "2026-11-17")])
+        assert [(c["symbol"], c["reason"]) for c in book.closed] == [("BBB", "stop")]
+        assert [(c["symbol"], c["reason"], c["exit_date"]) for c in free.closed] == [
+            ("BBB", "sold", "2026-11-18")]
 
 
 def test_a_listed_name_keeps_its_weight_and_a_new_listing_starts_again(closes):  # noqa: F811
@@ -860,7 +987,7 @@ def test_the_report_shows_the_comparison_the_use_of_each_source_and_a_new_cohort
                             (after, [], ["insider_trades", "short_interest"]),
                             (daily, ["insider_trades"], ["insider_trades", "options",
                                                          "short_interest"])):
-        call["provenance"].update(sources_on=on, tool_trace=[
+        call["provenance"].update(sources_on=on, sources_with_data=tools, tool_trace=[
             {"tool": t, "input": {}, "is_error": False, "n_results": 1, "reason": None}
             for t in tools])
         runner.pm_service.persist_call(call, str(root / "data/intel/pm_desk/calls"))
@@ -868,8 +995,12 @@ def test_the_report_shows_the_comparison_the_use_of_each_source_and_a_new_cohort
     got = runner.report(root, closes=px, out=lines.append)
     assert got["stops_fired"] == 1
     assert got["return_without_stops"] == pytest.approx(got["book_return"], abs=0.01)
-    assert got["source_use"] == {"insider_trades": [0, 2], "short_interest": [1, 2]}
-    assert any("insider_trades: used in 0 of 2 weekly reviews — UNUSED" in ln for ln in lines)
+    # [weekly reviews used in, weekly reviews on in, calls with data on a named stock]
+    assert got["source_use"] == {"insider_trades": [0, 2, 1], "short_interest": [1, 2, 1],
+                                 "options": [0, 0, 0]}
+    assert any("insider_trades: used in 0 of 2 weekly reviews — UNUSED, data on a named stock in "
+               "1 call(s)" in ln for ln in lines)
+    assert any("options: used in 0 of 0 weekly reviews, NO DATA YET" in ln for ln in lines)
     change, = got["cohort_changes"]
     assert change.startswith("2026-11-16: sources") and "options" in change
     assert any("NEW COHORT from 2026-11-16" in ln for ln in lines)

@@ -40,6 +40,7 @@ from intelligence.analyst.cost_governor import CostGovernor
 from intelligence.pm_desk import pm_book
 from intelligence.pm_desk.pm_schema import (
     MAX_POSITIONS, MAX_STOP, MAX_WEIGHT, MIN_STOP, validate_portfolio_call)
+from intelligence.pm_desk.pm_sources import has_data
 from intelligence.pm_desk.pm_tools import (
     _FULL_KEYS, MAX_TICKERS, _row, one_spelling, unavailable_tools)
 
@@ -166,6 +167,19 @@ def make_research_review(tools, *, prev_call: Optional[dict], funds=frozenset())
                 "keep, or drop the name. Then return the whole final portfolio JSON again, "
                 "changed or not.")
     return review
+
+
+def sources_with_data(results: List[dict], names) -> List[str]:
+    """Which of the sources ``names`` said something about a named stock in this call, from what
+    each tool answered. Never raises: the call has been paid for by the time this is asked."""
+    out = set()
+    for r in results:
+        try:
+            if r["tool"] in names and not r["is_error"] and has_data(json.loads(r["result"])):
+                out.add(r["tool"])
+        except Exception:   # noqa: BLE001 — an answer cut short is not counted
+            continue
+    return sorted(out)
 
 
 def _turnover(new: Dict[str, float], old: Dict[str, float]) -> float:
@@ -320,6 +334,7 @@ def _run(as_of, *, mode, data, tools, prev_call, prompt_path, pm_call, governor,
             "prompt_version": prompt_version, "prompt_sha256": prompt_sha,
             "input_bundle_sha256": sha, "tool_trace": tools.trace_dicts(),
             "n_tool_calls": n_calls, "sources_on": sorted(data.extra),
+            "sources_with_data": sources_with_data(results, data.extra),
             "agentic_stopped": stopped},
         usage={"input_tokens": int(usage.get("input_tokens", 0) or 0),
                "output_tokens": int(usage.get("output_tokens", 0) or 0),

@@ -152,7 +152,7 @@ A session on which the desk did not run still gets its row, filled from the same
 
 ## Amended 2026-12-26 (T-454), before any call was filed, so no cohort boundary
 
-Written before the code, on the owner's word ("well why don't you just start working"). The desk stays switched off. Nothing in the reads, the decision table or the stop conditions changes.
+First written before the code (`65a3344`), on the owner's word ("well why don't you just start working"). What changed while it was built is listed at the end of this section. The desk stays switched off. Nothing in the reads, the decision table or the stop conditions changes.
 
 ### Four more sources, each behind its own switch
 
@@ -161,7 +161,7 @@ The desk could not see what short sellers, insiders, the option market or analys
 | Tool | Where it comes from | Switch | What it can and cannot say |
 |---|---|---|---|
 | `short_interest` | The FINRA file the daily run already archives (T-432) | **on** | Shares sold short, twice a month, two to five weeks old. A row counts from the day it reached our archive, never from its settlement date. |
-| `insider_trades` | The insiders' own Form 4 filings at the SEC, up to 90 days back | **on** | Purchases and sales the insider chose to make. Two studies here found no edge in following insider purchases (T-144, T-381), and the tool says so: it is context. |
+| `insider_trades` | The insiders' own Form 4 filings at the SEC, up to 90 days back | **on** | Purchases and sales of shares the insider chose to make in those 90 days. Older ones reported late, ones the filing leaves unclear, and trades in options are counted apart, not listed. Two studies here found no edge in following insider purchases (T-144, T-381), and the tool says so: it is context. |
 | `options` | Alpaca's free option quotes, derived and about 15 minutes behind | **off** | What the market charges for movement, not a direction. Off until the owner rules on Alpaca's data terms (T-423). |
 | `analyst_estimates` | Alpha Vantage's free API, 25 requests a day | **off** | Earnings and sales estimates and how they were revised. No price targets: those are paid there. Off until the owner has made a free key. |
 
@@ -175,18 +175,27 @@ Rules that hold for all four:
 
 Prompt `pm/v2` describes the new tools and is otherwise `pm/v1`. The tool-call limits go from 36 to 48 (weekly review) and from 10 to 14 (daily check). Every money limit is unchanged.
 
-**What will show whether this was worth doing,** read at the 4-week read: each source that is on has returned data for a named stock, and has been used in at least one weekly review in two. One that has not been used is reported as unused. It is not made compulsory to rescue it.
+**What will show whether this was worth doing,** read at the 4-week read: each source that is on has returned data for a named stock, and has been used in at least one weekly review in two. Used means asked and answered; "nothing found" is an answer but not data, and the report counts the two apart. One that has not been used is reported as unused. It is not made compulsory to rescue it.
 
 ### The same picks without the stops
 
 **Why.** Every position carries a stop that sells it by rule, and nothing here shows whether the stops help. In the case studies of *Machine Learning for Trading* a stop-loss raised the Sharpe ratio in 13 % of the 92 settings tried (in-sample, on other strategies than this one). So the daily row gains one more value, `no_stops`.
 
-**What it is.** The desk's own filed calls, replayed by the same code with the same costs, band, timing and pauses, except that a stop never sells. The desk refuses to list a stopped name again for five sessions, so a stopped name leaves the next call without the model having chosen to sell it. That name is therefore kept, at whatever weight it has drifted to, until a later call lists it again or its own `review_by` date passes. A name left out for any other reason is sold as usual. If the call's weights and the kept names come to more than the whole book, the kept names stay as they are and the call's weights are scaled down in proportion to fit what they leave.
+**What it is.** The desk's own filed calls, replayed by the same code with the same costs, band, timing and pauses, except that a stop never sells. The desk refuses to list a stopped name again for five sessions, so a stopped name leaves the next call without the model having chosen to sell it. That name is therefore kept, at whatever weight it has drifted to, until a later call lists it again or its own `review_by` date passes. Whether its stop is why it left is judged on the closes the first call without it could see. A name left out for any other reason is sold as usual. If the call's weights and the kept names come to more than the whole book, the kept names stay as they are and the call's weights are scaled down in proportion to fit what they leave.
 
 **What it is not.** It is not what the desk would have done without stops: the desk sees its real book, and goes on choosing with the cash its stops raised. It decides nothing, and the model is not shown it. It is reported beside the book as a plain return with the number of stops that have fired, and at the 6- and 12-month reads in the same way. Changing the stop rule is a new cohort and the owner's decision.
 
 **Trials consumed: 0.** Nothing here is fitted to history and no backtest is run.
 
+### Changed while it was built (the same day, still before any call)
+
+1. **Kept names are left alone.** The first text scaled them down together with the call's weights whenever the two came to more than the book, which would have sold a little of every kept name each day.
+2. **Whether a stop is why a name left** is judged when a call first leaves it out. The first code judged it again every day, which differs in one rare case: a name the desk had dropped falls through its stop during a pause. An independent review found it by replaying 1,377 random books with its own version of the rule; after the fix the two agree on all of 1,000.
+3. **Short interest is two to five weeks old** (12 to 36 days on FINRA's calendar), not one to five.
+4. **A request for more than twelve names counts as reading the twelve that are answered**, for every tool.
+5. **Insider trades are told apart** as in the table, and a total says how many shares it leaves out for want of a price. The first code counted an old purchase reported late as a recent one.
+6. **Used and data are two counts** at the 4-week read. The first code had one.
+
 ### Owed before any of this counts as working
 
-Built and tested offline only: the build environment cannot reach the SEC, Alpaca or Alpha Vantage. Each source's first real answer is an artifact to read by content (`[NN-FIRST-ARTIFACT]`): one dry run on the laptop asking each tool that is on about a named stock, checked by hand against the filing or the file.
+Built and tested offline only: the build environment cannot reach the SEC, Alpaca or Alpha Vantage. Each source's first real answer is an artifact to read by content (`[NN-FIRST-ARTIFACT]`): one dry run on the laptop asking each tool that is on about a named stock (`python -m scripts.run_pm_desk --ask TICKER`, no model, no spend), checked by hand against the filing or the file. Ask about one company with share classes too (`BRK.B`).
