@@ -6,7 +6,7 @@
 
 **Hypothesis.** A current frontier model, given what a trader looks at (prices on several timeframes, reported fundamentals, filings, news, rates, its own record), running a concentrated long-only stock book under fixed rules, earns more than SPY over twelve months, net of cost.
 
-**Frozen configuration (cohort 1).** Model `claude-opus-5-5` at high effort; prompt `pm/v1`; universe = S&P 500 members on the call date plus 21 liquid ETFs; 0–15 positions, at most 20 % a name, long-only, no leverage, cash allowed; a weekly review on Friday's close and a daily check on other sessions; every position carries a rule-based stop, a review date and a stated invalidation; daily-check turnover capped at 30 %; a stopped name cannot be bought back for 5 sessions.
+**Frozen configuration (cohort 1).** Model `claude-opus-5-5` at high effort; prompt `pm/v2` (`pm/v1` until the 2026-12-26 amendment); universe = S&P 500 members on the call date plus 21 liquid ETFs; 0–15 positions, at most 20 % a name, long-only, no leverage, cash allowed; a weekly review on Friday's close and a daily check on other sessions; every position carries a rule-based stop, a review date and a stated invalidation; daily-check turnover capped at 30 %; a stopped name cannot be bought back for 5 sessions.
 
 **A change to the model, the prompt, the tools or the universe starts a new cohort.** Cohorts are reported separately and never pooled. The date and reason of each change are recorded here.
 
@@ -66,7 +66,7 @@ No outcome on this card authorises real money. That is a separate decision of th
 
 1. **Large caps only.** The S&P 500 is the most closely followed part of the market. A null here says little about smaller companies.
 2. **One path.** A model's choices vary run to run; a single year cannot separate skill from luck (see the table).
-3. **What the model cannot see.** No analyst estimates, earnings-call transcripts, options or short interest. Fundamentals are as reported to the SEC; fourth quarters are not broken out; valuation uses the last fiscal year.
+3. **What the model cannot see.** No earnings-call transcripts and no analyst price targets. Short interest, insider trades, options and analyst estimates only where the 2026-12-26 amendment says they are on. Fundamentals are as reported to the SEC; fourth quarters are not broken out; valuation uses the last fiscal year.
 4. **Whole shares.** On a small account a high-priced stock can round to zero shares; the plan reports the weight lost.
 5. **The replay is not the account.** It marks at closes and assumes a flat 5 bps.
 6. **A holding whose prices stop arriving halts the desk.** If the data source stops returning a held name (a delisting it drops, a failed fetch), no call is made and the paper account holds until a person resolves it. After ten days without a call only the stops trade.
@@ -76,7 +76,7 @@ No outcome on this card authorises real money. That is a separate decision of th
 
 | Cohort | From | Model / prompt | Why |
 |---|---|---|---|
-| 1 | first filed call (not yet) | `claude-opus-5-5` high effort / `pm/v1` | initial |
+| 1 | first filed call (not yet) | `claude-opus-5-5` high effort / `pm/v2` | initial (`pm/v1` was replaced on 2026-12-26, before any call) |
 
 Amended 2026-12-07, before any call was filed (so no cohort boundary): the three sentences on forward-only filing, the fail-closed replay and the funded rebalance in "The record", and known limit 6, were added after an independent review of the code. Nothing in the reads, the decision table or the stop conditions changed.
 
@@ -148,3 +148,45 @@ Not in force until the owner says yes. Written before any call of cohort 1 exist
 4. **A holding that stops trading is settled by a person** writing its last worth into the config; the next call must sell it. This replaces "until a person resolves it" in known limit 6. A name the price source stops answering for, or whose ticker goes to another company, keeps the closes the desk last saw, so past sessions keep their result.
 
 A session on which the desk did not run still gets its row, filled from the same replay and marked as filled.
+
+
+## Amended 2026-12-26 (T-454), before any call was filed, so no cohort boundary
+
+Written before the code, on the owner's word ("well why don't you just start working"). The desk stays switched off. Nothing in the reads, the decision table or the stop conditions changes.
+
+### Four more sources, each behind its own switch
+
+The desk could not see what short sellers, insiders, the option market or analysts are doing (known limit 3). Each source below is one read-only tool with its own switch under `sources` in `config/pm_desk.json`.
+
+| Tool | Where it comes from | Switch | What it can and cannot say |
+|---|---|---|---|
+| `short_interest` | The FINRA file the daily run already archives (T-432) | **on** | Shares sold short, twice a month, one to five weeks old. A row counts from the day it reached our archive, never from its settlement date. |
+| `insider_trades` | The insiders' own Form 4 filings at the SEC, up to 90 days back | **on** | Purchases and sales the insider chose to make. Two studies here found no edge in following insider purchases (T-144, T-381), and the tool says so: it is context. |
+| `options` | Alpaca's free option quotes, derived and about 15 minutes behind | **off** | What the market charges for movement, not a direction. Off until the owner rules on Alpaca's data terms (T-423). |
+| `analyst_estimates` | Alpha Vantage's free API, 25 requests a day | **off** | Earnings and sales estimates and how they were revised. No price targets: those are paid there. Off until the owner has made a free key. |
+
+Rules that hold for all four:
+
+1. **The set that is on when the first call is filed belongs to cohort 1.** Switching one on or off later is a change of tools and starts a new cohort. So the two that are off should be settled before the desk is switched on.
+2. **Off means absent.** The model is not offered the tool and no alarm names it. **On with nothing to read from** is named to the model, in the log and in the daily report, like any other tool without data.
+3. **No look-ahead.** Rows and filings dated after the call's date are not shown. `options` and `analyst_estimates` can only show today, so they are absent when an earlier date is looked at.
+4. **A new stock must also be looked up in `short_interest`** before it goes into the book (one request covers all of them), under the same check as the four readings already required. The other three are left to the model's judgement.
+5. **Context, not signals.** No source changes a weight by rule, and no improvement is claimed for any of them.
+
+Prompt `pm/v2` describes the new tools and is otherwise `pm/v1`. The tool-call limits go from 36 to 48 (weekly review) and from 10 to 14 (daily check). Every money limit is unchanged.
+
+**What will show whether this was worth doing,** read at the 4-week read: each source that is on has returned data for a named stock, and has been used in at least one weekly review in two. One that has not been used is reported as unused. It is not made compulsory to rescue it.
+
+### The same picks without the stops
+
+**Why.** Every position carries a stop that sells it by rule, and nothing here shows whether the stops help. In the case studies of *Machine Learning for Trading* a stop-loss raised the Sharpe ratio in 13 % of the 92 settings tried (in-sample, on other strategies than this one). So the daily row gains one more value, `no_stops`.
+
+**What it is.** The desk's own filed calls, replayed by the same code with the same costs, band, timing and pauses, except that a stop never sells. The desk refuses to list a stopped name again for five sessions, so a stopped name leaves the next call without the model having chosen to sell it. That name is therefore kept, at whatever weight it has drifted to, until a later call lists it again or its own `review_by` date passes. A name left out for any other reason is sold as usual. If the calls' weights and the kept names come to more than the whole book, all are scaled down in proportion.
+
+**What it is not.** It is not what the desk would have done without stops: the desk sees its real book, and goes on choosing with the cash its stops raised. It decides nothing. It is reported beside the book as a plain return with the number of stops that have fired, and at the 6- and 12-month reads in the same way. Changing the stop rule is a new cohort and the owner's decision.
+
+**Trials consumed: 0.** Nothing here is fitted to history and no backtest is run.
+
+### Owed before any of this counts as working
+
+Built and tested offline only: the build environment cannot reach the SEC, Alpaca or Alpha Vantage. Each source's first real answer is an artifact to read by content (`[NN-FIRST-ARTIFACT]`): one dry run on the laptop asking each tool that is on about a named stock, checked by hand against the filing or the file.
